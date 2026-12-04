@@ -33,6 +33,29 @@ pub struct DiffusionResult {
     pub final_energy: f64,
 }
 
+/// Topological obstruction regime classified by Betti numbers `(beta_0, beta_1)` and harmonic `H^1` energy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TopologicalRegime {
+    /// Connected consistent sections (`beta_0 == 1`, low harmonic `H^1`).
+    Consistent,
+    /// Disconnected knowledge islands (`beta_0 > 1`) — missing bridge premise.
+    MissingBridge,
+    /// Irreducible cohomology obstruction around a cycle (`beta_1 > 0` with non-zero harmonic `H^1`) — logical contradiction.
+    ContradictionCycle,
+}
+
+/// Topological Betti and sheaf cohomology `H^1` diagnostic report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopologicalDiagnostic {
+    pub betti_0: usize,
+    pub betti_1: usize,
+    pub harmonic_h1_energy: f64,
+    pub gap_edge_count: usize,
+    pub regime: TopologicalRegime,
+}
+
 /// JSON-serializable state for `CellularSheafEngine`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +94,21 @@ impl CellularSheafEngine {
             edge_dim,
             restrict_src,
             restrict_dst,
+        }
+    }
+
+    /// Couple `edge_type` into the shared `CausalPrecond` subspace with inverted destination map
+    /// `-F_src`, inducing non-trivial signed Z_2 holonomy around logical contradiction cycles (`H^1 != 0`).
+    pub fn enable_antisymmetric_holonomy(&mut self, edge_type: EdgeType) {
+        if let Some(shared) = self
+            .restrict_src
+            .get(&EdgeType::CausalPrecond)
+            .or_else(|| self.restrict_src.get(&edge_type))
+            .cloned()
+        {
+            let negated: Vec<f32> = shared.iter().map(|&v| -v).collect();
+            self.restrict_src.insert(edge_type, shared);
+            self.restrict_dst.insert(edge_type, negated);
         }
     }
 
@@ -179,6 +217,94 @@ impl CellularSheafEngine {
             edge_details,
             gap_edges,
             gap_node_ids: gap_node_set.into_iter().collect(),
+        }
+    }
+
+    /// Analyze topological Betti numbers `(\beta_0, \beta_1)` and harmonic `H^1` cohomology energy.
+    ///
+    /// Distinguishes:
+    /// - `MissingBridge` (`beta_0 > 1` on consistent edges): disconnected knowledge islands.
+    /// - `ContradictionCycle` (`beta_1 > 0` with irreducible harmonic `H^1` energy after free sheaf diffusion):
+    ///   non-trivial holonomy around a cycle that cannot be eliminated by any consistent global section.
+    /// - `Consistent`: globally gluable manifold section.
+    pub fn analyze_topology(
+        &self,
+        num_nodes: usize,
+        edges: &[SheafEdge],
+        sections: &BTreeMap<usize, Vec<f32>>,
+        edge_thresh: f64,
+    ) -> TopologicalDiagnostic {
+        let obs = self.compute_obstruction(sections, edges, edge_thresh);
+        let n = num_nodes.max(1);
+
+        // Union-Find on full topology for graph beta_1 (cycle rank = E - V + C_full)
+        let count_components = |active_edges: &[(usize, usize)]| -> usize {
+            let mut parent: Vec<usize> = (0..n).collect();
+            fn find(p: &mut [usize], mut x: usize) -> usize {
+                while p[x] != x {
+                    p[x] = p[p[x]];
+                    x = p[x];
+                }
+                x
+            }
+            for &(u, v) in active_edges {
+                if u < n && v < n {
+                    let ru = find(&mut parent, u);
+                    let rv = find(&mut parent, v);
+                    if ru != rv {
+                        parent[ru] = rv;
+                    }
+                }
+            }
+            let mut roots = BTreeSet::new();
+            for i in 0..n {
+                roots.insert(find(&mut parent, i));
+            }
+            roots.len()
+        };
+
+        let all_pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.u, e.v)).collect();
+        let full_components = count_components(&all_pairs);
+        let graph_beta_1 = edges
+            .len()
+            .saturating_add(full_components)
+            .saturating_sub(n);
+
+        let clean_pairs: Vec<(usize, usize)> = obs
+            .edge_details
+            .iter()
+            .filter(|d| !d.is_gap)
+            .map(|d| (d.u, d.v))
+            .collect();
+        let betti_0 = count_components(&clean_pairs);
+
+        // Measure irreducible H^1 harmonic obstruction via anchored-norm sheaf heat flow:
+        // keep vertex 0 pinned (to avoid trivial zero-section collapse) and diffuse all other stalks.
+        let harmonic_h1_energy = if edges.is_empty() || sections.is_empty() {
+            0.0
+        } else {
+            let mut anchor = BTreeMap::new();
+            if let Some((&first_id, first_vec)) = sections.iter().next() {
+                anchor.insert(first_id, first_vec.clone());
+            }
+            let diffused = self.boundary_pinned_diffusion(sections, edges, &anchor, 25, 0.22);
+            diffused.final_energy
+        };
+
+        let regime = if graph_beta_1 > 0 && harmonic_h1_energy > edge_thresh {
+            TopologicalRegime::ContradictionCycle
+        } else if betti_0 > 1 {
+            TopologicalRegime::MissingBridge
+        } else {
+            TopologicalRegime::Consistent
+        };
+
+        TopologicalDiagnostic {
+            betti_0,
+            betti_1: graph_beta_1,
+            harmonic_h1_energy,
+            gap_edge_count: obs.gap_edges.len(),
+            regime,
         }
     }
 
@@ -334,6 +460,90 @@ impl CellularSheafEngine {
         total_loss
     }
 
+    /// v2 Counterfactual Symbolic Perturbation (CSP) Dreaming Repulsion Step.
+    ///
+    /// Given synthesized counterfactual (polarity-flipped / boundary-violated) negative sections,
+    /// pushes coboundary energy `||(delta s^-)_e||_2^2` above `target_margin` via hinge-margin
+    /// gradient ascent on the restriction maps with unit row-norm projection.
+    pub fn csp_repel_counterfactual(
+        &mut self,
+        negative_sections: &BTreeMap<usize, Vec<f32>>,
+        edges: &[SheafEdge],
+        target_margin: f64,
+        lr: f64,
+    ) -> f64 {
+        let mut total_energy = 0.0_f64;
+        for e in edges {
+            let (Some(su), Some(sv)) = (negative_sections.get(&e.u), negative_sections.get(&e.v))
+            else {
+                continue;
+            };
+            let (Some(fu_ro), Some(fv_ro)) = (
+                self.restrict_src.get(&e.edge_type),
+                self.restrict_dst.get(&e.edge_type),
+            ) else {
+                continue;
+            };
+            let proj_u = self.mat_vec(fu_ro, su);
+            let proj_v = self.mat_vec(fv_ro, sv);
+            let edge_energy: f64 = proj_u
+                .iter()
+                .zip(proj_v.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            total_energy += edge_energy;
+
+            if edge_energy >= target_margin {
+                continue;
+            }
+
+            let norm_sq_su: f64 = su.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let norm_sq_sv: f64 = sv.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let step_scale = lr.min(0.40) / (norm_sq_su + norm_sq_sv + 1e-6);
+
+            let mut fu = fu_ro.clone();
+            let mut fv = fv_ro.clone();
+
+            for r in 0..self.edge_dim {
+                // If diff is nearly zero, inject deterministic directional symmetry breaker
+                let raw_diff = proj_u[r] - proj_v[r];
+                let diff = if raw_diff.abs() < 1e-4 {
+                    if r % 2 == 0 {
+                        0.15
+                    } else {
+                        -0.15
+                    }
+                } else {
+                    raw_diff
+                };
+                let row = r * self.stalk_dim;
+                let mut norm_sq_u = 0.0_f64;
+                let mut norm_sq_v = 0.0_f64;
+
+                for c in 0..self.stalk_dim {
+                    // Gradient ascent on ||F_u s_u - F_v s_v||^2 pushes negative sections apart
+                    let next_u = f64::from(fu[row + c]) + step_scale * diff * f64::from(su[c]);
+                    let next_v = f64::from(fv[row + c]) - step_scale * diff * f64::from(sv[c]);
+                    fu[row + c] = next_u as f32;
+                    fv[row + c] = next_v as f32;
+                    norm_sq_u += next_u * next_u;
+                    norm_sq_v += next_v * next_v;
+                }
+
+                let inv_u = 1.0 / (norm_sq_u.sqrt() + 1e-8);
+                let inv_v = 1.0 / (norm_sq_v.sqrt() + 1e-8);
+                for c in 0..self.stalk_dim {
+                    fu[row + c] = (f64::from(fu[row + c]) * inv_u) as f32;
+                    fv[row + c] = (f64::from(fv[row + c]) * inv_v) as f32;
+                }
+            }
+
+            self.restrict_src.insert(e.edge_type, fu);
+            self.restrict_dst.insert(e.edge_type, fv);
+        }
+        total_energy
+    }
+
     /// Snapshot restriction maps to serializable JSON structure.
     pub fn serialize(&self) -> SerializedSheaf {
         SerializedSheaf {
@@ -434,5 +644,123 @@ mod tests {
             .compute_obstruction(&oracle_pair, &single, 0.15)
             .total_energy;
         assert!(energy_after < energy_before * 0.5);
+    }
+
+    #[test]
+    fn topological_betti_h1_and_csp_counterfactual_repulsion() {
+        let mut sheaf = CellularSheafEngine::new(32, 8, 777);
+        let base: Vec<f32> = (0..32).map(|i| (i as f64 * 0.25).cos() as f32).collect();
+
+        // 1. MissingBridge: 3 nodes, only edge 0-1 present => beta_0 == 2
+        let bridge_edges = vec![SheafEdge {
+            id: "e01".into(),
+            u: 0,
+            v: 1,
+            edge_type: EdgeType::CausalPrecond,
+            label: "premise -> lemma".into(),
+            constraint_expr: "p->q".into(),
+        }];
+        let mut secs_bridge = BTreeMap::new();
+        secs_bridge.insert(0, base.clone());
+        secs_bridge.insert(1, base.clone());
+        secs_bridge.insert(2, base.clone());
+        let diag_bridge = sheaf.analyze_topology(3, &bridge_edges, &secs_bridge, 0.15);
+        assert_eq!(diag_bridge.betti_0, 2);
+        assert_eq!(diag_bridge.regime, TopologicalRegime::MissingBridge);
+
+        // 2. ContradictionCycle: triangle 0->1 (identity), 1->2 (identity), 2->0 (negation)
+        // Non-trivial holonomy (-1) around loop produces irreducible H^1 harmonic energy!
+        sheaf.enable_antisymmetric_holonomy(EdgeType::Negation);
+        let cycle_edges = vec![
+            SheafEdge {
+                id: "c01".into(),
+                u: 0,
+                v: 1,
+                edge_type: EdgeType::CausalPrecond,
+                label: "A -> B".into(),
+                constraint_expr: "a->b".into(),
+            },
+            SheafEdge {
+                id: "c12".into(),
+                u: 1,
+                v: 2,
+                edge_type: EdgeType::CausalPrecond,
+                label: "B -> C".into(),
+                constraint_expr: "b->c".into(),
+            },
+            SheafEdge {
+                id: "c20".into(),
+                u: 2,
+                v: 0,
+                edge_type: EdgeType::Negation,
+                label: "C != A".into(),
+                constraint_expr: "c!=a".into(),
+            },
+        ];
+        let diag_cycle = sheaf.analyze_topology(3, &cycle_edges, &secs_bridge, 0.15);
+        assert_eq!(diag_cycle.betti_1, 1);
+        assert!(
+            diag_cycle.harmonic_h1_energy > 0.15,
+            "harmonic_h1={}",
+            diag_cycle.harmonic_h1_energy
+        );
+        assert_eq!(diag_cycle.regime, TopologicalRegime::ContradictionCycle);
+
+        // 3. CSP counterfactual contrastive dreaming widens energy gap between consistent & counterfactual pairs
+        let single_edge = vec![SheafEdge {
+            id: "csp01".into(),
+            u: 0,
+            v: 1,
+            edge_type: EdgeType::NumericBound,
+            label: "amount <= 500".into(),
+            constraint_expr: "amt<=500".into(),
+        }];
+        let s_pos_u: Vec<f32> = (0..32).map(|i| (i as f64 * 0.35).cos() as f32).collect();
+        let s_pos_v: Vec<f32> = (0..32)
+            .map(|i| (i as f64 * 0.35 + 0.12).cos() as f32)
+            .collect();
+        // Genuine hard counterfactual negative: matches primary block 0..8 (evading initial diagonal
+        // projection) while inverting policy/precondition dimensions 8..24.
+        let s_neg_v: Vec<f32> = (0..32)
+            .map(|i| {
+                let v = (i as f64 * 0.35).cos() as f32;
+                if (8..24).contains(&i) {
+                    -v * 1.4
+                } else {
+                    v * 0.96
+                }
+            })
+            .collect();
+
+        let mut pos_map = BTreeMap::new();
+        pos_map.insert(0, s_pos_u.clone());
+        pos_map.insert(1, s_pos_v);
+        let mut neg_map = BTreeMap::new();
+        neg_map.insert(0, s_pos_u);
+        neg_map.insert(1, s_neg_v);
+
+        let margin_before = sheaf
+            .compute_obstruction(&neg_map, &single_edge, 0.15)
+            .total_energy
+            - sheaf
+                .compute_obstruction(&pos_map, &single_edge, 0.15)
+                .total_energy;
+
+        for _ in 0..16 {
+            sheaf.fine_tune_restriction_maps(&pos_map, &single_edge, 0.08);
+            sheaf.csp_repel_counterfactual(&neg_map, &single_edge, 6.0, 0.12);
+        }
+
+        let pos_after = sheaf
+            .compute_obstruction(&pos_map, &single_edge, 0.15)
+            .total_energy;
+        let neg_after = sheaf
+            .compute_obstruction(&neg_map, &single_edge, 0.15)
+            .total_energy;
+        let margin_after = neg_after - pos_after;
+        assert!(
+            margin_after > margin_before + 0.8 && neg_after > pos_after * 3.0,
+            "CSP dreaming must widen margin: before={margin_before:.4}, after={margin_after:.4} (pos={pos_after:.4}, neg={neg_after:.4})"
+        );
     }
 }

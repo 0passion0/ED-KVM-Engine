@@ -759,6 +759,7 @@ pub async fn run_adversarial_benchmark() -> EdkvmResult<BenchmarkReport> {
                     sync_background: true,
                     force_audit: false,
                     audit_rng_sample: Some(audit_rng.next_f64()),
+                    ..ProcessQueryOptions::default()
                 },
             )
             .await?;

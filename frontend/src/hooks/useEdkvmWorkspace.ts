@@ -40,7 +40,7 @@ export interface UseEdkvmWorkspaceResult {
   globalError: string | null;
   clearError: () => void;
   refreshState: () => Promise<void>;
-  runQuery: (query: string) => Promise<void>;
+  runQuery: (query: string, scope?: { tenantId?: string; userId?: string }) => Promise<void>;
   warmupColdStart: () => Promise<void>;
   runBenchmark: () => Promise<void>;
   runPersistAction: (action: PersistAction) => Promise<string>;
@@ -83,20 +83,23 @@ export function useEdkvmWorkspace(): UseEdkvmWorkspaceResult {
     void refreshState();
   }, [refreshState]);
 
-  const runQuery = useCallback(async (query: string) => {
-    setIsQuerying(true);
-    setGlobalError(null);
-    try {
-      const data = await edkvmApi.runQuery(query, true);
-      setMetrics(data.metrics);
-      setActiveTrace(data.trace);
-      setTraces((prev) => [data.trace, ...prev].slice(0, 30));
-    } catch (err) {
-      setGlobalError(err instanceof Error ? err.message : '查询执行失败');
-    } finally {
-      setIsQuerying(false);
-    }
-  }, []);
+  const runQuery = useCallback(
+    async (query: string, scope?: { tenantId?: string; userId?: string }) => {
+      setIsQuerying(true);
+      setGlobalError(null);
+      try {
+        const data = await edkvmApi.runQuery(query, true, scope);
+        setMetrics(data.metrics);
+        setActiveTrace(data.trace);
+        setTraces((prev) => [data.trace, ...prev].slice(0, 30));
+      } catch (err) {
+        setGlobalError(err instanceof Error ? err.message : '查询执行失败');
+      } finally {
+        setIsQuerying(false);
+      }
+    },
+    []
+  );
 
   const warmupColdStart = useCallback(async () => {
     setIsWarmingUp(true);

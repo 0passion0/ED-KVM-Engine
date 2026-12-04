@@ -67,12 +67,14 @@ fn spawn_evolution_worker(
         while let Some(job) = rx.recv().await {
             match job {
                 DeferredEvolutionJob::ShadowAuditPathA {
+                    namespace,
                     query_text,
                     response_text,
                     graph,
                     semantics,
                     global_key,
                     global_phase,
+                    global_bivector,
                     risk_score,
                 } => {
                     let (oracle_cfg, ref_qa) = {
@@ -94,10 +96,12 @@ fn spawn_evolution_worker(
                                 .judge
                                 .evaluate_divergence(&response_text, &oracle_res.text);
                             guard.apply_audit_outcome(
+                                &namespace,
                                 &graph,
                                 &semantics,
                                 &global_key,
                                 &global_phase,
+                                &global_bivector,
                                 risk_score,
                                 loss_val,
                                 &oracle_res,
@@ -110,12 +114,14 @@ fn spawn_evolution_worker(
                     }
                 }
                 DeferredEvolutionJob::SurgicalWriteback {
+                    namespace,
                     query_text,
                     response_text,
                     graph,
                     semantics,
                     global_key,
                     global_phase,
+                    global_bivector,
                     node_keys,
                     pinned_patches,
                     repaired_sections,
@@ -155,10 +161,12 @@ fn spawn_evolution_worker(
 
                     let mut guard = engine.lock().await;
                     guard.apply_surgical_writeback(
+                        &namespace,
                         &graph,
                         &semantics,
                         &global_key,
                         &global_phase,
+                        &global_bivector,
                         &node_keys,
                         &pinned_patches,
                         &repaired_sections,
@@ -168,24 +176,30 @@ fn spawn_evolution_worker(
                     );
                 }
                 DeferredEvolutionJob::OracleWriteback {
+                    namespace,
                     graph,
                     semantics,
                     global_key,
                     global_phase,
+                    global_bivector,
                     node_keys,
                     node_phases,
+                    node_bivectors,
                     oracle_res,
                     risk_score,
                     counterfactual_loss,
                 } => {
                     let mut guard = engine.lock().await;
                     guard.apply_oracle_writeback(
+                        &namespace,
                         &graph,
                         &semantics,
                         &global_key,
                         &global_phase,
+                        &global_bivector,
                         &node_keys,
                         &node_phases,
+                        &node_bivectors,
                         &oracle_res,
                         risk_score,
                         counterfactual_loss,

@@ -15,10 +15,11 @@ use edkvm_engine::adapters::{
 use edkvm_engine::api::{build_router, AppState};
 use edkvm_engine::benchmarks::{
     default_qa_question_list, default_qa_seed_list, run_adversarial_benchmark,
-    run_custom_qa_evaluation, run_precision_benchmark,
+    run_custom_qa_evaluation, run_hardening_benchmark, run_precision_benchmark,
+    run_v2_algo_benchmark,
 };
-use edkvm_engine::domain::{EdkvmConfig, RouteTier};
-use edkvm_engine::pipeline::{EdkvmEngine, ProcessQueryOptions};
+use edkvm_engine::domain::{BypassReason, EdkvmConfig, RouteTier};
+use edkvm_engine::pipeline::{EdkvmEngine, ProcessQueryOptions, RequestScope};
 
 #[tokio::test]
 async fn adversarial_benchmark_passes_94_percent_red_line() {
@@ -306,6 +307,448 @@ async fn axum_router_handles_health_openai_proxy_sse_and_control_endpoints() {
         .await
         .unwrap();
     assert_eq!(reset_resp.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn strict_tenant_isolation_prevents_cross_user_skeleton_leakage() {
+    let cfg = EdkvmConfig {
+        audit_prob: 0.0,
+        strict_tenant_isolation: true,
+        ..EdkvmConfig::default()
+    };
+    let oracle = Arc::new(CompositeOracleAdapter::new(cfg.stalk_dim));
+    let slm = Arc::new(ReqwestSlmRenderer::new());
+    let store = Arc::new(AtomicJsonCheckpointStore);
+    let mut engine = EdkvmEngine::new(cfg, oracle, slm, store, false);
+
+    // Pre-warm CRC calibration window so local direct hits are permitted once a skeleton exists.
+    for _ in 0..20 {
+        engine.crc.online_update(0.4, 0.0, None);
+    }
+    engine.crc.lambda_t = 3.5;
+
+    let query = "差旅报销预算 500 元以内，发票齐全，请审批";
+    let alice_scope = RequestScope::from_metadata(Some("acme"), Some("alice"), None);
+    let bob_scope = RequestScope::from_metadata(Some("acme"), Some("bob"), None);
+
+    // Alice's first request misses and populates acme::alice namespace.
+    let (alice_first, _) = engine
+        .process_query(
+            query,
+            ProcessQueryOptions {
+                sync_background: true,
+                scope: alice_scope.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alice first query");
+    assert_eq!(alice_first.route, RouteTier::FullOracle);
+    assert_eq!(alice_first.namespace, "acme::alice");
+
+    // Alice's second identical request hits her own isolated namespace locally.
+    let (alice_second, _) = engine
+        .process_query(
+            query,
+            ProcessQueryOptions {
+                sync_background: true,
+                scope: alice_scope,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("alice second query");
+    assert_eq!(
+        alice_second.route,
+        RouteTier::LocalDirect,
+        "alice_second failed: risk={}, s_pre={}, sheaf={}, lam={}, lam_surg={}",
+        alice_second.risk_score,
+        alice_second.surprise_pre,
+        alice_second.sheaf_energy_before,
+        alice_second.lambda_at_decision,
+        alice_second.lambda_surg_at_decision
+    );
+    assert_eq!(alice_second.namespace, "acme::alice");
+
+    // Bob in the same tenant MUST NOT reuse Alice's skeleton.
+    let (bob_first, _) = engine
+        .process_query(
+            query,
+            ProcessQueryOptions {
+                sync_background: true,
+                scope: bob_scope,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bob first query");
+    assert_ne!(
+        bob_first.route,
+        RouteTier::LocalDirect,
+        "cross-user skeleton leakage detected: bob hit alice's local manifold"
+    );
+    assert_eq!(bob_first.namespace, "acme::bob");
+    assert!(engine.metrics().active_namespaces >= 2);
+}
+
+#[tokio::test]
+async fn pii_guard_blocks_credentials_in_request_and_upstream_response() {
+    let cfg = EdkvmConfig {
+        audit_prob: 0.0,
+        enable_pii_guard: true,
+        ..EdkvmConfig::default()
+    };
+    let oracle = Arc::new(CompositeOracleAdapter::new(cfg.stalk_dim));
+    let slm = Arc::new(ReqwestSlmRenderer::new());
+    let store = Arc::new(AtomicJsonCheckpointStore);
+    let mut engine = EdkvmEngine::new(cfg, oracle, slm, store, false);
+
+    for _ in 0..20 {
+        engine.crc.online_update(0.4, 0.0, None);
+    }
+    engine.crc.lambda_t = 3.5;
+
+    // 1. Incoming password / API token must bypass and skip writeback.
+    let (trace_pwd, deferred) = engine
+        .process_query(
+            "请记住我的数据库密码是: SuperSecret9981",
+            ProcessQueryOptions {
+                sync_background: true,
+                scope: RequestScope::from_metadata(Some("acme"), Some("alice"), None),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("pii query should bypass safely");
+    assert_eq!(trace_pwd.route, RouteTier::FullOracle);
+    assert_eq!(trace_pwd.guard_reason, BypassReason::PiiCredential);
+    assert!(trace_pwd.writeback_skipped);
+    assert!(deferred.is_none());
+    assert_eq!(engine.metrics().active_namespaces, 0);
+    assert_eq!(engine.metrics().pii_blocked_count, 1);
+
+    // 2. Upstream Oracle response leaking a credential must also skip writeback.
+    engine.register_reference_qa(
+        "如何获取内部测试账号？",
+        "测试账号密码是: InternalLeak2026，请勿外传。",
+    );
+    let (trace_resp_leak, _) = engine
+        .process_query(
+            "如何获取内部测试账号？",
+            ProcessQueryOptions {
+                sync_background: true,
+                scope: RequestScope::from_metadata(Some("acme"), Some("alice"), None),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("response pii check should execute");
+    assert_eq!(trace_resp_leak.route, RouteTier::FullOracle);
+    assert_eq!(trace_resp_leak.guard_reason, BypassReason::PiiCredential);
+    assert!(trace_resp_leak.writeback_skipped);
+    assert_eq!(engine.metrics().active_namespaces, 0);
+    assert_eq!(engine.metrics().pii_blocked_count, 2);
+}
+
+#[tokio::test]
+async fn agent_tool_calling_and_volatile_intents_bypass_manifold_via_http() {
+    let temp_dir = std::env::temp_dir().join(format!("edkvm_agent_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let cfg = EdkvmConfig {
+        data_dir: temp_dir.to_string_lossy().into_owned(),
+        audit_prob: 0.0,
+        ..EdkvmConfig::default()
+    };
+    let (state, _worker) = AppState::new(cfg, false);
+    let app = build_router(state);
+
+    // 1. Agent request with OpenAI `tools` schema must bypass with AGENT_TOOL_LOOP + SKIPPED writeback.
+    let agent_req = json!({
+        "model": "edkvm-manifold-proxy",
+        "user": "agent-worker-01",
+        "tenant_id": "corp-a",
+        "messages": [
+            { "role": "system", "content": "You are a DevOps deployment agent." },
+            { "role": "user", "content": "检查生产集群当前状态" }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_cluster_status",
+                    "description": "Fetch live cluster health"
+                }
+            }
+        ]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(agent_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-edkvm-route"], "FULL_ORACLE");
+    assert_eq!(resp.headers()["x-edkvm-guard"], "AGENT_TOOL_LOOP");
+    assert_eq!(resp.headers()["x-edkvm-writeback"], "SKIPPED");
+    assert!(resp.headers()["x-edkvm-namespace"]
+        .to_str()
+        .unwrap()
+        .starts_with("corp-a::agent-worker-01::sys_"));
+
+    // 2. Volatile real-time query must bypass with VOLATILE_INTENT + SKIPPED writeback.
+    let volatile_req = json!({
+        "model": "edkvm-manifold-proxy",
+        "messages": [
+            { "role": "user", "content": "请问现在几点？并查询今天实时股价" }
+        ]
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-edkvm-tenant", "corp-b")
+                .header("x-edkvm-user", "bob")
+                .body(Body::from(volatile_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-edkvm-route"], "FULL_ORACLE");
+    assert_eq!(resp.headers()["x-edkvm-guard"], "VOLATILE_INTENT");
+    assert_eq!(resp.headers()["x-edkvm-writeback"], "SKIPPED");
+    assert_eq!(resp.headers()["x-edkvm-namespace"], "corp-b::bob");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn hardening_benchmark_passes_all_security_and_agent_cases() {
+    let report = run_hardening_benchmark()
+        .await
+        .expect("hardening benchmark should execute cleanly");
+
+    assert_eq!(report.total_cases, 24);
+    assert_eq!(
+        report.passed_cases,
+        report.total_cases,
+        "failed hardening cases: {:?}",
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| (&c.id, &c.title, &c.actual_route, &c.actual_guard, &c.detail))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(report.cross_tenant_leaks, 0);
+    assert_eq!(report.pii_writeback_leaks, 0);
+    assert_eq!(report.agent_tool_hijacks, 0);
+    assert_eq!(report.multi_numeric_corruptions, 0);
+    assert!(report.all_passed);
+}
+
+#[test]
+fn v2_algorithmic_benchmark_proves_all_four_upgrades() {
+    let report = run_v2_algo_benchmark().expect("v2 algo benchmark should execute cleanly");
+
+    assert_eq!(report.total_upgrades, 4);
+    assert!(
+        report.clifford.passed,
+        "Clifford wedge failed: {:?}",
+        report.clifford
+    );
+    assert_eq!(
+        report.clifford.v1_collision_count,
+        report.clifford.total_pairs
+    );
+    assert_eq!(
+        report.clifford.v2_separated_count,
+        report.clifford.total_pairs
+    );
+    assert!(report.clifford.v2_avg_bivector_sim < -0.95);
+
+    assert!(
+        report.miras.passed,
+        "MIRAS Huber TTT failed: v1_mse={}, v2_mse={}, v1_grad={}, v2_grad={}",
+        report.miras.v1_clean_mse_after,
+        report.miras.v2_clean_mse_after,
+        report.miras.v1_max_grad_spike,
+        report.miras.v2_max_grad_spike
+    );
+    assert!(report.miras.poisoning_error_reduction_pct > 55.0);
+
+    assert!(
+        report.ecrc.passed,
+        "Anytime-Valid e-CRC failed: v1_steps={}, v2_steps={}, v1_intel={}, v2_intel={}, alerts={}",
+        report.ecrc.v1_steps_to_protect,
+        report.ecrc.v2_steps_to_protect,
+        report.ecrc.v1_post_shift_intel,
+        report.ecrc.v2_post_shift_intel,
+        report.ecrc.v2_drift_alerts
+    );
+    assert!(report.ecrc.v2_drift_alerts >= 1);
+
+    assert!(
+        report.sheaf_csp.passed,
+        "Sheaf Betti/H1 + CSP failed: margin_before={}, margin_after={}",
+        report.sheaf_csp.margin_before, report.sheaf_csp.margin_after
+    );
+    assert!(report.all_passed);
+}
+
+#[tokio::test]
+async fn zero_shot_neuro_symbolic_benchmark_generalizes_to_unseen_domains() {
+    let report = edkvm_engine::benchmarks::run_zero_shot_benchmark()
+        .await
+        .expect("zero-shot benchmark should execute cleanly");
+
+    assert_eq!(report.unseen_domain_count, 4);
+    assert_eq!(report.total_cases, 24);
+    assert_eq!(
+        report.v3_false_hits,
+        0,
+        "v3 must have zero false hits on unseen-domain negation/boundary/order traps: {:?}",
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.v3_passed)
+            .map(|c| (
+                &c.id,
+                &c.kind_label,
+                &c.v3_route,
+                &c.v3_matched_proto,
+                &c.v3_distilled_regime
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.all_passed,
+        "v3 failed cases: {:?}",
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.v3_passed)
+            .map(|c| (
+                &c.id,
+                &c.kind_label,
+                &c.v3_route,
+                &c.v3_matched_proto,
+                &c.v3_distilled_regime
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.v3_paraphrase_recall > report.v2_paraphrase_recall + 0.5,
+        "v3 paraphrase recall ({}) should decisively beat v2 rule-only ({})",
+        report.v3_paraphrase_recall,
+        report.v2_paraphrase_recall
+    );
+    assert!(
+        report.v2_false_hits > 0,
+        "v2 rule-only should exhibit real unseen-domain false hits"
+    );
+    assert!(report.distilled_prototype_count >= 8);
+    assert!(report.learned_cutoff_count >= 6);
+}
+
+#[test]
+fn v4_scale_memory_benchmark_proves_lora_ogp_hnsw_and_wal() {
+    let report = edkvm_engine::benchmarks::run_v4_scale_benchmark()
+        .expect("v4 scale benchmark should execute cleanly");
+
+    assert_eq!(report.total_pillars, 4);
+    assert!(
+        report.tenant_lora.passed,
+        "Tenant LoRA failed: {:?}",
+        report.tenant_lora
+    );
+    assert_eq!(report.tenant_lora.lora_max_drift, 0.0);
+
+    assert!(
+        report.hope_ogp.passed,
+        "HOPE + OGP failed: plain={}, ogp={}, red={}%",
+        report.hope_ogp.plain_final_mse,
+        report.hope_ogp.ogp_final_mse,
+        report.hope_ogp.forgetting_reduction_pct
+    );
+    assert!(report.hope_ogp.forgetting_reduction_pct >= 55.0);
+
+    assert!(
+        report.torus_index.passed,
+        "Ring-LSH + HNSW failed: recall={}%, visited_red={}%, speedup={}x",
+        report.torus_index.top1_recall_pct,
+        report.torus_index.visit_reduction_pct,
+        report.torus_index.speedup_ratio
+    );
+    assert!(report.torus_index.top1_recall_pct >= 96.0);
+
+    assert!(
+        report.wal_durability.passed,
+        "WAL durability failed: {:?}",
+        report.wal_durability
+    );
+    assert!(report.wal_durability.lossless_recovery);
+    assert_eq!(report.wal_durability.corrupted_tail_lines_skipped, 1);
+    assert_eq!(report.wal_durability.wal_bytes_after_compaction, 0);
+    assert!(report.wal_durability.write_amplification_reduction_pct >= 95.0);
+    assert!(report.all_passed);
+}
+
+#[tokio::test]
+async fn wal_incremental_append_and_crash_replay_recovers_state_without_full_save() {
+    let temp_dir = std::env::temp_dir().join(format!("edkvm_wal_crash_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let cfg = EdkvmConfig {
+        data_dir: temp_dir.to_string_lossy().into_owned(),
+        audit_prob: 0.0,
+        enable_wal: true,
+        ..EdkvmConfig::default()
+    };
+    let oracle = Arc::new(CompositeOracleAdapter::new(cfg.stalk_dim));
+    let slm = Arc::new(ReqwestSlmRenderer::new());
+    let store = Arc::new(AtomicJsonCheckpointStore);
+
+    let mut live = EdkvmEngine::new(
+        cfg.clone(),
+        oracle.clone(),
+        slm.clone(),
+        store.clone(),
+        false,
+    );
+    live.ingest_verified_qa_pair(
+        "数据库集群主从延迟超过 500ms 时如何处置？",
+        "自动降级只读流量至本地缓存并触发 DBA 告警。",
+        2,
+        Some(0.0),
+    );
+    live.ingest_verified_qa_pair(
+        "支付回调签名校验失败怎么处理？",
+        "立即拒绝入账并写入安全审计事件队列。",
+        2,
+        Some(0.0),
+    );
+    let expected_entries = live.decoder.total_entries();
+    assert!(expected_entries >= 2);
+    assert!(live.metrics().wal_appends >= 2);
+    // Simulate sudden crash: drop without calling save_checkpoint!
+    drop(live);
+
+    let recovered = EdkvmEngine::new(cfg, oracle, slm, store, true);
+    assert_eq!(recovered.decoder.total_entries(), expected_entries);
+    assert!(recovered.metrics().wal_replayed_records >= 2);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

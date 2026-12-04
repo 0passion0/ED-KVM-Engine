@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::core::fhrr::FhrrEncoder;
+use crate::core::torus_index::TorusLshHnswIndex;
 use crate::domain::{
     current_epoch_ms, DecoderMode, DomainShardId, NumericComparator, QueryGraph, ReasoningSkeleton,
     SlotValue,
@@ -18,13 +19,21 @@ use crate::domain::{
 use crate::pipeline::parser::ParsedSemantics;
 use crate::ports::SlmRendererPort;
 
+fn default_entry_namespace() -> String {
+    "public::default".to_string()
+}
+
 /// Stored Dual-Track entry pairing continuous manifold coordinates with a symbolic skeleton.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DualTrackEntry {
     pub key: String,
+    #[serde(default = "default_entry_namespace")]
+    pub namespace: String,
     pub domain: DomainShardId,
     pub phase: Vec<f32>,
+    #[serde(default)]
+    pub bivector: Vec<f32>,
     pub latent: Vec<f32>,
     pub skeleton: ReasoningSkeleton,
     pub numeric_comparator: Option<String>,
@@ -54,6 +63,7 @@ pub struct SkeletonMatch {
     pub holo_sim: f64,
     pub latent_sim: f64,
     pub combined_score: f64,
+    pub candidates_visited: usize,
 }
 
 /// Rendered natural-language response, live slot bindings, and explanation trace.
@@ -86,6 +96,9 @@ fn vector_cosine(a: &[f32], b: &[f32]) -> f64 {
 
 /// Map numeric thresholds onto discrete policy regimes so skeleton reuse never crosses a cutoff.
 pub fn compute_numeric_regime(sem: &ParsedSemantics) -> Option<String> {
+    if let Some(ref distilled) = sem.distilled_regime {
+        return Some(distilled.clone());
+    }
     let (v, cmp, metric) = (
         sem.numeric_value?,
         sem.numeric_comparator?,
@@ -172,10 +185,12 @@ fn live_template_num_regex() -> &'static Regex {
     })
 }
 
-/// Dual-Track Section Store and Lightweight Natural Language Decoder.
+/// Dual-Track Section Store and Lightweight Natural Language Decoder backed by
+/// a Circular Torus LSH + Multi-Layer HNSW Index.
 #[derive(Debug, Clone)]
 pub struct LocalDualTrackDecoder {
     entries: BTreeMap<String, DualTrackEntry>,
+    torus_index: TorusLshHnswIndex,
     config: DecoderConfig,
 }
 
@@ -184,6 +199,7 @@ impl LocalDualTrackDecoder {
     pub fn new(config: DecoderConfig) -> Self {
         Self {
             entries: BTreeMap::new(),
+            torus_index: TorusLshHnswIndex::new(),
             config,
         }
     }
@@ -198,6 +214,16 @@ impl LocalDualTrackDecoder {
         &self.config
     }
 
+    /// Total number of Dual-Track skeletons indexed in Ring-LSH + HNSW.
+    pub fn total_entries(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of active exact partition buckets maintained by the Ring-LSH + HNSW index.
+    pub fn index_partition_count(&self) -> usize {
+        self.torus_index.partition_count()
+    }
+
     fn build_constraint_signature(sem: &ParsedSemantics) -> String {
         let guards = sem
             .param_guards
@@ -205,7 +231,7 @@ impl LocalDualTrackDecoder {
             .map(|g| g.join(","))
             .unwrap_or_default();
         format!(
-            "act:{}|ap:{}|sc:{}:{}|pc:{}:{}|em:{}|si:{}|pg:{}|cmp:{}",
+            "act:{}|ap:{}|sc:{}:{}|pc:{}:{}|em:{}|si:{}|pg:{}|cmp:{}|dp:{}",
             sem.action,
             sem.action_polarity,
             sem.secondary_constraint.as_deref().unwrap_or("none"),
@@ -216,40 +242,77 @@ impl LocalDualTrackDecoder {
             sem.sub_intent.as_deref().unwrap_or("none"),
             guards,
             u8::from(sem.is_compound),
+            sem.distilled_proto_id.as_deref().unwrap_or("none"),
         )
     }
 
+    fn build_partition_key(
+        namespace: &str,
+        domain: DomainShardId,
+        constraint_sig: &str,
+        numeric_regime: Option<&str>,
+    ) -> String {
+        format!(
+            "{namespace}|{}|{constraint_sig}|{}",
+            domain.as_str(),
+            numeric_regime.unwrap_or("none")
+        )
+    }
+
+    /// Directly insert a pre-constructed `DualTrackEntry` (used by WAL replay and upsert).
+    pub fn upsert_entry(&mut self, entry: DualTrackEntry) -> DualTrackEntry {
+        let scoped_key = format!("{}::{}", entry.namespace, entry.key);
+        let partition_key = Self::build_partition_key(
+            &entry.namespace,
+            entry.domain,
+            &entry.constraint_signature,
+            entry.numeric_regime.as_deref(),
+        );
+        self.torus_index
+            .upsert(&scoped_key, &partition_key, &entry.phase);
+        self.entries.insert(scoped_key, entry.clone());
+        entry
+    }
+
     /// Store or refresh a verified Dual-Track section pairing manifold state with its skeleton.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_skeleton(
         &mut self,
+        namespace: &str,
         key: &str,
         domain: DomainShardId,
         phase: &[f32],
+        bivector: &[f32],
         latent: &[f32],
         mut skeleton: ReasoningSkeleton,
         sem: &ParsedSemantics,
-    ) {
+    ) -> DualTrackEntry {
         skeleton.updated_at = current_epoch_ms();
-        self.entries.insert(
-            key.to_string(),
-            DualTrackEntry {
-                key: key.to_string(),
-                domain,
-                phase: phase.to_vec(),
-                latent: latent.to_vec(),
-                skeleton,
-                numeric_comparator: sem.numeric_comparator.map(|c| c.as_str().to_string()),
-                numeric_regime: compute_numeric_regime(sem),
-                constraint_signature: Self::build_constraint_signature(sem),
-            },
-        );
+        let entry = DualTrackEntry {
+            key: key.to_string(),
+            namespace: namespace.to_string(),
+            domain,
+            phase: phase.to_vec(),
+            bivector: bivector.to_vec(),
+            latent: latent.to_vec(),
+            skeleton,
+            numeric_comparator: sem.numeric_comparator.map(|c| c.as_str().to_string()),
+            numeric_regime: compute_numeric_regime(sem),
+            constraint_signature: Self::build_constraint_signature(sem),
+        };
+        self.upsert_entry(entry)
     }
 
-    /// Match a node/query section strictly guarding polarity, preconditions, and numeric regimes.
+    /// Match a node/query section strictly guarding namespace isolation, polarity, preconditions,
+    /// numeric regimes, and Clifford non-commutative order orientation via Circular Torus LSH + HNSW.
+    #[allow(clippy::too_many_arguments)]
     pub fn match_skeleton(
         &self,
+        namespace: &str,
+        strict_isolation: bool,
         domain: DomainShardId,
         query_phase: &[f32],
+        query_bivector: &[f32],
         predicted_latent: &[f32],
         sem: &ParsedSemantics,
     ) -> SkeletonMatch {
@@ -260,25 +323,62 @@ impl LocalDualTrackDecoder {
         let mut best_holo = -1.0_f64;
         let mut best_latent = -1.0_f64;
         let mut best_score = -1.0_f64;
+        let candidates_visited: usize;
 
-        for entry in self.entries.values() {
-            if entry.domain != domain {
-                continue;
+        if strict_isolation {
+            let partition_key =
+                Self::build_partition_key(namespace, domain, &query_sig, query_regime.as_deref());
+            let search =
+                self.torus_index
+                    .search_lsh_hnsw(query_phase, Some(&partition_key), 12, 24);
+            candidates_visited = search.candidates_visited;
+            for hit in &search.hits {
+                let Some(entry) = self.entries.get(&hit.scoped_key) else {
+                    continue;
+                };
+                let holo_sim = FhrrEncoder::clifford_torus_similarity(
+                    query_phase,
+                    query_bivector,
+                    &entry.phase,
+                    &entry.bivector,
+                );
+                let latent_sim = vector_cosine(predicted_latent, &entry.latent);
+                let combined = 0.65 * holo_sim + 0.35 * latent_sim.max(0.0);
+                if combined > best_score {
+                    best_score = combined;
+                    best_holo = holo_sim;
+                    best_latent = latent_sim;
+                    best = Some(entry);
+                }
             }
-            if entry.constraint_signature != query_sig {
-                continue;
-            }
-            if entry.numeric_regime != query_regime {
-                continue;
-            }
-            let holo_sim = FhrrEncoder::torus_similarity(query_phase, &entry.phase);
-            let latent_sim = vector_cosine(predicted_latent, &entry.latent);
-            let combined = 0.65 * holo_sim + 0.35 * latent_sim.max(0.0);
-            if combined > best_score {
-                best_score = combined;
-                best_holo = holo_sim;
-                best_latent = latent_sim;
-                best = Some(entry);
+        } else {
+            // Non-isolated public fallback uses global LSH + HNSW top-32 candidate refinement.
+            let search = self.torus_index.search_lsh_hnsw(query_phase, None, 32, 32);
+            candidates_visited = search.candidates_visited;
+            for hit in &search.hits {
+                let Some(entry) = self.entries.get(&hit.scoped_key) else {
+                    continue;
+                };
+                if entry.domain != domain
+                    || entry.constraint_signature != query_sig
+                    || entry.numeric_regime != query_regime
+                {
+                    continue;
+                }
+                let holo_sim = FhrrEncoder::clifford_torus_similarity(
+                    query_phase,
+                    query_bivector,
+                    &entry.phase,
+                    &entry.bivector,
+                );
+                let latent_sim = vector_cosine(predicted_latent, &entry.latent);
+                let combined = 0.65 * holo_sim + 0.35 * latent_sim.max(0.0);
+                if combined > best_score {
+                    best_score = combined;
+                    best_holo = holo_sim;
+                    best_latent = latent_sim;
+                    best = Some(entry);
+                }
             }
         }
 
@@ -288,14 +388,50 @@ impl LocalDualTrackDecoder {
                 holo_sim: best_holo,
                 latent_sim: best_latent,
                 combined_score: best_score,
+                candidates_visited,
             },
             _ => SkeletonMatch {
                 entry: None,
                 holo_sim: best_holo.max(0.0),
                 latent_sim: best_latent.max(0.0),
                 combined_score: best_score.max(0.0),
+                candidates_visited,
             },
         }
+    }
+
+    /// Detect when a skeleton carries multiple interdependent comparator thresholds whose
+    /// naive single-regex substitution would risk contradictory numerical outputs.
+    pub fn has_multi_numeric_rewrite_risk(
+        &self,
+        skel: &ReasoningSkeleton,
+        sem: &ParsedSemantics,
+    ) -> bool {
+        if sem.distilled_proto_id.is_some() {
+            return false;
+        }
+        let Some(live_val) = sem.numeric_value else {
+            return false;
+        };
+        let template_matches = live_template_num_regex()
+            .find_iter(&skel.template_text)
+            .count();
+        if template_matches <= 1 {
+            return false;
+        }
+        match skel.slots.get("liveNumericValue").and_then(|v| v.as_f64()) {
+            Some(prev_val) => (prev_val - live_val).abs() > 1e-6,
+            None => true,
+        }
+    }
+
+    /// Count distinct active isolated namespaces stored in Dual-Track memory.
+    pub fn active_namespaces(&self) -> usize {
+        self.entries
+            .values()
+            .map(|e| e.namespace.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
 
     /// Count stored verified Dual-Track skeletons per domain shard.
@@ -361,7 +497,7 @@ impl LocalDualTrackDecoder {
         bound_slots.insert("liveEntity".into(), json!(sem.entity));
 
         let mut rendered = patched_text.unwrap_or(&skel.template_text).to_string();
-        if patched_text.is_none() {
+        if patched_text.is_none() && sem.distilled_proto_id.is_none() {
             if let (Some(val), Some(cmp)) = (sem.numeric_value, sem.numeric_comparator) {
                 let unit_str = sem.numeric_unit.as_deref().unwrap_or(
                     if sem.domain == DomainShardId::Finance {
@@ -426,9 +562,10 @@ impl LocalDualTrackDecoder {
         out
     }
 
-    /// Clear all stored skeletons.
+    /// Clear all stored skeletons and rebuild an empty Ring-LSH + HNSW index.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.torus_index.clear();
     }
 
     /// Snapshot Dual-Track skeletons for checkpoint persistence.
@@ -438,11 +575,11 @@ impl LocalDualTrackDecoder {
         }
     }
 
-    /// Restore Dual-Track skeletons from checkpoint snapshot.
+    /// Restore Dual-Track skeletons from checkpoint snapshot and rebuild Ring-LSH + HNSW index.
     pub fn deserialize(data: SerializedDualTrackStore, config: DecoderConfig) -> Self {
         let mut dec = Self::new(config);
         for item in data.entries {
-            dec.entries.insert(item.key.clone(), item);
+            dec.upsert_entry(item);
         }
         dec
     }

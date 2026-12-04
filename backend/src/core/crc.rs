@@ -20,6 +20,18 @@ pub struct CalibrationPoint {
     pub timestamp: u64,
 }
 
+fn default_e_value() -> f64 {
+    1.0
+}
+
+fn default_e_threshold() -> f64 {
+    20.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// JSON-serializable state for `ConformalRiskController`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +43,14 @@ pub struct SerializedCrc {
     #[serde(rename = "lambdaT")]
     pub lambda_t: f64,
     pub calib_buffer: Vec<CalibrationPoint>,
+    #[serde(default = "default_e_value")]
+    pub e_value: f64,
+    #[serde(default = "default_e_threshold")]
+    pub e_threshold: f64,
+    #[serde(default)]
+    pub drift_alerts: usize,
+    #[serde(default = "default_true")]
+    pub e_process_enabled: bool,
 }
 
 /// Conformal bound evaluation result at threshold `lambda`.
@@ -40,7 +60,7 @@ pub struct ConformalBound {
     pub upper_bound: f64,
 }
 
-/// Distribution-free Online Conformal Risk Controller (CRC / OCRC).
+/// Distribution-free Online Conformal Risk Controller (CRC / OCRC + Anytime-Valid e-CRC).
 #[derive(Debug, Clone)]
 pub struct ConformalRiskController {
     pub alpha: f64,
@@ -50,6 +70,16 @@ pub struct ConformalRiskController {
     pub lambda_t: f64,
     pub calib_buffer: VecDeque<CalibrationPoint>,
     pub max_window_size: usize,
+    /// Anytime-Valid Ville betting e-detector wealth `E_t >= 1.0`.
+    pub e_value: f64,
+    /// Ville rejection threshold `1 / delta` (default `20.0` for `delta = 0.05`).
+    pub e_threshold: f64,
+    /// Number of non-stationary distribution-shift alerts triggered by `E_t >= e_threshold`.
+    pub drift_alerts: usize,
+    /// Toggle for v2 Anytime-Valid e-process (set `false` to compare against v1 OCRC).
+    pub e_process_enabled: bool,
+    /// Betting fraction `gamma` for the wealth process `1 + gamma * (L_t - alpha)`.
+    pub bet_fraction: f64,
 }
 
 impl ConformalRiskController {
@@ -69,6 +99,11 @@ impl ConformalRiskController {
             lambda_t: 0.0,
             calib_buffer: VecDeque::with_capacity(max_window_size),
             max_window_size,
+            e_value: 1.0,
+            e_threshold: 20.0,
+            drift_alerts: 0,
+            e_process_enabled: true,
+            bet_fraction: 0.85,
         }
     }
 
@@ -129,7 +164,7 @@ impl ConformalRiskController {
         self.lambda_t
     }
 
-    /// Online Adaptive CRC (OCRC) step updating the calibration buffer and `lambda_t`.
+    /// Online Adaptive CRC (OCRC) step with Anytime-Valid Ville Betting E-Process (`e-CRC`).
     pub fn online_update(
         &mut self,
         risk_score: f64,
@@ -150,19 +185,36 @@ impl ConformalRiskController {
         let min_n = self.min_calib_n();
         if n < min_n {
             self.lambda_t = 0.0;
+            self.e_value = 1.0;
             return self.lambda_t;
         }
         if n == min_n {
+            self.e_value = 1.0;
             return self.calibrate_finite_sample(250);
         }
 
-        let effective_loss = if risk_score <= self.lambda_surg() {
-            clamped_loss
-        } else {
-            0.0
-        };
+        let in_trust_region = risk_score <= self.lambda_surg();
+        let effective_loss = if in_trust_region { clamped_loss } else { 0.0 };
         let next_lam = self.lambda_t - self.step_size * (effective_loss - self.alpha);
         self.lambda_t = next_lam.clamp(0.0, self.lambda_max);
+
+        // v2 Anytime-Valid Ville Betting E-Detector (Ramdas-Grünwald e-CRC):
+        // Under H0 (E[L_t] <= alpha), M_t = prod (1 + gamma * (L_i - alpha)) is a nonnegative
+        // supermartingale with P(sup_t M_t >= 1/delta) <= delta. Using the running-reset
+        // Page-CUSUM e-detector E_t = max(1, E_{t-1} * (1 + gamma * (L_t - alpha))) yields
+        // zero-lag exponential detection on sudden non-stationary distribution shifts.
+        if self.e_process_enabled && in_trust_region {
+            let max_safe_gamma = 0.90 / self.alpha.max(0.05);
+            let gamma = self.bet_fraction.clamp(0.1, max_safe_gamma.min(1.5));
+            let wealth_factor = (1.0 + gamma * (clamped_loss - self.alpha)).max(0.05);
+            self.e_value = (self.e_value * wealth_factor).max(1.0);
+
+            if self.e_value >= self.e_threshold {
+                self.drift_alerts += 1;
+                self.lambda_t = (self.lambda_t * 0.42).clamp(0.0, self.lambda_max);
+                self.e_value = 1.0;
+            }
+        }
 
         let bound = self.evaluate_conformal_bound(self.lambda_t);
         if bound.upper_bound > self.alpha + 1e-9 {
@@ -202,6 +254,10 @@ impl ConformalRiskController {
             cold_start_locked: self.is_cold_start_locked(),
             empirical_risk_at_lambda: round_n(bound.empirical_risk, 5),
             conformal_upper_bound: round_n(bound.upper_bound, 5),
+            e_value: round_n(self.e_value, 4),
+            e_threshold: self.e_threshold,
+            drift_alerts: self.drift_alerts,
+            anytime_valid_cert_ok: self.e_value < self.e_threshold,
         }
     }
 
@@ -214,6 +270,10 @@ impl ConformalRiskController {
             step_size: self.step_size,
             lambda_t: self.lambda_t,
             calib_buffer: self.calib_buffer.iter().cloned().collect(),
+            e_value: self.e_value,
+            e_threshold: self.e_threshold,
+            drift_alerts: self.drift_alerts,
+            e_process_enabled: self.e_process_enabled,
         }
     }
 
@@ -228,6 +288,10 @@ impl ConformalRiskController {
         );
         ctrl.lambda_t = data.lambda_t;
         ctrl.calib_buffer = data.calib_buffer.into_iter().collect();
+        ctrl.e_value = data.e_value.max(1.0);
+        ctrl.e_threshold = data.e_threshold.max(2.0);
+        ctrl.drift_alerts = data.drift_alerts;
+        ctrl.e_process_enabled = data.e_process_enabled;
         ctrl
     }
 }
@@ -277,5 +341,41 @@ mod tests {
         let before = crc.lambda_t;
         let after = crc.online_update(unlocked * 0.4, 0.95, None);
         assert!(after < before);
+    }
+
+    #[test]
+    fn anytime_valid_e_process_detects_sudden_distribution_shift() {
+        let mut v1 = ConformalRiskController::new(0.06, 4.0, 0.06, 2.2, 500);
+        v1.e_process_enabled = false;
+        let mut v2 = ConformalRiskController::new(0.06, 4.0, 0.06, 2.2, 500);
+        v2.e_process_enabled = true;
+
+        // 40 nominal clean samples build a generous trust radius in both controllers
+        for i in 0..40 {
+            let risk = if i < 36 { 0.25 } else { 2.8 };
+            let loss = if i < 36 { 0.0 } else { 0.85 };
+            v1.online_update(risk, loss, None);
+            v2.online_update(risk, loss, None);
+        }
+        assert_eq!(v2.drift_alerts, 0);
+        let pre_shift_lambda = v2.lambda_t;
+        assert!(pre_shift_lambda > 1.2, "pre_shift={pre_shift_lambda}");
+
+        // Sudden non-stationary policy shift: previously safe risk=0.65 now suffers 0.90 error
+        for _ in 0..8 {
+            v1.online_update(0.65, 0.90, None);
+            v2.online_update(0.65, 0.90, None);
+        }
+
+        assert!(
+            v2.drift_alerts >= 1,
+            "v2 e-CRC must fire a Ville drift alert within 8 post-shift steps"
+        );
+        assert!(
+            v2.lambda_t < v1.lambda_t * 0.75,
+            "v2 e-CRC lambda ({:.4}) must contract much faster than v1 OCRC ({:.4})",
+            v2.lambda_t,
+            v1.lambda_t
+        );
     }
 }

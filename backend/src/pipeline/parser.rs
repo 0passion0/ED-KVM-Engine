@@ -10,6 +10,7 @@ use crate::core::fhrr::{fnv1a32, Mulberry32};
 use crate::domain::{
     Clause, DomainShardId, EdgeType, NumericComparator, QueryGraph, SheafEdge, SubtaskNode,
 };
+use crate::pipeline::neuro_symbolic::{extract_neuro_symbolic_frame, OnlinePrototypeDistiller};
 use crate::pipeline::tech_qa::{analyze_tech_qa_profile, extract_stress_guards, TopicAtom};
 
 /// Extracted semantic intent frame with separated polarity & numeric boundaries.
@@ -33,6 +34,11 @@ pub struct ParsedSemantics {
     pub sub_intent: Option<String>,
     pub param_guards: Option<Vec<String>>,
     pub is_compound: bool,
+    pub is_tech_qa: bool,
+    pub distilled_proto_id: Option<String>,
+    pub distilled_regime: Option<String>,
+    pub zero_shot_clauses: Option<Vec<Clause>>,
+    pub causal_step_count: usize,
 }
 
 #[inline]
@@ -542,6 +548,7 @@ impl QueryParser {
                 key_tokens.join("+")
             };
 
+            let is_tech_qa = tech_qa.sub_intent.is_some() || tech_qa.tech_domain.is_some();
             return ParsedSemantics {
                 domain: DomainShardId::General,
                 action: "info_query".into(),
@@ -565,6 +572,11 @@ impl QueryParser {
                 sub_intent: tech_qa.sub_intent,
                 param_guards: Some(tech_qa.param_guards),
                 is_compound: tech_qa.compound_sub_intents.len() >= 2 || tech_qa.has_anaphora,
+                is_tech_qa,
+                distilled_proto_id: None,
+                distilled_regime: None,
+                zero_shot_clauses: None,
+                causal_step_count: 0,
             };
         }
 
@@ -1104,58 +1116,141 @@ impl QueryParser {
             sub_intent: None,
             param_guards,
             is_compound,
+            is_tech_qa: false,
+            distilled_proto_id: None,
+            distilled_regime: None,
+            zero_shot_clauses: None,
+            causal_step_count: 0,
         }
     }
 
-    /// Build subproblem topology graph `G = (V, E)` and FHRR clauses for a query.
+    /// Build subproblem topology graph `G = (V, E)` and FHRR clauses for a query
+    /// using the rule-only parser (legacy baseline without online distillation).
     pub fn decompose(&self, query_text: &str) -> (QueryGraph, ParsedSemantics) {
-        let sem = self.extract_semantics(query_text);
+        self.decompose_with_distiller(query_text, None)
+    }
+
+    /// Build subproblem topology graph `G = (V, E)` and FHRR clauses, upgrading unseen
+    /// `General` domain queries via Zero-Shot Neuro-Symbolic extraction + Online Prototype Distillation.
+    pub fn decompose_with_distiller(
+        &self,
+        query_text: &str,
+        distiller: Option<&OnlinePrototypeDistiller>,
+    ) -> (QueryGraph, ParsedSemantics) {
+        let mut sem = self.extract_semantics(query_text);
+
+        // Zero-Shot Neuro-Symbolic & Online Distillation Path:
+        // Activates strictly on unseen domains (`General` + non-tech_qa + `info_query`),
+        // guaranteeing zero regression on all existing rule-covered domains and engineering QA.
+        if let Some(dist) = distiller {
+            if sem.domain == DomainShardId::General && !sem.is_tech_qa && sem.action == "info_query"
+            {
+                let frame = extract_neuro_symbolic_frame(query_text, dist.fhrr_dim);
+                if frame.global_polarity == 1 {
+                    sem.action_polarity = 1;
+                }
+                if !frame.negated_predicates.is_empty() && sem.secondary_constraint.is_none() {
+                    sem.secondary_constraint = Some("zs_neg_scope".to_string());
+                    sem.secondary_polarity = 1;
+                }
+                if let Some(ref num) = frame.numeric {
+                    sem.numeric_value = Some(num.value);
+                    sem.numeric_comparator = Some(num.comparator);
+                    sem.numeric_unit = Some(num.unit.clone());
+                    sem.numeric_metric = Some(format!("zs_metric:{}", num.unit));
+                }
+
+                if let Some(pm) = dist.match_prototype(&frame) {
+                    sem.distilled_proto_id = Some(pm.proto_id.clone());
+                    sem.distilled_regime = pm.distilled_regime.clone();
+                    sem.action = format!("zs::{}", pm.proto_id);
+                    sem.entity = pm.proto_id.clone();
+                    if frame.numeric_count <= 1 {
+                        sem.param_guards = None;
+                    }
+                    sem.causal_step_count = pm.aligned_causal_steps.len();
+                    sem.zero_shot_clauses = Some(pm.aligned_anchor_clauses);
+                } else if !frame.causal_steps.is_empty() {
+                    sem.causal_step_count = frame.causal_steps.len();
+                    let mut zs = vec![Clause {
+                        role: "action".into(),
+                        value: sem.action.clone(),
+                        polarity: sem.action_polarity,
+                        weight: 0.65,
+                        numeric_value: None,
+                        comparator: None,
+                    }];
+                    for step in &frame.causal_steps {
+                        zs.push(Clause {
+                            role: "causal_step".into(),
+                            value: format!("raw_step:{step}"),
+                            polarity: sem.action_polarity,
+                            weight: 3.1,
+                            numeric_value: None,
+                            comparator: None,
+                        });
+                    }
+                    sem.zero_shot_clauses = Some(zs);
+                }
+            }
+        }
+
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
         let mut global_clauses = Vec::new();
 
-        let mut node0_clauses =
-            if sem.domain == DomainShardId::General && sem.action == "info_query" {
-                if let Some(atoms) = &sem.topic_atoms {
-                    if !atoms.is_empty() {
-                        let mut c = vec![
-                            Clause {
-                                role: "domain".into(),
-                                value: sem.domain.as_str().into(),
-                                polarity: 0,
-                                weight: 0.25,
-                                numeric_value: None,
-                                comparator: None,
-                            },
-                            Clause {
-                                role: "action".into(),
-                                value: sem.action.clone(),
-                                polarity: sem.action_polarity,
-                                weight: 0.65,
-                                numeric_value: None,
-                                comparator: None,
-                            },
-                        ];
-                        for atom in atoms {
-                            c.push(Clause {
-                                role: "topic_atom".into(),
-                                value: atom.token.clone(),
-                                polarity: sem.action_polarity,
-                                weight: atom.weight,
-                                numeric_value: None,
-                                comparator: None,
-                            });
-                        }
-                        c
-                    } else {
-                        Self::default_node0_clauses(&sem)
+        let mut node0_clauses = if let Some(zs_clauses) = &sem.zero_shot_clauses {
+            let mut c = vec![Clause {
+                role: "domain".into(),
+                value: sem.domain.as_str().into(),
+                polarity: 0,
+                weight: 0.25,
+                numeric_value: None,
+                comparator: None,
+            }];
+            c.extend(zs_clauses.iter().cloned());
+            c
+        } else if sem.domain == DomainShardId::General && sem.action == "info_query" {
+            if let Some(atoms) = &sem.topic_atoms {
+                if !atoms.is_empty() {
+                    let mut c = vec![
+                        Clause {
+                            role: "domain".into(),
+                            value: sem.domain.as_str().into(),
+                            polarity: 0,
+                            weight: 0.25,
+                            numeric_value: None,
+                            comparator: None,
+                        },
+                        Clause {
+                            role: "action".into(),
+                            value: sem.action.clone(),
+                            polarity: sem.action_polarity,
+                            weight: 0.65,
+                            numeric_value: None,
+                            comparator: None,
+                        },
+                    ];
+                    for atom in atoms {
+                        c.push(Clause {
+                            role: "topic_atom".into(),
+                            value: atom.token.clone(),
+                            polarity: sem.action_polarity,
+                            weight: atom.weight,
+                            numeric_value: None,
+                            comparator: None,
+                        });
                     }
+                    c
                 } else {
                     Self::default_node0_clauses(&sem)
                 }
             } else {
                 Self::default_node0_clauses(&sem)
-            };
+            }
+        } else {
+            Self::default_node0_clauses(&sem)
+        };
 
         if let Some(sec) = &sem.secondary_constraint {
             node0_clauses.push(Clause {
@@ -1202,13 +1297,24 @@ impl QueryParser {
             sem.numeric_metric.as_ref(),
         ) {
             has_node1 = true;
-            let num_clause = Clause {
-                role: "numeric_bound".into(),
-                value: metric.clone(),
-                polarity: 0,
-                weight: 2.4,
-                numeric_value: Some(val),
-                comparator: Some(cmp),
+            let num_clause = if let Some(ref reg) = sem.distilled_regime {
+                Clause {
+                    role: "numeric_bound".into(),
+                    value: reg.clone(),
+                    polarity: 0,
+                    weight: 2.2,
+                    numeric_value: None,
+                    comparator: None,
+                }
+            } else {
+                Clause {
+                    role: "numeric_bound".into(),
+                    value: metric.clone(),
+                    polarity: 0,
+                    weight: 2.4,
+                    numeric_value: Some(val),
+                    comparator: Some(cmp),
+                }
             };
             let node1_clauses = vec![
                 Clause {
@@ -1229,6 +1335,15 @@ impl QueryParser {
                 },
                 num_clause.clone(),
             ];
+            let node1_canonical_key = if let Some(ref reg) = sem.distilled_regime {
+                format!("{}:num_regime:{reg}", sem.domain.as_str())
+            } else {
+                format!(
+                    "{}:num:{metric}:{}:{val}",
+                    sem.domain.as_str(),
+                    cmp.as_str()
+                )
+            };
             nodes.push(SubtaskNode {
                 id: 1,
                 label: format!(
@@ -1238,11 +1353,7 @@ impl QueryParser {
                 ),
                 domain: sem.domain,
                 clauses: node1_clauses,
-                canonical_key: format!(
-                    "{}:num:{metric}:{}:{val}",
-                    sem.domain.as_str(),
-                    cmp.as_str()
-                ),
+                canonical_key: node1_canonical_key,
             });
             global_clauses.push(num_clause);
             edges.push(SheafEdge {

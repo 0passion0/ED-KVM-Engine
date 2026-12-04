@@ -19,18 +19,25 @@ use crate::core::crc::{ConformalRiskController, SerializedCrc};
 use crate::core::fhrr::{FhrrEncoder, FhrrSerializedState};
 use crate::core::sheaf::{CellularSheafEngine, SerializedSheaf};
 use crate::core::ttt_memory::{
-    DomainShardedTttMemory, SerializedDomainShardedTtt, TttUpdateOptions,
+    DomainShardedTttMemory, SerializedDomainShardedTtt, TttUpdateOptions, PUBLIC_NAMESPACE,
 };
 use crate::domain::{
-    current_epoch_ms, round_n, Clause, DiffusionStepLog, DomainShardId, EdkvmConfig, EdkvmMetrics,
-    EdkvmResult, NodeTraceSummary, PartialEdkvmConfig, QueryGraph, QueryTrace, ReasoningSkeleton,
-    RouteTier, SlotValue,
+    current_epoch_ms, round_n, BypassReason, Clause, DecoderMode, DiffusionStepLog, DomainShardId,
+    EdkvmConfig, EdkvmMetrics, EdkvmResult, NodeTraceSummary, PartialEdkvmConfig, QueryGraph,
+    QueryTrace, ReasoningSkeleton, RouteTier, SlotValue,
 };
-use crate::pipeline::decoder::{DecoderConfig, LocalDualTrackDecoder, SerializedDualTrackStore};
+use crate::pipeline::decoder::{
+    DecoderConfig, DualTrackEntry, LocalDualTrackDecoder, SerializedDualTrackStore,
+};
+use crate::pipeline::guard::{RequestScope, SecurityGuard};
 use crate::pipeline::judge::IntelligenceJudge;
+use crate::pipeline::neuro_symbolic::{
+    extract_neuro_symbolic_frame, OnlinePrototypeDistiller, SerializedDistiller,
+};
 use crate::pipeline::parser::{ParsedSemantics, QueryParser};
 use crate::ports::{
     CheckpointStore, OraclePort, OracleResult, OracleRuntimeConfig, SlmRendererPort,
+    UpstreamChatContext,
 };
 
 /// Execution controls for `EdkvmEngine::process_query`.
@@ -42,6 +49,10 @@ pub struct ProcessQueryOptions {
     pub force_audit: bool,
     /// Deterministic uniform `[0.0, 1.0)` override for reproducible shadow auditing.
     pub audit_rng_sample: Option<f64>,
+    /// Tenant, user, system-prompt, and Agent tool isolation scope.
+    pub scope: RequestScope,
+    /// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle bypass.
+    pub upstream_context: Option<UpstreamChatContext>,
 }
 
 /// Interactive FHRR algebra & analogical transfer diagnostics payload.
@@ -76,21 +87,25 @@ pub struct CheckpointSaveSummary {
 #[derive(Debug, Clone)]
 pub enum DeferredEvolutionJob {
     ShadowAuditPathA {
+        namespace: String,
         query_text: String,
         response_text: String,
         graph: QueryGraph,
         semantics: ParsedSemantics,
         global_key: Vec<f32>,
         global_phase: Vec<f32>,
+        global_bivector: Vec<f32>,
         risk_score: f64,
     },
     SurgicalWriteback {
+        namespace: String,
         query_text: String,
         response_text: String,
         graph: QueryGraph,
         semantics: ParsedSemantics,
         global_key: Vec<f32>,
         global_phase: Vec<f32>,
+        global_bivector: Vec<f32>,
         node_keys: BTreeMap<usize, Vec<f32>>,
         pinned_patches: BTreeMap<usize, Vec<f32>>,
         repaired_sections: BTreeMap<usize, Vec<f32>>,
@@ -99,12 +114,15 @@ pub enum DeferredEvolutionJob {
         run_audit: bool,
     },
     OracleWriteback {
+        namespace: String,
         graph: QueryGraph,
         semantics: ParsedSemantics,
         global_key: Vec<f32>,
         global_phase: Vec<f32>,
+        global_bivector: Vec<f32>,
         node_keys: BTreeMap<usize, Vec<f32>>,
         node_phases: BTreeMap<usize, Vec<f32>>,
+        node_bivectors: BTreeMap<usize, Vec<f32>>,
         oracle_res: OracleResult,
         risk_score: f64,
         counterfactual_loss: f64,
@@ -126,6 +144,53 @@ struct TelemetrySnapshot {
     rolling_intels: Vec<f64>,
     shadow_audit_count: usize,
     total_latency_ms: f64,
+    #[serde(default)]
+    guard_bypass_count: usize,
+    #[serde(default)]
+    pii_blocked_count: usize,
+}
+
+/// Filename for the append-only incremental JSONL Write-Ahead Log.
+pub const WAL_FILENAME: &str = "checkpoint.wal.jsonl";
+
+/// Incremental delta operation persisted in the Write-Ahead Log (`checkpoint.wal.jsonl`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WalOp {
+    UpsertSkeleton { entry: Box<DualTrackEntry> },
+    DistillSnapshot { distiller: SerializedDistiller },
+    CrcSample { risk_score: f64, loss: f64 },
+    Reset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WalRecord {
+    lsn: u64,
+    timestamp: u64,
+    checksum: u32,
+    payload: WalOp,
+}
+
+impl WalRecord {
+    fn compute_checksum(lsn: u64, payload: &WalOp) -> u32 {
+        let encoded = serde_json::to_string(payload).unwrap_or_default();
+        crate::core::fhrr::fnv1a32(&format!("{lsn}:{encoded}"))
+    }
+
+    fn new(lsn: u64, payload: WalOp) -> Self {
+        let checksum = Self::compute_checksum(lsn, &payload);
+        Self {
+            lsn,
+            timestamp: current_epoch_ms(),
+            checksum,
+            payload,
+        }
+    }
+
+    fn is_checksum_valid(&self) -> bool {
+        Self::compute_checksum(self.lsn, &self.payload) == self.checksum
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,12 +198,16 @@ struct TelemetrySnapshot {
 struct FullCheckpointPayload {
     version: u32,
     saved_at: u64,
+    #[serde(default)]
+    base_lsn: u64,
     config: EdkvmConfig,
     fhrr: FhrrSerializedState,
     ttt: SerializedDomainShardedTtt,
     sheaf: SerializedSheaf,
     crc: SerializedCrc,
     dual_track: SerializedDualTrackStore,
+    #[serde(default)]
+    distiller: SerializedDistiller,
     telemetry: TelemetrySnapshot,
 }
 
@@ -151,6 +220,7 @@ pub struct EdkvmEngine {
     pub crc: ConformalRiskController,
     pub parser: QueryParser,
     pub decoder: LocalDualTrackDecoder,
+    pub distiller: OnlinePrototypeDistiller,
     pub judge: IntelligenceJudge,
 
     oracle: Arc<dyn OraclePort>,
@@ -166,10 +236,19 @@ pub struct EdkvmEngine {
     total_oracle_tokens_used: usize,
     rolling_intels: VecDeque<f64>,
     shadow_audit_count: usize,
+    guard_bypass_count: usize,
+    pii_blocked_count: usize,
     total_latency_ms: f64,
     last_checkpoint_at: Option<u64>,
     recent_traces: VecDeque<QueryTrace>,
     rng_counter: u64,
+
+    wal_lsn: u64,
+    wal_appends: usize,
+    wal_bytes_written: u64,
+    wal_compactions: usize,
+    wal_replayed_records: usize,
+    wal_skipped_corrupted: usize,
 }
 
 impl EdkvmEngine {
@@ -203,6 +282,7 @@ impl EdkvmEngine {
             local_slm_base_url: config.local_decoder_base_url.clone(),
             local_slm_model: config.local_decoder_model.clone(),
         });
+        let distiller = OnlinePrototypeDistiller::new(config.fhrr_dim);
 
         let mut engine = Self {
             config,
@@ -212,6 +292,7 @@ impl EdkvmEngine {
             crc,
             parser,
             decoder,
+            distiller,
             judge: IntelligenceJudge,
             oracle,
             slm,
@@ -225,10 +306,18 @@ impl EdkvmEngine {
             total_oracle_tokens_used: 0,
             rolling_intels: VecDeque::with_capacity(200),
             shadow_audit_count: 0,
+            guard_bypass_count: 0,
+            pii_blocked_count: 0,
             total_latency_ms: 0.0,
             last_checkpoint_at: None,
             recent_traces: VecDeque::with_capacity(60),
             rng_counter: 0,
+            wal_lsn: 0,
+            wal_appends: 0,
+            wal_bytes_written: 0,
+            wal_compactions: 0,
+            wal_replayed_records: 0,
+            wal_skipped_corrupted: 0,
         };
 
         if auto_load_checkpoint {
@@ -276,6 +365,7 @@ impl EdkvmEngine {
             500,
         );
         self.decoder.clear();
+        self.distiller.clear();
         self.reference_qa.clear();
         self.total_queries = 0;
         self.path_a_count = 0;
@@ -285,8 +375,41 @@ impl EdkvmEngine {
         self.total_oracle_tokens_used = 0;
         self.rolling_intels.clear();
         self.shadow_audit_count = 0;
+        self.guard_bypass_count = 0;
+        self.pii_blocked_count = 0;
         self.total_latency_ms = 0.0;
         self.recent_traces.clear();
+        self.append_wal(WalOp::Reset);
+    }
+
+    fn ttt_namespace<'a>(&self, namespace: &'a str) -> &'a str {
+        if self.config.strict_tenant_isolation {
+            namespace
+        } else {
+            PUBLIC_NAMESPACE
+        }
+    }
+
+    fn append_wal(&mut self, op: WalOp) {
+        if !self.config.enable_wal {
+            return;
+        }
+        self.wal_lsn = self.wal_lsn.saturating_add(1);
+        let record = WalRecord::new(self.wal_lsn, op);
+        if let Ok(val) = serde_json::to_value(&record) {
+            if let Ok(bytes) = self
+                .store
+                .append_wal_line(&self.config.data_dir, WAL_FILENAME, &val)
+            {
+                self.wal_appends += 1;
+                self.wal_bytes_written = self.wal_bytes_written.saturating_add(bytes as u64);
+            }
+        }
+    }
+
+    /// Count of corrupted or truncated WAL tail records safely skipped during the last replay.
+    pub fn wal_skipped_corrupted(&self) -> usize {
+        self.wal_skipped_corrupted
     }
 
     /// Validate and apply a partial runtime configuration update.
@@ -333,6 +456,21 @@ impl EdkvmEngine {
         if let Some(model) = partial.local_decoder_model {
             self.config.local_decoder_model = model;
         }
+        if let Some(v) = partial.strict_tenant_isolation {
+            self.config.strict_tenant_isolation = v;
+        }
+        if let Some(v) = partial.enable_pii_guard {
+            self.config.enable_pii_guard = v;
+        }
+        if let Some(v) = partial.bypass_volatile_intents {
+            self.config.bypass_volatile_intents = v;
+        }
+        if let Some(v) = partial.enable_zero_shot_distillation {
+            self.config.enable_zero_shot_distillation = v;
+        }
+        if let Some(v) = partial.enable_wal {
+            self.config.enable_wal = v;
+        }
 
         self.config.clamp_invariants();
         self.crc.alpha = self.config.alpha;
@@ -367,37 +505,157 @@ impl EdkvmEngine {
         rng.next_f64()
     }
 
-    /// Execute a query end-to-end, optionally returning deferred background evolution work.
+    /// Execute a query end-to-end, enforcing tenant isolation, PII/credential guards,
+    /// Agent tool-loop bypass, and multi-numeric rewrite safety.
     pub async fn process_query(
         &mut self,
         query_text: &str,
         opts: ProcessQueryOptions,
     ) -> EdkvmResult<(QueryTrace, Option<DeferredEvolutionJob>)> {
         let t0 = Instant::now();
+        let namespace = opts
+            .scope
+            .namespace_key(self.config.strict_tenant_isolation);
+        let oracle_cfg = self.oracle_runtime_config();
+        let full_prompt_tokens_est = estimate_tokens(query_text) + 90;
+
+        // Stage 0: Security, PII/Credential & Agent Tool-Loop Pre-Lookup Bypass
+        let mut guard_reason =
+            SecurityGuard::inspect_request(query_text, &opts.scope, &self.config);
+        if guard_reason.is_bypassed() {
+            self.guard_bypass_count += 1;
+            if guard_reason == BypassReason::PiiCredential {
+                self.pii_blocked_count += 1;
+            }
+            self.path_c_count += 1;
+            let oracle_res = self
+                .oracle
+                .call_with_context(
+                    query_text,
+                    opts.upstream_context.as_ref(),
+                    &oracle_cfg,
+                    &self.reference_qa,
+                )
+                .await?;
+            let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+            self.total_queries += 1;
+            self.total_latency_ms += latency_ms;
+            self.total_prompt_tokens_est += full_prompt_tokens_est;
+            self.total_oracle_tokens_used += oracle_res.tokens_used;
+            self.record_intel(1.0);
+
+            let now_ms = current_epoch_ms();
+            let mut steps = vec![format!(
+                "安全/Agent 守卫触发直通旁路（原因：{}，命名空间：{}）",
+                guard_reason.as_str(),
+                namespace
+            )];
+            steps.push(
+                "已跳过流形检索与 TTT/骨架写回（no-store），杜绝跨用户数据或实时状态污染".into(),
+            );
+            let trace = QueryTrace {
+                trace_id: format!("tr_{now_ms}_{}", self.total_queries),
+                timestamp: now_ms,
+                query_text: query_text.to_string(),
+                domain: DomainShardId::General,
+                route: RouteTier::FullOracle,
+                latency_ms,
+                risk_score: round_n(self.config.lambda_max, 5),
+                surprise_pre: round_n(self.config.lambda_max, 5),
+                sheaf_energy_before: 0.0,
+                sheaf_energy_after: 0.0,
+                lambda_at_decision: round_n(self.crc.lambda_t, 5),
+                lambda_surg_at_decision: round_n(self.crc.lambda_surg(), 5),
+                cold_start_locked: self.crc.is_cold_start_locked(),
+                tokens_prompt_est: full_prompt_tokens_est,
+                tokens_oracle_used: oracle_res.tokens_used,
+                tokens_saved_est: 0,
+                clauses: Vec::new(),
+                phase_preview: Vec::new(),
+                nodes: Vec::new(),
+                edge_obstructions: Vec::new(),
+                diffusion_curve: vec![DiffusionStepLog {
+                    step: 0,
+                    total_energy: 0.0,
+                }],
+                patch_query: None,
+                patch_response: None,
+                dual_track_slots: oracle_res.slots,
+                reasoning_steps: steps,
+                response_text: oracle_res.text,
+                shadow_audited: false,
+                audit_divergence: None,
+                equivalent_intel: Some(1.0),
+                namespace,
+                guard_reason,
+                writeback_skipped: true,
+                tool_calls: oracle_res.tool_calls,
+            };
+            if self.recent_traces.len() >= 60 {
+                self.recent_traces.pop_back();
+            }
+            self.recent_traces.push_front(trace.clone());
+            return Ok((trace, None));
+        }
 
         // Stage 1: FHRR Holographic Encoding & Topology Decomposition
-        let (graph, semantics) = self.parser.decompose(query_text);
+        let distiller_opt = self
+            .config
+            .enable_zero_shot_distillation
+            .then_some(&self.distiller);
+        let (mut graph, semantics) = self
+            .parser
+            .decompose_with_distiller(query_text, distiller_opt);
+        if let Some(ctx_summary) = opts
+            .scope
+            .multi_turn_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ctx_hash = crate::core::fhrr::fnv1a32(ctx_summary);
+            graph.global_clauses.push(Clause {
+                role: "conversation_context".to_string(),
+                value: format!("ctx_{ctx_hash:08x}"),
+                polarity: 0,
+                weight: 2.2,
+                numeric_value: None,
+                comparator: None,
+            });
+        }
         let global_encoded = self.encoder.encode_clauses(&graph.global_clauses);
 
         // Stage 2: Domain-Sharded TTT Resonance & Epistemic Surprise
         let mut sections = BTreeMap::new();
         let mut node_keys = BTreeMap::new();
         let mut node_phases = BTreeMap::new();
+        let mut node_bivectors = BTreeMap::new();
         let mut node_surprises = BTreeMap::new();
         let mut node_holo_sims = BTreeMap::new();
         let mut node_matched_skeletons = BTreeMap::new();
 
+        let ttt_ns = self.ttt_namespace(&namespace).to_string();
         let mut s_pre_total = 0.0_f64;
         for node in &graph.nodes {
             let enc = self.encoder.encode_clauses(&node.clauses);
-            let ttt_res = self
-                .ttt_mem
-                .forward_with_surprise(graph.domain, &enc.key, 0.25);
-            let skel_match =
-                self.decoder
-                    .match_skeleton(graph.domain, &enc.phase, &ttt_res.v_hat, &semantics);
+            let ttt_res = self.ttt_mem.forward_with_surprise_for_namespace(
+                graph.domain,
+                &ttt_ns,
+                &enc.key,
+                0.25,
+            );
+            let skel_match = self.decoder.match_skeleton(
+                &namespace,
+                self.config.strict_tenant_isolation,
+                graph.domain,
+                &enc.phase,
+                &enc.bivector,
+                &ttt_res.v_hat,
+                &semantics,
+            );
             node_keys.insert(node.id, enc.key);
             node_phases.insert(node.id, enc.phase);
+            node_bivectors.insert(node.id, enc.bivector);
             sections.insert(node.id, ttt_res.v_hat);
             node_surprises.insert(node.id, ttt_res.surprise);
             s_pre_total += ttt_res.surprise;
@@ -405,12 +663,18 @@ impl EdkvmEngine {
             node_matched_skeletons.insert(node.id, skel_match.entry.map(|e| e.skeleton));
         }
 
-        let global_ttt =
-            self.ttt_mem
-                .forward_with_surprise(graph.domain, &global_encoded.key, 0.25);
+        let global_ttt = self.ttt_mem.forward_with_surprise_for_namespace(
+            graph.domain,
+            &ttt_ns,
+            &global_encoded.key,
+            0.25,
+        );
         let global_match = self.decoder.match_skeleton(
+            &namespace,
+            self.config.strict_tenant_isolation,
             graph.domain,
             &global_encoded.phase,
+            &global_encoded.bivector,
             &global_ttt.v_hat,
             &semantics,
         );
@@ -450,8 +714,26 @@ impl EdkvmEngine {
                 RouteTier::FullOracle
             };
         }
+        if matches!(route, RouteTier::LocalDirect | RouteTier::SurgicalPatch)
+            && self.config.decoder_mode == DecoderMode::Skeleton
+        {
+            let candidate_skel = global_match
+                .entry
+                .as_ref()
+                .map(|e| &e.skeleton)
+                .or_else(|| node_matched_skeletons.get(&0).and_then(|s| s.as_ref()));
+            if let Some(skel) = candidate_skel {
+                if self
+                    .decoder
+                    .has_multi_numeric_rewrite_risk(skel, &semantics)
+                {
+                    route = RouteTier::FullOracle;
+                    guard_reason = BypassReason::MultiNumericGuard;
+                    self.guard_bypass_count += 1;
+                }
+            }
+        }
 
-        let full_prompt_tokens_est = estimate_tokens(query_text) + 90;
         let mut tokens_oracle_used = 0_usize;
         let response_text: String;
         let dual_track_slots: BTreeMap<String, SlotValue>;
@@ -466,6 +748,8 @@ impl EdkvmEngine {
         let mut shadow_audited = false;
         let mut audit_divergence: Option<f64> = None;
         let mut equivalent_intel: Option<f64> = None;
+        let mut writeback_skipped = false;
+        let mut tool_calls: Option<Vec<serde_json::Value>> = None;
         let mut conclusion_code = global_match
             .entry
             .as_ref()
@@ -473,7 +757,6 @@ impl EdkvmEngine {
             .unwrap_or_else(|| "PENDING".into());
         let mut deferred_job: Option<DeferredEvolutionJob> = None;
 
-        let oracle_cfg = self.oracle_runtime_config();
         let rng_val = self.next_audit_sample(opts.audit_rng_sample);
         let should_audit = opts.force_audit || rng_val < self.config.audit_prob;
 
@@ -494,30 +777,48 @@ impl EdkvmEngine {
                     if opts.sync_background {
                         let oracle_res = self
                             .oracle
-                            .call(query_text, &oracle_cfg, &self.reference_qa)
+                            .call_with_context(
+                                query_text,
+                                opts.upstream_context.as_ref(),
+                                &oracle_cfg,
+                                &self.reference_qa,
+                            )
                             .await?;
                         let loss_val = self
                             .judge
                             .evaluate_divergence(&response_text, &oracle_res.text);
                         audit_divergence = Some(loss_val);
                         equivalent_intel = Some(round_n(1.0 - loss_val, 4));
-                        self.apply_audit_outcome(
-                            &graph,
-                            &semantics,
-                            &global_encoded.key,
-                            &global_encoded.phase,
-                            risk_score,
-                            loss_val,
-                            &oracle_res,
-                        );
+                        if SecurityGuard::inspect_response(&oracle_res.text, &self.config)
+                            .is_bypassed()
+                        {
+                            writeback_skipped = true;
+                            guard_reason = BypassReason::PiiCredential;
+                            self.pii_blocked_count += 1;
+                            self.guard_bypass_count += 1;
+                        } else {
+                            self.apply_audit_outcome(
+                                &namespace,
+                                &graph,
+                                &semantics,
+                                &global_encoded.key,
+                                &global_encoded.phase,
+                                &global_encoded.bivector,
+                                risk_score,
+                                loss_val,
+                                &oracle_res,
+                            );
+                        }
                     } else {
                         deferred_job = Some(DeferredEvolutionJob::ShadowAuditPathA {
+                            namespace: namespace.clone(),
                             query_text: query_text.to_string(),
                             response_text: response_text.clone(),
                             graph: graph.clone(),
                             semantics: semantics.clone(),
                             global_key: global_encoded.key.clone(),
                             global_phase: global_encoded.phase.clone(),
+                            global_bivector: global_encoded.bivector.clone(),
                             risk_score,
                         });
                     }
@@ -582,13 +883,24 @@ impl EdkvmEngine {
                 dual_track_slots = decoded.slots;
                 reasoning_steps = patch_res.reasoning_steps.clone();
 
-                if opts.sync_background {
+                let response_guard = SecurityGuard::inspect_response(&patch_res.text, &self.config);
+                if response_guard.is_bypassed() {
+                    writeback_skipped = true;
+                    guard_reason = response_guard;
+                    self.pii_blocked_count += 1;
+                    self.guard_bypass_count += 1;
+                } else if opts.sync_background {
                     let mut audit_intel = None;
                     if should_audit {
                         shadow_audited = true;
                         let full_oracle = self
                             .oracle
-                            .call(query_text, &oracle_cfg, &self.reference_qa)
+                            .call_with_context(
+                                query_text,
+                                opts.upstream_context.as_ref(),
+                                &oracle_cfg,
+                                &self.reference_qa,
+                            )
                             .await?;
                         let loss_val = self
                             .judge
@@ -599,10 +911,12 @@ impl EdkvmEngine {
                         audit_intel = Some(loss_val);
                     }
                     self.apply_surgical_writeback(
+                        &namespace,
                         &graph,
                         &semantics,
                         &global_encoded.key,
                         &global_encoded.phase,
+                        &global_encoded.bivector,
                         &node_keys,
                         &pinned_patches,
                         &diffusion.repaired_sections,
@@ -615,12 +929,14 @@ impl EdkvmEngine {
                         shadow_audited = true;
                     }
                     deferred_job = Some(DeferredEvolutionJob::SurgicalWriteback {
+                        namespace: namespace.clone(),
                         query_text: query_text.to_string(),
                         response_text: response_text.clone(),
                         graph: graph.clone(),
                         semantics: semantics.clone(),
                         global_key: global_encoded.key.clone(),
                         global_phase: global_encoded.phase.clone(),
+                        global_bivector: global_encoded.bivector.clone(),
                         node_keys,
                         pinned_patches,
                         repaired_sections: diffusion.repaired_sections,
@@ -634,55 +950,78 @@ impl EdkvmEngine {
                 self.path_c_count += 1;
                 let oracle_res = self
                     .oracle
-                    .call(query_text, &oracle_cfg, &self.reference_qa)
+                    .call_with_context(
+                        query_text,
+                        opts.upstream_context.as_ref(),
+                        &oracle_cfg,
+                        &self.reference_qa,
+                    )
                     .await?;
                 response_text = oracle_res.text.clone();
                 dual_track_slots = oracle_res.slots.clone();
                 reasoning_steps = oracle_res.reasoning_steps.clone();
                 conclusion_code = oracle_res.conclusion_code.clone();
                 tokens_oracle_used = oracle_res.tokens_used;
+                tool_calls = oracle_res.tool_calls.clone();
                 equivalent_intel = Some(1.0);
                 self.record_intel(1.0);
 
-                let local_draft = self
-                    .decoder
-                    .render(
-                        &graph,
-                        &semantics,
-                        global_match.entry.as_ref().map(|e| &e.skeleton),
-                        None,
-                        None,
-                        &self.slm,
-                    )
-                    .await;
-                let counterfactual_loss = self
-                    .judge
-                    .evaluate_divergence(&local_draft.text, &oracle_res.text);
-
-                if opts.sync_background {
-                    self.apply_oracle_writeback(
-                        &graph,
-                        &semantics,
-                        &global_encoded.key,
-                        &global_encoded.phase,
-                        &node_keys,
-                        &node_phases,
-                        &oracle_res,
-                        risk_score,
-                        counterfactual_loss,
-                    );
+                let response_guard =
+                    SecurityGuard::inspect_response(&oracle_res.text, &self.config);
+                if response_guard.is_bypassed() || oracle_res.tool_calls.is_some() {
+                    writeback_skipped = true;
+                    if response_guard.is_bypassed() {
+                        guard_reason = response_guard;
+                        self.pii_blocked_count += 1;
+                        self.guard_bypass_count += 1;
+                    }
                 } else {
-                    deferred_job = Some(DeferredEvolutionJob::OracleWriteback {
-                        graph: graph.clone(),
-                        semantics: semantics.clone(),
-                        global_key: global_encoded.key.clone(),
-                        global_phase: global_encoded.phase.clone(),
-                        node_keys,
-                        node_phases,
-                        oracle_res,
-                        risk_score,
-                        counterfactual_loss,
-                    });
+                    let local_draft = self
+                        .decoder
+                        .render(
+                            &graph,
+                            &semantics,
+                            global_match.entry.as_ref().map(|e| &e.skeleton),
+                            None,
+                            None,
+                            &self.slm,
+                        )
+                        .await;
+                    let counterfactual_loss = self
+                        .judge
+                        .evaluate_divergence(&local_draft.text, &oracle_res.text);
+
+                    if opts.sync_background {
+                        self.apply_oracle_writeback(
+                            &namespace,
+                            &graph,
+                            &semantics,
+                            &global_encoded.key,
+                            &global_encoded.phase,
+                            &global_encoded.bivector,
+                            &node_keys,
+                            &node_phases,
+                            &node_bivectors,
+                            &oracle_res,
+                            risk_score,
+                            counterfactual_loss,
+                        );
+                    } else {
+                        deferred_job = Some(DeferredEvolutionJob::OracleWriteback {
+                            namespace: namespace.clone(),
+                            graph: graph.clone(),
+                            semantics: semantics.clone(),
+                            global_key: global_encoded.key.clone(),
+                            global_phase: global_encoded.phase.clone(),
+                            global_bivector: global_encoded.bivector.clone(),
+                            node_keys,
+                            node_phases,
+                            node_bivectors,
+                            oracle_res,
+                            risk_score,
+                            counterfactual_loss,
+                        });
+                    }
                 }
             }
         }
@@ -760,6 +1099,10 @@ impl EdkvmEngine {
             shadow_audited,
             audit_divergence,
             equivalent_intel,
+            namespace,
+            guard_reason,
+            writeback_skipped,
+            tool_calls,
         };
 
         if self.recent_traces.len() >= 60 {
@@ -773,10 +1116,12 @@ impl EdkvmEngine {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_audit_outcome(
         &mut self,
+        namespace: &str,
         graph: &QueryGraph,
         semantics: &ParsedSemantics,
         global_key: &[f32],
         global_phase: &[f32],
+        global_bivector: &[f32],
         risk_score: f64,
         loss_val: f64,
         oracle_res: &OracleResult,
@@ -784,30 +1129,51 @@ impl EdkvmEngine {
         self.shadow_audit_count += 1;
         self.record_intel(1.0 - loss_val);
         self.crc.online_update(risk_score, loss_val, None);
+        self.append_wal(WalOp::CrcSample {
+            risk_score,
+            loss: loss_val,
+        });
 
         if loss_val > self.config.alpha {
+            if SecurityGuard::inspect_response(&oracle_res.text, &self.config).is_bypassed() {
+                self.pii_blocked_count += 1;
+                self.guard_bypass_count += 1;
+                return;
+            }
             let v_target = self.parser.encode_target_stalk(
                 &oracle_res.conclusion_code,
                 &graph.intent_signature,
                 semantics,
             );
-            self.ttt_mem.ttt_online_update(
+            let ttt_ns = self.ttt_namespace(namespace).to_string();
+            self.ttt_mem.ttt_online_update_for_namespace(
                 graph.domain,
+                &ttt_ns,
                 global_key,
                 &v_target,
                 TttUpdateOptions::default(),
             );
-            self.store_oracle_skeleton(graph, semantics, global_phase, &v_target, oracle_res);
+            self.store_oracle_skeleton(
+                namespace,
+                graph,
+                semantics,
+                global_phase,
+                global_bivector,
+                &v_target,
+                oracle_res,
+            );
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_surgical_writeback(
         &mut self,
+        namespace: &str,
         graph: &QueryGraph,
         semantics: &ParsedSemantics,
         global_key: &[f32],
         global_phase: &[f32],
+        global_bivector: &[f32],
         node_keys: &BTreeMap<usize, Vec<f32>>,
         pinned_patches: &BTreeMap<usize, Vec<f32>>,
         repaired_sections: &BTreeMap<usize, Vec<f32>>,
@@ -815,10 +1181,12 @@ impl EdkvmEngine {
         risk_score: f64,
         audit_loss: Option<f64>,
     ) {
+        let ttt_ns = self.ttt_namespace(namespace).to_string();
         for (node_id, patch_vec) in pinned_patches {
             if let Some(nk) = node_keys.get(node_id) {
-                self.ttt_mem.ttt_online_update(
+                self.ttt_mem.ttt_online_update_for_namespace(
                     graph.domain,
+                    &ttt_ns,
                     nk,
                     patch_vec,
                     TttUpdateOptions::default(),
@@ -830,36 +1198,53 @@ impl EdkvmEngine {
             &graph.intent_signature,
             semantics,
         );
-        self.ttt_mem.ttt_online_update(
+        self.ttt_mem.ttt_online_update_for_namespace(
             graph.domain,
+            &ttt_ns,
             global_key,
             &v_global,
             TttUpdateOptions::default(),
         );
         self.sheaf
             .fine_tune_restriction_maps(repaired_sections, &graph.edges, 0.04);
-        self.store_oracle_skeleton(graph, semantics, global_phase, &v_global, patch_res);
+        self.store_oracle_skeleton(
+            namespace,
+            graph,
+            semantics,
+            global_phase,
+            global_bivector,
+            &v_global,
+            patch_res,
+        );
 
         if let Some(loss_val) = audit_loss {
             self.shadow_audit_count += 1;
             self.record_intel(1.0 - loss_val);
             self.crc.online_update(risk_score, loss_val, None);
+            self.append_wal(WalOp::CrcSample {
+                risk_score,
+                loss: loss_val,
+            });
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_oracle_writeback(
         &mut self,
+        namespace: &str,
         graph: &QueryGraph,
         semantics: &ParsedSemantics,
         global_key: &[f32],
         global_phase: &[f32],
+        global_bivector: &[f32],
         node_keys: &BTreeMap<usize, Vec<f32>>,
         node_phases: &BTreeMap<usize, Vec<f32>>,
+        node_bivectors: &BTreeMap<usize, Vec<f32>>,
         oracle_res: &OracleResult,
         risk_score: f64,
         counterfactual_loss: f64,
     ) {
+        let ttt_ns = self.ttt_namespace(namespace).to_string();
         let mut oracle_sections = BTreeMap::new();
         for node in &graph.nodes {
             let target_vec = self.parser.encode_target_stalk(
@@ -869,24 +1254,34 @@ impl EdkvmEngine {
             );
             oracle_sections.insert(node.id, target_vec.clone());
             if let Some(nk) = node_keys.get(&node.id) {
-                self.ttt_mem.ttt_online_update(
+                self.ttt_mem.ttt_online_update_for_namespace(
                     graph.domain,
+                    &ttt_ns,
                     nk,
                     &target_vec,
                     TttUpdateOptions::default(),
                 );
             }
             if let Some(np) = node_phases.get(&node.id) {
+                let nb = node_bivectors
+                    .get(&node.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let skel =
                     Self::build_skeleton(graph.domain, &node.canonical_key, semantics, oracle_res);
-                self.decoder.upsert_skeleton(
+                let entry = self.decoder.upsert_skeleton(
+                    namespace,
                     &node.canonical_key,
                     graph.domain,
                     np,
+                    nb,
                     &target_vec,
                     skel,
                     semantics,
                 );
+                self.append_wal(WalOp::UpsertSkeleton {
+                    entry: Box::new(entry),
+                });
             }
         }
 
@@ -895,25 +1290,141 @@ impl EdkvmEngine {
             &graph.intent_signature,
             semantics,
         );
-        self.ttt_mem.ttt_online_update(
+        self.ttt_mem.ttt_online_update_for_namespace(
             graph.domain,
+            &ttt_ns,
             global_key,
             &v_global,
             TttUpdateOptions::default(),
         );
         self.sheaf
             .fine_tune_restriction_maps(&oracle_sections, &graph.edges, 0.05);
-        self.store_oracle_skeleton(graph, semantics, global_phase, &v_global, oracle_res);
+        self.store_oracle_skeleton(
+            namespace,
+            graph,
+            semantics,
+            global_phase,
+            global_bivector,
+            &v_global,
+            oracle_res,
+        );
+
+        // Online Oracle Prototype Distillation for unseen `General` domains:
+        if self.config.enable_zero_shot_distillation
+            && graph.domain == DomainShardId::General
+            && !semantics.is_tech_qa
+        {
+            let frame = extract_neuro_symbolic_frame(&graph.query_text, self.config.fhrr_dim);
+            self.distiller.distill_from_oracle(
+                &graph.query_text,
+                &oracle_res.text,
+                &oracle_res.conclusion_code,
+                &frame,
+            );
+            self.append_wal(WalOp::DistillSnapshot {
+                distiller: self.distiller.serialize(),
+            });
+            let (d_graph, d_sem) = self
+                .parser
+                .decompose_with_distiller(&graph.query_text, Some(&self.distiller));
+            if d_sem.distilled_proto_id.is_some() {
+                let d_global_enc = self.encoder.encode_clauses(&d_graph.global_clauses);
+                let distill_opts = TttUpdateOptions {
+                    inner_steps: 5,
+                    ..Default::default()
+                };
+                let mut d_sections = BTreeMap::new();
+                for node in &d_graph.nodes {
+                    let n_enc = self.encoder.encode_clauses(&node.clauses);
+                    let n_target = self.parser.encode_target_stalk(
+                        &oracle_res.conclusion_code,
+                        &node.canonical_key,
+                        &d_sem,
+                    );
+                    d_sections.insert(node.id, n_target.clone());
+                    self.ttt_mem.ttt_online_update_for_namespace(
+                        d_graph.domain,
+                        &ttt_ns,
+                        &n_enc.key,
+                        &n_target,
+                        distill_opts,
+                    );
+                    let skel = Self::build_skeleton(
+                        d_graph.domain,
+                        &node.canonical_key,
+                        &d_sem,
+                        oracle_res,
+                    );
+                    let entry = self.decoder.upsert_skeleton(
+                        namespace,
+                        &node.canonical_key,
+                        d_graph.domain,
+                        &n_enc.phase,
+                        &n_enc.bivector,
+                        &n_target,
+                        skel,
+                        &d_sem,
+                    );
+                    self.append_wal(WalOp::UpsertSkeleton {
+                        entry: Box::new(entry),
+                    });
+                }
+                let d_v_global = self.parser.encode_target_stalk(
+                    &oracle_res.conclusion_code,
+                    &d_graph.intent_signature,
+                    &d_sem,
+                );
+                self.ttt_mem.ttt_online_update_for_namespace(
+                    d_graph.domain,
+                    &ttt_ns,
+                    &d_global_enc.key,
+                    &d_v_global,
+                    distill_opts,
+                );
+                if !d_graph.edges.is_empty() {
+                    self.sheaf
+                        .fine_tune_restriction_maps(&d_sections, &d_graph.edges, 0.05);
+                }
+                self.store_oracle_skeleton(
+                    namespace,
+                    &d_graph,
+                    &d_sem,
+                    &d_global_enc.phase,
+                    &d_global_enc.bivector,
+                    &d_v_global,
+                    oracle_res,
+                );
+                let post_distill = self.ttt_mem.forward_with_surprise_for_namespace(
+                    d_graph.domain,
+                    &ttt_ns,
+                    &d_global_enc.key,
+                    0.25,
+                );
+                if self.crc.is_cold_start_locked()
+                    || self.crc.calib_buffer.len() < self.crc.min_calib_n() * 2
+                {
+                    self.crc.online_update(post_distill.surprise, 0.0, None);
+                    self.append_wal(WalOp::CrcSample {
+                        risk_score: post_distill.surprise,
+                        loss: 0.0,
+                    });
+                }
+            }
+        }
 
         if self.crc.is_cold_start_locked()
             || self.crc.calib_buffer.len() < self.crc.min_calib_n() * 2
         {
             self.crc
                 .online_update(risk_score, counterfactual_loss, None);
+            self.append_wal(WalOp::CrcSample {
+                risk_score,
+                loss: counterfactual_loss,
+            });
         }
     }
 
-    /// Directly ingest a verified `(question, answer)` pair into FHRR + TTT + Dual-Track memory.
+    /// Directly ingest a verified `(question, answer)` pair into public FHRR + TTT + Dual-Track memory.
     pub fn ingest_verified_qa_pair(
         &mut self,
         question: &str,
@@ -938,6 +1449,7 @@ impl EdkvmEngine {
             ],
             tokens_used: 0,
             provider_used: OracleProviderProxy::mock(),
+            tool_calls: None,
         };
 
         let opts = TttUpdateOptions {
@@ -959,14 +1471,19 @@ impl EdkvmEngine {
                 &semantics,
                 &oracle_payload,
             );
-            self.decoder.upsert_skeleton(
+            let entry = self.decoder.upsert_skeleton(
+                "public::default",
                 &node.canonical_key,
                 graph.domain,
                 &enc.phase,
+                &enc.bivector,
                 &target_vec,
                 skel,
                 &semantics,
             );
+            self.append_wal(WalOp::UpsertSkeleton {
+                entry: Box::new(entry),
+            });
         }
 
         let v_global =
@@ -979,9 +1496,11 @@ impl EdkvmEngine {
                 .fine_tune_restriction_maps(&oracle_sections, &graph.edges, 0.05);
         }
         self.store_oracle_skeleton(
+            "public::default",
             &graph,
             &semantics,
             &global_encoded.phase,
+            &global_encoded.bivector,
             &v_global,
             &oracle_payload,
         );
@@ -991,6 +1510,10 @@ impl EdkvmEngine {
                 .forward_with_surprise(graph.domain, &global_encoded.key, 0.25);
         if let Some(loss) = calibrate_with_loss {
             self.crc.online_update(post_check.surprise, loss, None);
+            self.append_wal(WalOp::CrcSample {
+                risk_score: post_check.surprise,
+                loss,
+            });
         }
 
         QaIngestSummary {
@@ -1007,6 +1530,12 @@ impl EdkvmEngine {
         oracle_res: &OracleResult,
     ) -> ReasoningSkeleton {
         let ts = current_epoch_ms();
+        let mut slots = oracle_res.slots.clone();
+        if let Some(val) = sem.numeric_value {
+            slots
+                .entry("liveNumericValue".into())
+                .or_insert_with(|| serde_json::json!(val));
+        }
         ReasoningSkeleton {
             skeleton_id: format!(
                 "sk_{ts}_{}",
@@ -1018,7 +1547,7 @@ impl EdkvmEngine {
             entity: sem.entity.clone(),
             polarity: sem.action_polarity,
             conclusion_code: oracle_res.conclusion_code.clone(),
-            slots: oracle_res.slots.clone(),
+            slots,
             reasoning_steps: oracle_res.reasoning_steps.clone(),
             template_text: oracle_res.text.clone(),
             verified_by_oracle: true,
@@ -1027,23 +1556,31 @@ impl EdkvmEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_oracle_skeleton(
         &mut self,
+        namespace: &str,
         graph: &QueryGraph,
         sem: &ParsedSemantics,
         phase: &[f32],
+        bivector: &[f32],
         latent: &[f32],
         oracle_res: &OracleResult,
     ) {
         let skel = Self::build_skeleton(graph.domain, &graph.intent_signature, sem, oracle_res);
-        self.decoder.upsert_skeleton(
+        let entry = self.decoder.upsert_skeleton(
+            namespace,
             &graph.intent_signature,
             graph.domain,
             phase,
+            bivector,
             latent,
             skel,
             sem,
         );
+        self.append_wal(WalOp::UpsertSkeleton {
+            entry: Box::new(entry),
+        });
     }
 
     fn record_intel(&mut self, score: f64) {
@@ -1096,6 +1633,17 @@ impl EdkvmEngine {
             last_checkpoint_at: self.last_checkpoint_at,
             oracle_provider: self.config.oracle_provider,
             decoder_mode: self.config.decoder_mode,
+            guard_bypass_count: self.guard_bypass_count,
+            pii_blocked_count: self.pii_blocked_count,
+            active_namespaces: self.decoder.active_namespaces(),
+            distilled_prototype_count: self.distiller.len(),
+            tenant_lora_adapters: self.ttt_mem.total_tenant_lora_adapters(),
+            ogp_protected_directions: self.ttt_mem.total_ogp_basis_vectors(),
+            torus_index_entries: self.decoder.total_entries(),
+            wal_appends: self.wal_appends,
+            wal_bytes_written: self.wal_bytes_written,
+            wal_compactions: self.wal_compactions,
+            wal_replayed_records: self.wal_replayed_records,
         }
     }
 
@@ -1165,18 +1713,20 @@ impl EdkvmEngine {
         }
     }
 
-    /// Atomically persist engine state to disk via `CheckpointStore`.
+    /// Atomically persist engine state to disk via `CheckpointStore` and compact the incremental WAL.
     pub fn save_checkpoint(&mut self) -> EdkvmResult<CheckpointSaveSummary> {
         let saved_at = current_epoch_ms();
         let payload = FullCheckpointPayload {
             version: 1,
             saved_at,
+            base_lsn: self.wal_lsn,
             config: self.config.clone(),
             fhrr: self.encoder.serialize(),
             ttt: self.ttt_mem.serialize(),
             sheaf: self.sheaf.serialize(),
             crc: self.crc.serialize(),
             dual_track: self.decoder.serialize(),
+            distiller: self.distiller.serialize(),
             telemetry: TelemetrySnapshot {
                 total_queries: self.total_queries,
                 path_a_count: self.path_a_count,
@@ -1187,6 +1737,8 @@ impl EdkvmEngine {
                 rolling_intels: self.rolling_intels.iter().copied().collect(),
                 shadow_audit_count: self.shadow_audit_count,
                 total_latency_ms: self.total_latency_ms,
+                guard_bypass_count: self.guard_bypass_count,
+                pii_blocked_count: self.pii_blocked_count,
             },
         };
         let value = serde_json::to_value(payload).map_err(|err| {
@@ -1197,6 +1749,10 @@ impl EdkvmEngine {
         let saved_path = self
             .store
             .save_json(&self.config.data_dir, "checkpoint.json", &value)?;
+        if self.config.enable_wal {
+            let _ = self.store.truncate_wal(&self.config.data_dir, WAL_FILENAME);
+            self.wal_compactions += 1;
+        }
         self.last_checkpoint_at = Some(saved_at);
         Ok(CheckpointSaveSummary {
             saved_path,
@@ -1204,46 +1760,93 @@ impl EdkvmEngine {
         })
     }
 
-    /// Reload persisted manifold checkpoint if present.
+    /// Reload persisted manifold checkpoint if present, then deterministically replay any newer
+    /// WAL incremental records (`lsn > base_lsn`) with checksum verification.
     pub fn load_checkpoint(&mut self) -> EdkvmResult<bool> {
-        let Some(raw) = self
+        let mut loaded_base = false;
+        let mut base_lsn = 0_u64;
+
+        if let Some(raw) = self
             .store
             .load_json(&self.config.data_dir, "checkpoint.json")?
-        else {
-            return Ok(false);
-        };
-        let payload: FullCheckpointPayload = serde_json::from_value(raw).map_err(|err| {
-            crate::domain::EdkvmError::PersistenceFailure(format!(
-                "corrupted checkpoint structure: {err}"
-            ))
-        })?;
-        if payload.version != 1 {
-            return Ok(false);
+        {
+            let payload: FullCheckpointPayload = serde_json::from_value(raw).map_err(|err| {
+                crate::domain::EdkvmError::PersistenceFailure(format!(
+                    "corrupted checkpoint structure: {err}"
+                ))
+            })?;
+            if payload.version == 1 {
+                base_lsn = payload.base_lsn;
+                self.wal_lsn = base_lsn;
+                self.encoder = FhrrEncoder::deserialize(payload.fhrr);
+                self.ttt_mem = DomainShardedTttMemory::deserialize(payload.ttt);
+                self.sheaf = CellularSheafEngine::deserialize(payload.sheaf);
+                self.crc = ConformalRiskController::deserialize(payload.crc);
+                self.decoder = LocalDualTrackDecoder::deserialize(
+                    payload.dual_track,
+                    DecoderConfig {
+                        mode: self.config.decoder_mode,
+                        local_slm_base_url: self.config.local_decoder_base_url.clone(),
+                        local_slm_model: self.config.local_decoder_model.clone(),
+                    },
+                );
+                self.distiller =
+                    OnlinePrototypeDistiller::deserialize(payload.distiller, self.config.fhrr_dim);
+                self.total_queries = payload.telemetry.total_queries;
+                self.path_a_count = payload.telemetry.path_a_count;
+                self.path_b_count = payload.telemetry.path_b_count;
+                self.path_c_count = payload.telemetry.path_c_count;
+                self.total_prompt_tokens_est = payload.telemetry.total_prompt_tokens_est;
+                self.total_oracle_tokens_used = payload.telemetry.total_oracle_tokens_used;
+                self.rolling_intels = payload.telemetry.rolling_intels.into_iter().collect();
+                self.shadow_audit_count = payload.telemetry.shadow_audit_count;
+                self.guard_bypass_count = payload.telemetry.guard_bypass_count;
+                self.pii_blocked_count = payload.telemetry.pii_blocked_count;
+                self.total_latency_ms = payload.telemetry.total_latency_ms;
+                self.last_checkpoint_at = Some(payload.saved_at);
+                loaded_base = true;
+            }
         }
 
-        self.encoder = FhrrEncoder::deserialize(payload.fhrr);
-        self.ttt_mem = DomainShardedTttMemory::deserialize(payload.ttt);
-        self.sheaf = CellularSheafEngine::deserialize(payload.sheaf);
-        self.crc = ConformalRiskController::deserialize(payload.crc);
-        self.decoder = LocalDualTrackDecoder::deserialize(
-            payload.dual_track,
-            DecoderConfig {
-                mode: self.config.decoder_mode,
-                local_slm_base_url: self.config.local_decoder_base_url.clone(),
-                local_slm_model: self.config.local_decoder_model.clone(),
-            },
-        );
-        self.total_queries = payload.telemetry.total_queries;
-        self.path_a_count = payload.telemetry.path_a_count;
-        self.path_b_count = payload.telemetry.path_b_count;
-        self.path_c_count = payload.telemetry.path_c_count;
-        self.total_prompt_tokens_est = payload.telemetry.total_prompt_tokens_est;
-        self.total_oracle_tokens_used = payload.telemetry.total_oracle_tokens_used;
-        self.rolling_intels = payload.telemetry.rolling_intels.into_iter().collect();
-        self.shadow_audit_count = payload.telemetry.shadow_audit_count;
-        self.total_latency_ms = payload.telemetry.total_latency_ms;
-        self.last_checkpoint_at = Some(payload.saved_at);
-        Ok(true)
+        let (wal_lines, mut skipped) = self
+            .store
+            .read_wal_lines(&self.config.data_dir, WAL_FILENAME)?;
+        let mut replayed = 0usize;
+        for raw_rec in wal_lines {
+            let Ok(rec) = serde_json::from_value::<WalRecord>(raw_rec) else {
+                skipped += 1;
+                continue;
+            };
+            if !rec.is_checksum_valid() {
+                skipped += 1;
+                continue;
+            }
+            if rec.lsn <= base_lsn {
+                continue;
+            }
+            match rec.payload {
+                WalOp::UpsertSkeleton { entry } => {
+                    self.decoder.upsert_entry(*entry);
+                }
+                WalOp::DistillSnapshot { distiller } => {
+                    self.distiller =
+                        OnlinePrototypeDistiller::deserialize(distiller, self.config.fhrr_dim);
+                }
+                WalOp::CrcSample { risk_score, loss } => {
+                    self.crc.online_update(risk_score, loss, None);
+                }
+                WalOp::Reset => {
+                    self.decoder.clear();
+                    self.distiller.clear();
+                }
+            }
+            self.wal_lsn = self.wal_lsn.max(rec.lsn);
+            replayed += 1;
+        }
+        self.wal_replayed_records = replayed;
+        self.wal_skipped_corrupted = skipped;
+
+        Ok(loaded_base || replayed > 0)
     }
 }
 

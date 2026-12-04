@@ -77,6 +77,44 @@ pub enum RouteTier {
     FullOracle,
 }
 
+/// Reason a request bypassed manifold caching/writeback for safety or Agent state integrity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BypassReason {
+    #[default]
+    None,
+    PiiCredential,
+    VolatileIntent,
+    AgentToolLoop,
+    MultiNumericGuard,
+}
+
+impl BypassReason {
+    /// Canonical uppercase wire string for HTTP headers and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::PiiCredential => "PII_CREDENTIAL",
+            Self::VolatileIntent => "VOLATILE_INTENT",
+            Self::AgentToolLoop => "AGENT_TOOL_LOOP",
+            Self::MultiNumericGuard => "MULTI_NUMERIC_GUARD",
+        }
+    }
+
+    /// True whenever the request triggered an explicit bypass guard.
+    pub const fn is_bypassed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_namespace() -> String {
+    "public::default".to_string()
+}
+
 /// Upstream LLM Oracle provider protocol selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,7 +256,15 @@ pub struct DiffusionStepLog {
     pub total_energy: f64,
 }
 
-/// Snapshot of Online Conformal Risk Control (CRC/OCRC) calibration status.
+fn default_e_value() -> f64 {
+    1.0
+}
+
+fn default_e_threshold() -> f64 {
+    20.0
+}
+
+/// Snapshot of Online Conformal Risk Control (CRC/OCRC + Anytime-Valid e-CRC) calibration status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrcStatus {
@@ -236,6 +282,14 @@ pub struct CrcStatus {
     pub cold_start_locked: bool,
     pub empirical_risk_at_lambda: f64,
     pub conformal_upper_bound: f64,
+    #[serde(default = "default_e_value")]
+    pub e_value: f64,
+    #[serde(default = "default_e_threshold")]
+    pub e_threshold: f64,
+    #[serde(default)]
+    pub drift_alerts: usize,
+    #[serde(default = "default_true")]
+    pub anytime_valid_cert_ok: bool,
 }
 
 /// Node trace telemetry exposed to UI topology visualizer.
@@ -283,6 +337,14 @@ pub struct QueryTrace {
     pub shadow_audited: bool,
     pub audit_divergence: Option<f64>,
     pub equivalent_intel: Option<f64>,
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
+    #[serde(default)]
+    pub guard_reason: BypassReason,
+    #[serde(default)]
+    pub writeback_skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 /// Per-domain TTT shard telemetry summary.
@@ -323,6 +385,28 @@ pub struct EdkvmMetrics {
     pub last_checkpoint_at: Option<u64>,
     pub oracle_provider: OracleProvider,
     pub decoder_mode: DecoderMode,
+    #[serde(default)]
+    pub guard_bypass_count: usize,
+    #[serde(default)]
+    pub pii_blocked_count: usize,
+    #[serde(default)]
+    pub active_namespaces: usize,
+    #[serde(default)]
+    pub distilled_prototype_count: usize,
+    #[serde(default)]
+    pub tenant_lora_adapters: usize,
+    #[serde(default)]
+    pub ogp_protected_directions: usize,
+    #[serde(default)]
+    pub torus_index_entries: usize,
+    #[serde(default)]
+    pub wal_appends: usize,
+    #[serde(default)]
+    pub wal_bytes_written: u64,
+    #[serde(default)]
+    pub wal_compactions: usize,
+    #[serde(default)]
+    pub wal_replayed_records: usize,
 }
 
 /// Complete engine runtime configuration with invariant clamping.
@@ -348,6 +432,16 @@ pub struct EdkvmConfig {
     pub local_decoder_base_url: String,
     pub local_decoder_model: String,
     pub data_dir: String,
+    #[serde(default = "default_true")]
+    pub strict_tenant_isolation: bool,
+    #[serde(default = "default_true")]
+    pub enable_pii_guard: bool,
+    #[serde(default = "default_true")]
+    pub bypass_volatile_intents: bool,
+    #[serde(default = "default_true")]
+    pub enable_zero_shot_distillation: bool,
+    #[serde(default)]
+    pub enable_wal: bool,
 }
 
 impl Default for EdkvmConfig {
@@ -376,6 +470,11 @@ impl Default for EdkvmConfig {
                 .unwrap_or_else(|_| "qwen2.5:1.5b".to_string()),
             data_dir: std::env::var("EDKVM_DATA_DIR")
                 .unwrap_or_else(|_| "./data/edkvm".to_string()),
+            strict_tenant_isolation: true,
+            enable_pii_guard: true,
+            bypass_volatile_intents: true,
+            enable_zero_shot_distillation: true,
+            enable_wal: false,
         }
     }
 }
@@ -410,6 +509,11 @@ pub struct PartialEdkvmConfig {
     pub decoder_mode: Option<DecoderMode>,
     pub local_decoder_base_url: Option<String>,
     pub local_decoder_model: Option<String>,
+    pub strict_tenant_isolation: Option<bool>,
+    pub enable_pii_guard: Option<bool>,
+    pub bypass_volatile_intents: Option<bool>,
+    pub enable_zero_shot_distillation: Option<bool>,
+    pub enable_wal: Option<bool>,
 }
 
 /// Adversarial benchmark dimension label.

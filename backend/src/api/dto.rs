@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{BenchmarkReport, EdkvmConfig, EdkvmMetrics, QueryTrace, RouteTier};
+use crate::domain::{
+    BenchmarkReport, BypassReason, EdkvmConfig, EdkvmMetrics, QueryTrace, RouteTier,
+};
 use crate::pipeline::AnalogyDiagnostics;
 
 /// Health probe payload returned by `GET /healthz`.
@@ -28,15 +30,16 @@ pub struct ModelListResponse {
 }
 
 /// Text part inside multimodal OpenAI chat message content arrays.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatContentPart {
-    #[serde(rename = "type")]
-    pub _kind: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
 /// String or structured content array inside a chat message.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ChatContentInput {
     Text(String),
@@ -55,22 +58,49 @@ impl ChatContentInput {
                 .join(" "),
         }
     }
+
+    /// Borrow text representation without consuming.
+    pub fn to_plain_text(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
 }
 
-/// Incoming OpenAI chat message entry.
-#[derive(Debug, Clone, Deserialize)]
+/// Incoming OpenAI chat message entry supporting system, user, assistant, and tool messages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageInput {
     pub role: String,
-    pub content: ChatContentInput,
+    #[serde(default)]
+    pub content: Option<ChatContentInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
-/// Incoming `POST /v1/chat/completions` payload.
+/// Incoming `POST /v1/chat/completions` payload supporting Agent tools & tenant scoping.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
     pub stream: Option<bool>,
     #[serde(default)]
     pub messages: Vec<ChatMessageInput>,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default, alias = "tenantId")]
+    pub tenant_id: Option<String>,
 }
 
 /// Assistant message returned inside `ChatCompletionResponse`.
@@ -78,6 +108,8 @@ pub struct ChatCompletionRequest {
 pub struct ChatResponseMessage {
     pub role: &'static str,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 /// Choice item returned inside non-streaming chat completion.
@@ -104,6 +136,9 @@ pub struct EdkvmResponseMeta {
     pub lambda_t: f64,
     pub sheaf_energy: f64,
     pub tokens_saved: usize,
+    pub namespace: String,
+    pub guard_reason: BypassReason,
+    pub writeback_skipped: bool,
 }
 
 /// Non-streaming `POST /v1/chat/completions` JSON response.
@@ -161,6 +196,9 @@ pub struct TracesResponse {
 pub struct InteractiveQueryRequest {
     pub query: String,
     pub sync_background: Option<bool>,
+    pub tenant_id: Option<String>,
+    pub user_id: Option<String>,
+    pub system_prompt: Option<String>,
 }
 
 /// Interactive query response combining execution trace and updated metrics.

@@ -18,6 +18,13 @@ export type DomainShardId =
 
 export type RouteTier = 'LOCAL_DIRECT' | 'SURGICAL_PATCH' | 'FULL_ORACLE';
 
+export type BypassReason =
+  | 'NONE'
+  | 'PII_CREDENTIAL'
+  | 'VOLATILE_INTENT'
+  | 'AGENT_TOOL_LOOP'
+  | 'MULTI_NUMERIC_GUARD';
+
 export type OracleProvider = 'mock' | 'openai' | 'gemini' | 'anthropic';
 
 export type DecoderMode = 'skeleton' | 'local_slm';
@@ -61,6 +68,10 @@ export interface CRCStatus {
   coldStartLocked: boolean;
   empiricalRiskAtLambda: number;
   conformalUpperBound: number;
+  eValue?: number;
+  eThreshold?: number;
+  driftAlerts?: number;
+  anytimeValidCertOk?: boolean;
 }
 
 export interface NodeTraceSummary {
@@ -102,6 +113,10 @@ export interface QueryTrace {
   shadowAudited: boolean;
   auditDivergence?: number | null;
   equivalentIntel?: number | null;
+  namespace?: string;
+  guardReason?: BypassReason;
+  writebackSkipped?: boolean;
+  toolCalls?: unknown[] | null;
 }
 
 export interface DomainShardStats {
@@ -133,6 +148,17 @@ export interface EDKVMMetrics {
   lastCheckpointAt: number | null;
   oracleProvider: OracleProvider;
   decoderMode: DecoderMode;
+  guardBypassCount?: number;
+  piiBlockedCount?: number;
+  activeNamespaces?: number;
+  tenantLoraAdapters?: number;
+  ogpBasisVectors?: number;
+  indexedSkeletons?: number;
+  indexPartitions?: number;
+  walAppends?: number;
+  walBytesWritten?: number;
+  walCompactions?: number;
+  walReplayedRecords?: number;
 }
 
 export interface EDKVMConfig {
@@ -155,6 +181,9 @@ export interface EDKVMConfig {
   localDecoderBaseUrl: string;
   localDecoderModel: string;
   dataDir: string;
+  strictTenantIsolation: boolean;
+  enablePiiGuard: boolean;
+  bypassVolatileIntents: boolean;
 }
 
 export type BenchmarkCategory =
@@ -375,5 +404,347 @@ export interface ProxyCompletionResult {
   riskHeader: string | null;
   lambdaHeader: string | null;
   tokensSavedHeader: string | null;
+  namespaceHeader: string | null;
+  guardHeader: string | null;
+  writebackHeader: string | null;
   body: unknown;
 }
+
+export type HardeningDimension =
+  | 'tenant_isolation'
+  | 'pii_secret_guard'
+  | 'agent_tool_context'
+  | 'volatile_intent'
+  | 'multi_numeric_guard';
+
+export interface HardeningCaseResult {
+  id: string;
+  dimension: HardeningDimension;
+  title: string;
+  query: string;
+  scopeLabel: string;
+  expectedBehavior: string;
+  actualRoute: RouteTier;
+  actualGuard: BypassReason;
+  actualNamespace: string;
+  writebackSkipped: boolean;
+  toolCallsPreserved: boolean;
+  latencyMs: number;
+  passed: boolean;
+  detail: string;
+}
+
+export interface HardeningDimensionSummary {
+  dimension: HardeningDimension;
+  label: string;
+  total: number;
+  passed: number;
+  passRate: number;
+}
+
+export interface HardeningBenchmarkReport {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  totalCases: number;
+  passedCases: number;
+  overallPassRate: number;
+  crossTenantLeaks: number;
+  piiWritebackLeaks: number;
+  agentToolHijacks: number;
+  multiNumericCorruptions: number;
+  allPassed: boolean;
+  byDimension: HardeningDimensionSummary[];
+  cases: HardeningCaseResult[];
+}
+
+export interface CliffordOrderCase {
+  id: string;
+  forwardLabel: string;
+  reversedLabel: string;
+  v1TorusSim: number;
+  v2BivectorSim: number;
+  v2CompositeSim: number;
+  v1FalseCollision: boolean;
+  v2Separated: boolean;
+}
+
+export interface CliffordOrderReport {
+  totalPairs: number;
+  v1CollisionCount: number;
+  v2SeparatedCount: number;
+  v1AvgFalseSim: number;
+  v2AvgBivectorSim: number;
+  v2AvgCompositeSim: number;
+  passed: boolean;
+  cases: CliffordOrderCase[];
+}
+
+export interface MirasStepPoint {
+  step: number;
+  isPoison: boolean;
+  v1CleanMse: number;
+  v2CleanMse: number;
+  v1GradNorm: number;
+  v2GradNorm: number;
+}
+
+export interface MirasPoisonReport {
+  totalSteps: number;
+  poisonSteps: number;
+  huberDelta: number;
+  cleanMseBefore: number;
+  v1CleanMseAfter: number;
+  v2CleanMseAfter: number;
+  poisoningErrorReductionPct: number;
+  v1MaxGradSpike: number;
+  v2MaxGradSpike: number;
+  gradSpikeReductionPct: number;
+  huberClampedRatio: number;
+  passed: boolean;
+  trajectory: MirasStepPoint[];
+}
+
+export interface EcrcStepPoint {
+  step: number;
+  shifted: boolean;
+  v1Lambda: number;
+  v2Lambda: number;
+  eValue: number;
+  v1RollingIntel: number;
+  v2RollingIntel: number;
+}
+
+export interface EcrcDriftReport {
+  totalSteps: number;
+  shiftStartStep: number;
+  eThreshold: number;
+  v1StepsToProtect: number;
+  v2StepsToProtect: number;
+  reactionSpeedupRatio: number;
+  v1PostShiftIntel: number;
+  v2PostShiftIntel: number;
+  v1SevereErrors: number;
+  v2SevereErrors: number;
+  v2DriftAlerts: number;
+  v2PeakEValue: number;
+  passed: boolean;
+  trajectory: EcrcStepPoint[];
+}
+
+export type TopologicalRegime = 'CONSISTENT' | 'MISSING_BRIDGE' | 'CONTRADICTION_CYCLE';
+
+export interface SheafTopologyCase {
+  id: string;
+  label: string;
+  expectedRegime: TopologicalRegime;
+  detectedRegime: TopologicalRegime;
+  betti0: number;
+  betti1: number;
+  harmonicH1Energy: number;
+  passed: boolean;
+}
+
+export interface SheafTopologyCspReport {
+  dreamingRounds: number;
+  consistentEnergyBefore: number;
+  counterfactualEnergyBefore: number;
+  marginBefore: number;
+  consistentEnergyAfter: number;
+  counterfactualEnergyAfter: number;
+  marginAfter: number;
+  marginGainRatio: number;
+  topologyCases: SheafTopologyCase[];
+  passed: boolean;
+}
+
+export interface AlgoV2BenchmarkReport {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  totalUpgrades: number;
+  passedUpgrades: number;
+  allPassed: boolean;
+  clifford: CliffordOrderReport;
+  miras: MirasPoisonReport;
+  ecrc: EcrcDriftReport;
+  sheafCsp: SheafTopologyCspReport;
+}
+
+export type ZeroShotTestKind =
+  | 'paraphrase_hit'
+  | 'causal_paraphrase_hit'
+  | 'negation_flip_trap'
+  | 'numeric_boundary_trap'
+  | 'causal_order_trap';
+
+export interface DistilledPrototypeSummary {
+  id: string;
+  label: string;
+  unit: string | null;
+  learnedCutoff: number | null;
+  cutoffSource: string;
+  causalSteps: string[];
+  sampleCount: number;
+  topAnchors: string[];
+}
+
+export interface ZeroShotDomainSummary {
+  domainKey: string;
+  domainLabel: string;
+  totalCases: number;
+  v2Passed: number;
+  v3Passed: number;
+  v2ParaphraseRecall: number;
+  v3ParaphraseRecall: number;
+  v2FalseHitRate: number;
+  v3FalseHitRate: number;
+}
+
+export interface ZeroShotCaseResult {
+  id: string;
+  domainKey: string;
+  domainLabel: string;
+  kind: ZeroShotTestKind;
+  kindLabel: string;
+  query: string;
+  expectsLocalHit: boolean;
+  expectedConclusion: string;
+  v2Route: RouteTier;
+  v2Passed: boolean;
+  v2FalseHit: boolean;
+  v3Route: RouteTier;
+  v3Passed: boolean;
+  v3FalseHit: boolean;
+  v3MatchedProto: string | null;
+  v3DistilledRegime: string | null;
+  v3TokensSaved: number;
+}
+
+export interface ZeroShotBenchmarkReport {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  unseenDomainCount: number;
+  seedQueries: number;
+  totalCases: number;
+  v2Accuracy: number;
+  v3Accuracy: number;
+  v2ParaphraseRecall: number;
+  v3ParaphraseRecall: number;
+  v2FalseHitRate: number;
+  v3FalseHitRate: number;
+  v2FalseHits: number;
+  v3FalseHits: number;
+  v3TokenSavingsRatio: number;
+  distilledPrototypeCount: number;
+  learnedCutoffCount: number;
+  allPassed: boolean;
+  byDomain: ZeroShotDomainSummary[];
+  distilledPrototypes: DistilledPrototypeSummary[];
+  cases: ZeroShotCaseResult[];
+}
+
+export interface TenantIsolationRow {
+  tenantId: string;
+  sharedMseBefore: number;
+  sharedMseAfterAdversary: number;
+  loraMseBefore: number;
+  loraMseAfterAdversary: number;
+  loraMaxDrift: number;
+}
+
+export interface TenantLoraIsolationReport {
+  loraRank: number;
+  adversaryUpdates: number;
+  sharedMaxDrift: number;
+  sharedMseBefore: number;
+  sharedMseAfter: number;
+  loraMaxDrift: number;
+  loraMseBefore: number;
+  loraMseAfter: number;
+  adapterParamRatioPct: number;
+  tenants: TenantIsolationRow[];
+  passed: boolean;
+}
+
+export interface OgpTrajectoryPoint {
+  taskStep: number;
+  plainTask0Mse: number;
+  ogpTask0Mse: number;
+  plainTask0Cos: number;
+  ogpTask0Cos: number;
+  newTaskMse: number;
+}
+
+export interface OgpAntiForgettingReport {
+  interferingTasks: number;
+  task0InitialMse: number;
+  plainFinalMse: number;
+  ogpFinalMse: number;
+  plainFinalCos: number;
+  ogpFinalCos: number;
+  forgettingReductionPct: number;
+  ogpProtectedBasisCount: number;
+  avgOgpProjectedRatio: number;
+  curve: OgpTrajectoryPoint[];
+  passed: boolean;
+}
+
+export interface IndexScalePoint {
+  n: number;
+  linearLatencyUs: number;
+  hnswLatencyUs: number;
+  linearVisited: number;
+  hnswVisited: number;
+  recallPct: number;
+}
+
+export interface TorusIndexScaleReport {
+  indexedEntries: number;
+  torusDim: number;
+  queryCount: number;
+  linearAvgLatencyUs: number;
+  hnswAvgLatencyUs: number;
+  speedupRatio: number;
+  linearAvgVisited: number;
+  hnswAvgVisited: number;
+  visitReductionPct: number;
+  top1RecallPct: number;
+  partitionedAvgVisited: number;
+  partitionedSpeedupRatio: number;
+  scaleCurve: IndexScalePoint[];
+  passed: boolean;
+}
+
+export interface WalDurabilityReport {
+  mutationCount: number;
+  fullJsonTotalKb: number;
+  walTotalKb: number;
+  writeAmplificationReductionPct: number;
+  fullJsonAvgWriteMs: number;
+  walAvgAppendMs: number;
+  writeLatencySpeedup: number;
+  expectedRecoveredEntries: number;
+  actualRecoveredEntries: number;
+  replayedWalRecords: number;
+  corruptedTailLinesSkipped: number;
+  walBytesAfterCompaction: number;
+  losslessRecovery: boolean;
+  passed: boolean;
+}
+
+export interface ScaleMemoryV4Report {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  totalPillars: number;
+  passedPillars: number;
+  allPassed: boolean;
+  tenantLora: TenantLoraIsolationReport;
+  hopeOgp: OgpAntiForgettingReport;
+  torusIndex: TorusIndexScaleReport;
+  walDurability: WalDurabilityReport;
+}
+
+

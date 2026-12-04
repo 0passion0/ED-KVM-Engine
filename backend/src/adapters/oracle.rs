@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::domain::{DomainShardId, EdkvmResult, NumericComparator, OracleProvider, SlotValue};
 use crate::pipeline::parser::{ParsedSemantics, QueryParser};
-use crate::ports::{OraclePort, OracleResult, OracleRuntimeConfig, SlmRendererPort};
+use crate::ports::{
+    OraclePort, OracleResult, OracleRuntimeConfig, SlmRendererPort, UpstreamChatContext,
+};
 
 /// Deterministic token estimator (~1.3 tokens per CJK char, ~1.4 tokens per ASCII word).
 pub fn estimate_tokens(text: &str) -> usize {
@@ -131,6 +133,7 @@ impl CompositeOracleAdapter {
                     text: "【结论：不予退款（按用户指令保留结算）】已确认当前请求包含否定退款约束，系统将保持既有订单状态，不发起资金退回。".into(),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+            tool_calls: None,
                 };
             }
 
@@ -152,6 +155,7 @@ impl CompositeOracleAdapter {
                     ),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+            tool_calls: None,
                 };
             }
 
@@ -192,6 +196,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -212,6 +217,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -251,6 +257,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -285,6 +292,7 @@ impl CompositeOracleAdapter {
             ),
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
+            tool_calls: None,
         }
     }
 
@@ -315,6 +323,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -336,6 +345,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -365,6 +375,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -387,6 +398,7 @@ impl CompositeOracleAdapter {
                     ),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+            tool_calls: None,
                 };
             }
             slots.insert("decision".into(), Self::slot_str("REQUIRE_VP_CFO_APPROVAL"));
@@ -407,6 +419,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -428,6 +441,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -451,6 +465,7 @@ impl CompositeOracleAdapter {
             ),
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
+            tool_calls: None,
         }
     }
 
@@ -472,6 +487,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -509,6 +525,7 @@ impl CompositeOracleAdapter {
                     ),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+            tool_calls: None,
                 };
             }
 
@@ -529,6 +546,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -588,6 +606,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -615,6 +634,7 @@ impl CompositeOracleAdapter {
             ),
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
+            tool_calls: None,
         }
     }
 
@@ -656,6 +676,7 @@ impl CompositeOracleAdapter {
                     ),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+            tool_calls: None,
                 };
             }
 
@@ -672,6 +693,7 @@ impl CompositeOracleAdapter {
                 text: "【结论：批准受控脱敏导出】已核验完成字段脱敏与安全合规审批，准予生成带审计水印的受控导出文件。".into(),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -710,6 +732,7 @@ impl CompositeOracleAdapter {
                     ),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+                    tool_calls: None,
                 };
             }
 
@@ -746,6 +769,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -768,6 +792,7 @@ impl CompositeOracleAdapter {
                 ),
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
+            tool_calls: None,
             };
         }
 
@@ -783,6 +808,7 @@ impl CompositeOracleAdapter {
             ),
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
+            tool_calls: None,
         }
     }
 
@@ -814,6 +840,7 @@ impl CompositeOracleAdapter {
                     text: ref_answer.clone(),
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
+                    tool_calls: None,
                 };
             }
         }
@@ -852,6 +879,7 @@ impl CompositeOracleAdapter {
             ),
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
+            tool_calls: None,
         }
     }
 
@@ -910,8 +938,9 @@ impl CompositeOracleAdapter {
     async fn call_openai(
         &self,
         query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
         config: &OracleRuntimeConfig,
-    ) -> Option<(String, usize)> {
+    ) -> Option<(String, Option<Vec<serde_json::Value>>, usize)> {
         let api_key = std::env::var("OPENAI_API_KEY").ok()?;
         let api_key = api_key.trim();
         if api_key.is_empty() {
@@ -931,20 +960,30 @@ impl CompositeOracleAdapter {
         } else {
             config.openai_model.trim()
         };
-        #[derive(Serialize)]
-        struct OaiMsg<'a> {
-            role: &'a str,
-            content: &'a str,
-        }
-        #[derive(Serialize)]
-        struct OaiReq<'a> {
-            model: &'a str,
-            messages: Vec<OaiMsg<'a>>,
-            temperature: f64,
+        let messages = match chat_ctx {
+            Some(ctx) if !ctx.messages.is_empty() => ctx.messages.clone(),
+            _ => vec![json!({ "role": "user", "content": query_text })],
+        };
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "temperature": 0.1
+        });
+        if let Some(ctx) = chat_ctx {
+            if let Some(tools) = &ctx.tools {
+                body["tools"] = json!(tools);
+            }
+            if let Some(tool_choice) = &ctx.tool_choice {
+                body["tool_choice"] = tool_choice.clone();
+            }
+            if let Some(user) = &ctx.user {
+                body["user"] = json!(user);
+            }
         }
         #[derive(Deserialize)]
         struct OaiChoiceMsg {
             content: Option<String>,
+            tool_calls: Option<Vec<serde_json::Value>>,
         }
         #[derive(Deserialize)]
         struct OaiChoice {
@@ -963,14 +1002,7 @@ impl CompositeOracleAdapter {
             .http
             .post(format!("{base}/chat/completions"))
             .bearer_auth(api_key)
-            .json(&OaiReq {
-                model,
-                messages: vec![OaiMsg {
-                    role: "user",
-                    content: query_text,
-                }],
-                temperature: 0.1,
-            })
+            .json(&body)
             .send()
             .await
             .ok()?;
@@ -978,35 +1010,65 @@ impl CompositeOracleAdapter {
             return None;
         }
         let parsed: OaiResp = resp.json().await.ok()?;
-        let text = parsed
-            .choices?
-            .into_iter()
-            .next()?
-            .message?
-            .content?
-            .trim()
-            .to_string();
-        if text.is_empty() {
+        let msg = parsed.choices?.into_iter().next()?.message?;
+        let text = msg.content.unwrap_or_default().trim().to_string();
+        let tool_calls = msg.tool_calls.filter(|tc| !tc.is_empty());
+        if text.is_empty() && tool_calls.is_none() {
             return None;
         }
         let tokens = parsed
             .usage
             .and_then(|u| u.total_tokens)
             .unwrap_or_else(|| estimate_tokens(query_text) + estimate_tokens(&text));
-        Some((text, tokens))
+        Some((text, tool_calls, tokens))
     }
 
-    async fn call_anthropic(&self, query_text: &str) -> Option<(String, usize)> {
+    async fn call_anthropic(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+    ) -> Option<(String, usize)> {
         let api_key = std::env::var("ANTHROPIC_API_KEY").ok()?;
         let api_key = api_key.trim();
         if api_key.is_empty() {
             return None;
         }
-        let body = json!({
+        let mut system_parts = Vec::new();
+        let mut messages = Vec::new();
+        if let Some(ctx) = chat_ctx {
+            for msg in &ctx.messages {
+                let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                let content = msg
+                    .get("content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if content.is_empty() {
+                    continue;
+                }
+                if role == "system" {
+                    system_parts.push(content.to_string());
+                } else {
+                    let mapped_role = if role == "assistant" {
+                        "assistant"
+                    } else {
+                        "user"
+                    };
+                    messages.push(json!({ "role": mapped_role, "content": content }));
+                }
+            }
+        }
+        if messages.is_empty() {
+            messages.push(json!({ "role": "user", "content": query_text }));
+        }
+        let mut body = json!({
             "model": "claude-3-5-haiku-latest",
             "max_tokens": 512,
-            "messages": [{ "role": "user", "content": query_text }]
+            "messages": messages
         });
+        if !system_parts.is_empty() {
+            body["system"] = json!(system_parts.join("\n"));
+        }
         let resp = self
             .http
             .post("https://api.anthropic.com/v1/messages")
@@ -1045,15 +1107,40 @@ impl OraclePort for CompositeOracleAdapter {
         config: &OracleRuntimeConfig,
         reference_qa: &BTreeMap<String, String>,
     ) -> EdkvmResult<OracleResult> {
+        self.call_with_context(query_text, None, config, reference_qa)
+            .await
+    }
+
+    async fn call_with_context(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        config: &OracleRuntimeConfig,
+        reference_qa: &BTreeMap<String, String>,
+    ) -> EdkvmResult<OracleResult> {
         let mock_eval = self.evaluate_mock(query_text, reference_qa);
         match config.provider {
             OracleProvider::Mock => Ok(mock_eval),
             OracleProvider::Gemini => {
-                if let Some((text, tokens)) = self.call_gemini(query_text).await {
+                let combined_prompt = match chat_ctx {
+                    Some(ctx) if ctx.messages.len() > 1 => ctx
+                        .messages
+                        .iter()
+                        .filter_map(|m| {
+                            let role = m.get("role")?.as_str()?;
+                            let text = m.get("content")?.as_str()?;
+                            Some(format!("[{role}]: {text}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => query_text.to_string(),
+                };
+                if let Some((text, tokens)) = self.call_gemini(&combined_prompt).await {
                     Ok(OracleResult {
                         text,
                         tokens_used: tokens,
                         provider_used: OracleProvider::Gemini,
+                        tool_calls: None,
                         ..mock_eval
                     })
                 } else {
@@ -1061,11 +1148,14 @@ impl OraclePort for CompositeOracleAdapter {
                 }
             }
             OracleProvider::Openai => {
-                if let Some((text, tokens)) = self.call_openai(query_text, config).await {
+                if let Some((text, tool_calls, tokens)) =
+                    self.call_openai(query_text, chat_ctx, config).await
+                {
                     Ok(OracleResult {
                         text,
                         tokens_used: tokens,
                         provider_used: OracleProvider::Openai,
+                        tool_calls,
                         ..mock_eval
                     })
                 } else {
@@ -1073,11 +1163,12 @@ impl OraclePort for CompositeOracleAdapter {
                 }
             }
             OracleProvider::Anthropic => {
-                if let Some((text, tokens)) = self.call_anthropic(query_text).await {
+                if let Some((text, tokens)) = self.call_anthropic(query_text, chat_ctx).await {
                     Ok(OracleResult {
                         text,
                         tokens_used: tokens,
                         provider_used: OracleProvider::Anthropic,
+                        tool_calls: None,
                         ..mock_eval
                     })
                 } else {

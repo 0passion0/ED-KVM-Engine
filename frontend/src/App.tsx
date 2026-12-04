@@ -5,16 +5,22 @@ import {
   Cpu,
   Menu,
   Play,
+  ShieldCheck,
   Sliders,
   X,
 } from 'lucide-react';
 import { LiveConsoleView } from './components/LiveConsoleView';
 import { BenchmarkView } from './components/BenchmarkView';
+import { HardeningAuditPanel } from './components/HardeningAuditPanel';
+import { AlgoV2Panel } from './components/AlgoV2Panel';
+import { ZeroShotDistillPanel } from './components/ZeroShotDistillPanel';
+import { ScaleMemoryV4Panel } from './components/ScaleMemoryV4Panel';
 import { PrimitivesLabView } from './components/PrimitivesLabView';
 import { GatewayConfigView } from './components/GatewayConfigView';
 import { useEdkvmWorkspace } from './hooks/useEdkvmWorkspace';
 
-type NavTab = 'console' | 'benchmark' | 'primitives' | 'gateway';
+type NavTab = 'console' | 'hardening' | 'benchmark' | 'primitives' | 'gateway';
+type VerificationSubTab = 'v4-scale' | 'zero-shot' | 'v2-algo' | 'security-agent';
 
 const NAV_ITEMS: Array<{
   id: NavTab;
@@ -23,13 +29,16 @@ const NAV_ITEMS: Array<{
   icon: React.FC<{ className?: string }>;
 }> = [
   { id: 'console', label: '实时流形控制台', breadcrumb: 'Live Manifold Console', icon: Activity },
+  { id: 'hardening', label: '算法与安全实测', breadcrumb: 'v2 Algo & Security Audit', icon: ShieldCheck },
   { id: 'benchmark', label: '64 条对抗评测', breadcrumb: 'Adversarial Benchmark', icon: BarChart3 },
   { id: 'primitives', label: '原语诊断与持久化', breadcrumb: 'Primitives & Persistence', icon: Cpu },
   { id: 'gateway', label: 'OpenAI 网关与调参', breadcrumb: 'Gateway & Tuning', icon: Sliders },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('console');
+  const [activeTab, setActiveTab] = useState<NavTab>('hardening');
+  const [verificationSubTab, setVerificationSubTab] =
+    useState<VerificationSubTab>('v4-scale');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const {
@@ -199,6 +208,74 @@ export default function App() {
               isQuerying={isQuerying}
               isWarmingUp={isWarmingUp}
             />
+          )}
+
+          {activeTab === 'hardening' && (
+            <div className="space-y-5">
+              <div
+                role="tablist"
+                aria-label="实测套件切换"
+                className="inline-flex flex-wrap bg-white border border-slate-200 rounded-md p-1 gap-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={verificationSubTab === 'v4-scale'}
+                  onClick={() => setVerificationSubTab('v4-scale')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'v4-scale'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  v4 嵌套记忆/OGP 与 LSH-HNSW/WAL
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={verificationSubTab === 'zero-shot'}
+                  onClick={() => setVerificationSubTab('zero-shot')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'zero-shot'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  v3 零样本神经符号与在线蒸馏（24 题）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={verificationSubTab === 'v2-algo'}
+                  onClick={() => setVerificationSubTab('v2-algo')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'v2-algo'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  v2 高维算法实测（Clifford · MIRAS）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={verificationSubTab === 'security-agent'}
+                  onClick={() => setVerificationSubTab('security-agent')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'security-agent'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  安全隔离与 Agent 专项实测（24 项）
+                </button>
+              </div>
+
+              {verificationSubTab === 'v4-scale' && <ScaleMemoryV4Panel />}
+              {verificationSubTab === 'zero-shot' && <ZeroShotDistillPanel />}
+              {verificationSubTab === 'v2-algo' && <AlgoV2Panel />}
+              {verificationSubTab === 'security-agent' && <HardeningAuditPanel />}
+            </div>
           )}
 
           {activeTab === 'benchmark' && (

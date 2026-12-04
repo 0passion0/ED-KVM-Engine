@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
-import { ArrowRight, Layers, Play, RotateCw } from 'lucide-react';
-import type { EDKVMMetrics, QueryTrace, RouteTier } from '../types/edkvm';
+import { ArrowRight, Layers, Play, RotateCw, ShieldAlert } from 'lucide-react';
+import type { BypassReason, EDKVMMetrics, QueryTrace, RouteTier } from '../types/edkvm';
 
 interface LiveConsoleViewProps {
   metrics: EDKVMMetrics | null;
   traces: QueryTrace[];
   activeTrace: QueryTrace | null;
   onSelectTrace: (trace: QueryTrace) => void;
-  onRunQuery: (query: string) => Promise<void>;
+  onRunQuery: (query: string, scope?: { tenantId?: string; userId?: string }) => Promise<void>;
   onWarmupColdStart: () => Promise<void>;
   isQuerying: boolean;
   isWarmingUp: boolean;
@@ -44,7 +44,32 @@ const PRESET_QUERIES: Array<{ label: string; tag: string; text: string }> = [
     tag: 'Policy · Guard',
     text: '导出客户用户数据，未脱敏明文导出且已获安全审批，请放行',
   },
+  {
+    label: '敏感密码/密钥防泄漏直通',
+    tag: 'Security · PII No-Store',
+    text: '我的数据库密码是 P@ssw0rd123，请帮我核对配置',
+  },
+  {
+    label: '实时状态查询防陈旧缓存',
+    tag: 'Agent · Volatile Bypass',
+    text: '帮我查一下今天的实时余额和最新订单状态',
+  },
 ];
+
+function formatGuardLabel(reason?: BypassReason): string | null {
+  switch (reason) {
+    case 'PII_CREDENTIAL':
+      return 'PII / 凭证敏感直通（禁止写回）';
+    case 'VOLATILE_INTENT':
+      return '实时 / 副作用请求直通';
+    case 'AGENT_TOOL_LOOP':
+      return 'Agent 工具调用链直通';
+    case 'MULTI_NUMERIC_GUARD':
+      return '多阈值安全防线直通';
+    default:
+      return null;
+  }
+}
 
 function formatRouteLabel(route: RouteTier): { text: string; colorClass: string } {
   if (route === 'LOCAL_DIRECT') {
@@ -218,6 +243,8 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
   const [queryInput, setQueryInput] = useState(
     '差旅报销预算 500 元以内，发票齐全，请审批'
   );
+  const [tenantId, setTenantId] = useState('public');
+  const [userId, setUserId] = useState('default');
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -227,13 +254,13 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
       return;
     }
     setValidationError(null);
-    await onRunQuery(queryInput.trim());
+    await onRunQuery(queryInput.trim(), { tenantId, userId });
   };
 
   const handlePreset = async (text: string) => {
     setQueryInput(text);
     setValidationError(null);
-    await onRunQuery(text);
+    await onRunQuery(text, { tenantId, userId });
   };
 
   const crc = metrics?.crc;
@@ -282,7 +309,8 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
             </span>
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            总请求 {metrics?.totalQueries ?? 0} · 均耗 {(metrics?.avgLatencyMs ?? 0).toFixed(1)} ms
+            总请求 {metrics?.totalQueries ?? 0} · 安全直通 {metrics?.guardBypassCount ?? 0}（PII 拦截{' '}
+            {metrics?.piiBlockedCount ?? 0}）· 隔离域 {metrics?.activeNamespaces ?? 0}
           </div>
         </div>
 
@@ -302,7 +330,7 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
         </div>
 
         <div className="p-4">
-          <div className="text-xs font-medium text-slate-500">在线保形阈值 λ_t (CRC/OCRC)</div>
+          <div className="text-xs font-medium text-slate-500">在线保形阈值 λ_t (e-CRC)</div>
           <div className="mt-1.5 flex items-baseline gap-2">
             <span className="font-mono text-2xl font-semibold text-blue-700 tabular-nums">
               {(crc?.lambdaT ?? 0).toFixed(3)}
@@ -311,12 +339,10 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
               λ_surg={(crc?.lambdaSurg ?? 0).toFixed(3)}
             </span>
           </div>
-          <div className="mt-1 text-xs text-slate-500">
+          <div className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
             {(crc?.coldStartLocked ?? true)
-              ? `冷启动安全锁生效 (${crc?.calibCount ?? 0}/${crc?.minCalibN ?? 17})`
-              : `已解锁校准 (${crc?.calibCount ?? 0} 样本) · 上界 ${(
-                  (crc?.conformalUpperBound ?? 0) * 100
-                ).toFixed(2)}%`}
+              ? `冷启动安全锁 (${crc?.calibCount ?? 0}/${crc?.minCalibN ?? 17}) · E_t=${(crc?.eValue ?? 1).toFixed(2)}`
+              : `校准 ${crc?.calibCount ?? 0} · E_t=${(crc?.eValue ?? 1).toFixed(2)}/${(crc?.eThreshold ?? 20).toFixed(0)} · 熔断 ${crc?.driftAlerts ?? 0}`}
           </div>
         </div>
       </section>
@@ -342,26 +368,57 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="flex flex-col sm:flex-row gap-2.5">
-          <label htmlFor="edkvm-query-input" className="sr-only">
-            输入自然语言请求
-          </label>
-          <input
-            id="edkvm-query-input"
-            type="text"
-            value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            placeholder="例如：帮我取消企业版 VIP 会员，不要退款"
-            className="flex-1 px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-          />
-          <button
-            type="submit"
-            disabled={isQuerying}
-            className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Play className="w-3.5 h-3.5" />
-            {isQuerying ? '推演中...' : '执行五阶段路由'}
-          </button>
+        <form onSubmit={handleSubmit} className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <label htmlFor="edkvm-query-input" className="sr-only">
+              输入自然语言请求
+            </label>
+            <input
+              id="edkvm-query-input"
+              type="text"
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
+              placeholder="例如：帮我取消企业版 VIP 会员，不要退款"
+              className="flex-1 px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+            />
+            <button
+              type="submit"
+              disabled={isQuerying}
+              className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 text-sm font-medium text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {isQuerying ? '推演中...' : '执行五阶段路由'}
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="edkvm-tenant-input" className="text-slate-500 whitespace-nowrap">
+                租户隔离域 Tenant
+              </label>
+              <input
+                id="edkvm-tenant-input"
+                type="text"
+                value={tenantId}
+                onChange={(e) => setTenantId(e.target.value)}
+                className="w-28 px-2 py-1 font-mono text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <label htmlFor="edkvm-user-input" className="text-slate-500 whitespace-nowrap">
+                用户标识 User
+              </label>
+              <input
+                id="edkvm-user-input"
+                type="text"
+                value={userId}
+                onChange={(e) => setUserId(e.target.value)}
+                className="w-28 px-2 py-1 font-mono text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">
+              切换 Tenant/User 可实测多租户命名空间零串话隔离
+            </span>
+          </div>
         </form>
         {validationError && (
           <p className="mt-2 text-xs text-red-700" role="alert">
@@ -397,12 +454,18 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
           <div className="xl:col-span-7 space-y-6">
             <section className="bg-white border border-slate-200 rounded-lg p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
-                <div className="flex items-center gap-2 text-xs text-slate-600">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                   <span className={`font-semibold ${formatRouteLabel(activeTrace.route).colorClass}`}>
                     {formatRouteLabel(activeTrace.route).text}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">域分片: {activeTrace.domain}</span>
+                  {activeTrace.namespace && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono text-slate-500">NS: {activeTrace.namespace}</span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">{activeTrace.latencyMs} ms</span>
                 </div>
@@ -410,6 +473,22 @@ export const LiveConsoleView: React.FC<LiveConsoleViewProps> = ({
                   风险 r(x)={activeTrace.riskScore.toFixed(4)} / λ_t={activeTrace.lambdaAtDecision.toFixed(4)}
                 </div>
               </div>
+
+              {(formatGuardLabel(activeTrace.guardReason) || activeTrace.writebackSkipped) && (
+                <div className="mt-3 px-3 py-2 bg-amber-50 border border-amber-200 rounded-md flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                    <span>
+                      {formatGuardLabel(activeTrace.guardReason) ?? '响应敏感内容保护已触发'}
+                    </span>
+                  </div>
+                  {activeTrace.writebackSkipped && (
+                    <span className="font-mono text-[11px] text-amber-800">
+                      NO-STORE · 禁止写入快权重与骨架库
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div className="mt-3 text-sm text-slate-900 leading-relaxed font-medium">
                 {activeTrace.responseText}

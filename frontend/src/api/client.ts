@@ -1,8 +1,10 @@
 import type {
+  AlgoV2BenchmarkReport,
   AnalogyDiagnostics,
   BenchmarkReport,
   EDKVMConfig,
   EDKVMMetrics,
+  HardeningBenchmarkReport,
   PersistAction,
   PersistResponse,
   PrecisionBenchmarkReport,
@@ -10,6 +12,8 @@ import type {
   QAEvalReport,
   QaEvalPresetResponse,
   QueryTrace,
+  ScaleMemoryV4Report,
+  ZeroShotBenchmarkReport,
 } from '../types/edkvm';
 
 /**
@@ -79,14 +83,21 @@ export const edkvmApi = {
 
   runQuery(
     query: string,
-    syncBackground = true
+    syncBackground = true,
+    scope?: { tenantId?: string; userId?: string; systemPrompt?: string }
   ): Promise<{ trace: QueryTrace; metrics: EDKVMMetrics }> {
     return requestJson<{ trace: QueryTrace; metrics: EDKVMMetrics }>(
       '/v1/edkvm/query',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query, syncBackground }),
+        body: JSON.stringify({
+          query,
+          syncBackground,
+          ...(scope?.tenantId?.trim() ? { tenantId: scope.tenantId.trim() } : {}),
+          ...(scope?.userId?.trim() ? { userId: scope.userId.trim() } : {}),
+          ...(scope?.systemPrompt?.trim() ? { systemPrompt: scope.systemPrompt.trim() } : {}),
+        }),
       },
       '查询执行失败'
     );
@@ -105,6 +116,38 @@ export const edkvmApi = {
       '/v1/edkvm/precision-benchmark',
       { method: 'POST' },
       '100 题精准率压测执行失败'
+    );
+  },
+
+  runHardeningBenchmark(): Promise<HardeningBenchmarkReport> {
+    return requestJson<HardeningBenchmarkReport>(
+      '/v1/edkvm/hardening-benchmark',
+      { method: 'POST' },
+      '安全隔离与 Agent 专项实测执行失败'
+    );
+  },
+
+  runV2AlgoBenchmark(): Promise<AlgoV2BenchmarkReport> {
+    return requestJson<AlgoV2BenchmarkReport>(
+      '/v1/edkvm/v2-algo-benchmark',
+      { method: 'POST' },
+      'v2 高维算法实测执行失败'
+    );
+  },
+
+  runZeroShotBenchmark(): Promise<ZeroShotBenchmarkReport> {
+    return requestJson<ZeroShotBenchmarkReport>(
+      '/v1/edkvm/zero-shot-benchmark',
+      { method: 'POST' },
+      '零样本神经符号与在线蒸馏实测执行失败'
+    );
+  },
+
+  runV4ScaleBenchmark(): Promise<ScaleMemoryV4Report> {
+    return requestJson<ScaleMemoryV4Report>(
+      '/v1/edkvm/v4-scale-benchmark',
+      { method: 'POST' },
+      'v4 嵌套记忆/OGP 与 LSH-HNSW/WAL 实测执行失败'
     );
   },
 
@@ -197,6 +240,9 @@ export const edkvmApi = {
       riskHeader: res.headers.get('X-EDKVM-Risk'),
       lambdaHeader: res.headers.get('X-EDKVM-Lambda'),
       tokensSavedHeader: res.headers.get('X-EDKVM-Tokens-Saved'),
+      namespaceHeader: res.headers.get('X-EDKVM-Namespace'),
+      guardHeader: res.headers.get('X-EDKVM-Guard'),
+      writebackHeader: res.headers.get('X-EDKVM-Writeback'),
       body,
     };
   },

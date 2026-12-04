@@ -52,7 +52,10 @@ async fn main() {
         }
     };
 
-    let config = EdkvmConfig::default();
+    let config = EdkvmConfig {
+        enable_wal: true,
+        ..EdkvmConfig::default()
+    };
     let (state, _worker) = AppState::new(config, true);
     let app = build_router(state);
 

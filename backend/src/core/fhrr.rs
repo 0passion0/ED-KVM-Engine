@@ -58,11 +58,17 @@ pub fn wrap_phase(angle: f64) -> f32 {
     (r - PI) as f32
 }
 
-/// Holographic FHRR encoded pair containing torus phases and `R^{2D}` key vector.
+/// Dimension of the antisymmetric Clifford bivector space `Lambda^2(R^8)`: `C(8, 2) = 28`.
+pub const CLIFFORD_VEC_DIM: usize = 8;
+pub const CLIFFORD_BIVECTOR_DIM: usize = (CLIFFORD_VEC_DIM * (CLIFFORD_VEC_DIM - 1)) / 2;
+
+/// Holographic FHRR + Clifford bivector encoded state on product manifold `T^D x Lambda^2`.
 #[derive(Debug, Clone)]
 pub struct FhrrEncodedState {
     pub phase: Vec<f32>,
     pub key: Vec<f32>,
+    /// Antisymmetric order-sensitive Clifford wedge bivector `sum_{i<j} w_i w_j (u_i ^ u_j)`.
+    pub bivector: Vec<f32>,
 }
 
 /// JSON-serializable state snapshot for `FhrrEncoder`.
@@ -244,7 +250,112 @@ impl FhrrEncoder {
         key
     }
 
-    /// Encode structured clauses into a unit-torus holographic state via superposition & `N_T`.
+    /// Project a bound phase vector `theta in T^D` onto an 8-D unit vector `u in R^8`
+    /// for exact antisymmetric Clifford wedge product computation `u_i ^ u_j in Lambda^2(R^8)`.
+    fn phase_to_clifford_vec(phase: &[f32]) -> [f64; CLIFFORD_VEC_DIM] {
+        let mut out = [0.0_f64; CLIFFORD_VEC_DIM];
+        if phase.is_empty() {
+            return out;
+        }
+        let block = (phase.len() / CLIFFORD_VEC_DIM).max(1);
+        for (slot, dst) in out.iter_mut().enumerate() {
+            let start = slot * block;
+            let end = if slot + 1 == CLIFFORD_VEC_DIM {
+                phase.len()
+            } else {
+                (start + block).min(phase.len())
+            };
+            if start >= end {
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            for (offset, &p) in phase[start..end].iter().enumerate() {
+                let p64 = f64::from(p);
+                sum += if (slot + offset) % 2 == 0 {
+                    p64.cos()
+                } else {
+                    p64.sin()
+                };
+            }
+            *dst = sum / (end - start) as f64;
+        }
+        let norm = out.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-10 {
+            for x in &mut out {
+                *x /= norm;
+            }
+        }
+        out
+    }
+
+    /// Compute exact antisymmetric Clifford wedge bivector `sum_{i<j} w_i w_j (u_i ^ u_j)`.
+    /// Reversing the sequence `(A, B) -> (B, A)` strictly negates the bivector (`cos = -1.0`).
+    fn compute_clifford_bivector(ordered_vecs: &[([f64; CLIFFORD_VEC_DIM], f64)]) -> Vec<f32> {
+        let mut biv = vec![0.0_f64; CLIFFORD_BIVECTOR_DIM];
+        if ordered_vecs.len() < 2 {
+            return vec![0.0_f32; CLIFFORD_BIVECTOR_DIM];
+        }
+        for i in 0..ordered_vecs.len() {
+            let (ui, wi) = ordered_vecs[i];
+            for &(uj, wj) in &ordered_vecs[(i + 1)..] {
+                let weight = wi * wj;
+                let mut idx = 0;
+                for p in 0..CLIFFORD_VEC_DIM {
+                    for q in (p + 1)..CLIFFORD_VEC_DIM {
+                        biv[idx] += weight * (ui[p] * uj[q] - ui[q] * uj[p]);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        let norm = biv.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-10 {
+            biv.into_iter().map(|x| (x / norm) as f32).collect()
+        } else {
+            vec![0.0_f32; CLIFFORD_BIVECTOR_DIM]
+        }
+    }
+
+    /// Cosine similarity between two Clifford bivectors in `Lambda^2(R^8)`.
+    /// Returns `None` when either state has no multi-clause ordering energy.
+    pub fn bivector_similarity(biv_a: &[f32], biv_b: &[f32]) -> Option<f64> {
+        let dim = biv_a.len().min(biv_b.len());
+        if dim == 0 {
+            return None;
+        }
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for i in 0..dim {
+            let a = f64::from(biv_a[i]);
+            let b = f64::from(biv_b[i]);
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        if na < 1e-8 || nb < 1e-8 {
+            return None;
+        }
+        Some((dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0))
+    }
+
+    /// Composite product-manifold similarity on `T^D x Lambda^2(R^8)`.
+    /// Preserves commutative torus recall while strictly penalizing causal/order inversions.
+    pub fn clifford_torus_similarity(
+        phase_a: &[f32],
+        biv_a: &[f32],
+        phase_b: &[f32],
+        biv_b: &[f32],
+    ) -> f64 {
+        let torus = Self::torus_similarity(phase_a, phase_b);
+        match Self::bivector_similarity(biv_a, biv_b) {
+            Some(biv_sim) if biv_sim < -0.25 => (0.35 * torus + 0.65 * biv_sim).clamp(-1.0, 1.0),
+            Some(biv_sim) => (0.78 * torus + 0.22 * biv_sim).clamp(-1.0, 1.0),
+            None => torus,
+        }
+    }
+
+    /// Encode ordered clauses into `T^D x Lambda^2(R^8)` via FHRR torus superposition + Clifford wedge bivector.
     pub fn encode_clauses(&mut self, clauses: &[Clause]) -> FhrrEncodedState {
         if clauses.is_empty() {
             let zero_phase = self.get_token_phase("__empty__");
@@ -252,11 +363,14 @@ impl FhrrEncoder {
             return FhrrEncodedState {
                 phase: zero_phase,
                 key,
+                bivector: vec![0.0_f32; CLIFFORD_BIVECTOR_DIM],
             };
         }
 
         let mut acc_real = vec![0.0_f64; self.dim];
         let mut acc_imag = vec![0.0_f64; self.dim];
+        let mut ordered_clifford_vecs = Vec::with_capacity(clauses.len());
+        let mut causal_clifford_vecs = Vec::new();
 
         for clause in clauses {
             let role_phase = self.get_role_phase(&clause.role);
@@ -273,6 +387,11 @@ impl FhrrEncoder {
             }
 
             let w = clause.weight;
+            let cvec = Self::phase_to_clifford_vec(&bound);
+            ordered_clifford_vecs.push((cvec, w));
+            if clause.role == "causal_step" {
+                causal_clifford_vecs.push((cvec, w));
+            }
             for j in 0..self.dim {
                 let theta = f64::from(bound[j]);
                 acc_real[j] += w * theta.cos();
@@ -297,9 +416,16 @@ impl FhrrEncoder {
             }
         }
 
+        let bivector = if causal_clifford_vecs.len() >= 2 {
+            Self::compute_clifford_bivector(&causal_clifford_vecs)
+        } else {
+            Self::compute_clifford_bivector(&ordered_clifford_vecs)
+        };
+
         FhrrEncodedState {
             phase: norm_phase,
             key,
+            bivector,
         }
     }
 
@@ -432,5 +558,52 @@ mod tests {
             &enc.get_role_phase("action"),
         );
         assert!(sim_restored > 0.999999);
+    }
+
+    #[test]
+    fn clifford_bivector_wedge_strictly_inverts_under_causal_order_reversal() {
+        let mut enc = FhrrEncoder::new(512, 42);
+        let c_approve = Clause {
+            role: "step".into(),
+            value: "security_approval".into(),
+            polarity: 0,
+            weight: 1.0,
+            numeric_value: None,
+            comparator: None,
+        };
+        let c_release = Clause {
+            role: "step".into(),
+            value: "production_release".into(),
+            polarity: 0,
+            weight: 1.0,
+            numeric_value: None,
+            comparator: None,
+        };
+
+        let fwd = enc.encode_clauses(&[c_approve.clone(), c_release.clone()]);
+        let rev = enc.encode_clauses(&[c_release, c_approve]);
+
+        // Pure commutative FHRR torus cannot distinguish (A -> B) from (B -> A).
+        let pure_torus = FhrrEncoder::torus_similarity(&fwd.phase, &rev.phase);
+        assert!(pure_torus > 0.9999, "pure_torus={pure_torus}");
+
+        // Antisymmetric Clifford wedge bivector strictly inverts: u ^ v = -(v ^ u).
+        let biv_sim = FhrrEncoder::bivector_similarity(&fwd.bivector, &rev.bivector)
+            .expect("multi-clause bivector exists");
+        assert!(
+            biv_sim < -0.999,
+            "expected exact antisymmetric inversion -1.0, got {biv_sim}"
+        );
+
+        let composite = FhrrEncoder::clifford_torus_similarity(
+            &fwd.phase,
+            &fwd.bivector,
+            &rev.phase,
+            &rev.bivector,
+        );
+        assert!(
+            composite < 0.0,
+            "composite should penalize order reversal: {composite}"
+        );
     }
 }

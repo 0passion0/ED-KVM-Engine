@@ -4,7 +4,7 @@ use std::convert::Infallible;
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -27,19 +27,27 @@ use crate::api::state::AppState;
 use crate::benchmarks::{
     default_qa_question_list, default_qa_seed_list, long_engineering_80_questions,
     long_engineering_qa_list, normalize_qa_inputs, production_stress_pairs,
-    run_adversarial_benchmark, run_custom_qa_evaluation, run_precision_benchmark,
-    PrecisionBenchmarkReport, QaEvalReport,
+    run_adversarial_benchmark, run_custom_qa_evaluation, run_hardening_benchmark,
+    run_precision_benchmark, run_v2_algo_benchmark, run_v4_scale_benchmark,
+    run_zero_shot_benchmark, AlgoV2BenchmarkReport, HardeningBenchmarkReport,
+    PrecisionBenchmarkReport, QaEvalReport, ScaleMemoryV4Report, ZeroShotBenchmarkReport,
 };
 use crate::domain::{
-    current_epoch_ms, BenchmarkReport, EdkvmConfig, EdkvmError, EdkvmMetrics, EdkvmResult,
-    PartialEdkvmConfig, RouteTier,
+    current_epoch_ms, BenchmarkReport, BypassReason, EdkvmConfig, EdkvmError, EdkvmMetrics,
+    EdkvmResult, PartialEdkvmConfig, RouteTier,
 };
-use crate::pipeline::ProcessQueryOptions;
+use crate::pipeline::{ProcessQueryOptions, RequestScope};
+use crate::ports::UpstreamChatContext;
 
 const HEADER_ROUTE: HeaderName = HeaderName::from_static("x-edkvm-route");
 const HEADER_RISK: HeaderName = HeaderName::from_static("x-edkvm-risk");
 const HEADER_LAMBDA: HeaderName = HeaderName::from_static("x-edkvm-lambda");
 const HEADER_TOKENS_SAVED: HeaderName = HeaderName::from_static("x-edkvm-tokens-saved");
+const HEADER_NAMESPACE: HeaderName = HeaderName::from_static("x-edkvm-namespace");
+const HEADER_GUARD: HeaderName = HeaderName::from_static("x-edkvm-guard");
+const HEADER_WRITEBACK: HeaderName = HeaderName::from_static("x-edkvm-writeback");
+const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
+const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
 
 fn route_wire_str(route: RouteTier) -> &'static str {
     match route {
@@ -49,12 +57,16 @@ fn route_wire_str(route: RouteTier) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_edkvm_headers(
-    headers: &mut axum::http::HeaderMap,
+    headers: &mut HeaderMap,
     route: RouteTier,
     risk_score: f64,
     lambda: f64,
     tokens_saved: usize,
+    namespace: &str,
+    guard_reason: BypassReason,
+    writeback_skipped: bool,
 ) {
     if let Ok(val) = HeaderValue::from_str(route_wire_str(route)) {
         headers.insert(HEADER_ROUTE, val);
@@ -68,6 +80,20 @@ fn attach_edkvm_headers(
     if let Ok(val) = HeaderValue::from_str(&tokens_saved.to_string()) {
         headers.insert(HEADER_TOKENS_SAVED, val);
     }
+    if let Ok(val) = HeaderValue::from_str(namespace) {
+        headers.insert(HEADER_NAMESPACE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(guard_reason.as_str()) {
+        headers.insert(HEADER_GUARD, val);
+    }
+    let wb = if writeback_skipped {
+        "SKIPPED"
+    } else {
+        "STORED"
+    };
+    if let Ok(val) = HeaderValue::from_str(wb) {
+        headers.insert(HEADER_WRITEBACK, val);
+    }
 }
 
 /// Build the complete Axum router with CORS and trace middleware.
@@ -75,12 +101,20 @@ pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HEADER_TENANT_REQ,
+            HEADER_USER_REQ,
+        ])
         .expose_headers([
             HEADER_ROUTE,
             HEADER_RISK,
             HEADER_LAMBDA,
             HEADER_TOKENS_SAVED,
+            HEADER_NAMESPACE,
+            HEADER_GUARD,
+            HEADER_WRITEBACK,
         ]);
 
     Router::new()
@@ -99,6 +133,10 @@ pub fn build_router(state: AppState) -> Router {
             get(get_precision_preset),
         )
         .route("/v1/edkvm/precision-benchmark", post(run_precision))
+        .route("/v1/edkvm/hardening-benchmark", post(run_hardening))
+        .route("/v1/edkvm/v2-algo-benchmark", post(run_v2_algo))
+        .route("/v1/edkvm/zero-shot-benchmark", post(run_zero_shot))
+        .route("/v1/edkvm/v4-scale-benchmark", post(run_v4_scale))
         .route("/v1/edkvm/analogy", post(run_analogy))
         .route("/v1/edkvm/config", get(get_config).post(update_config))
         .route("/v1/edkvm/persist", post(handle_persist))
@@ -124,6 +162,7 @@ async fn list_models() -> Json<ModelListResponse> {
 
 async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> EdkvmResult<Response> {
     if req.messages.is_empty() {
@@ -132,33 +171,110 @@ async fn chat_completions(
         ));
     }
 
-    let mut extracted: Option<String> = None;
-    for msg in req.messages.iter().rev() {
-        if msg.role == "user" {
-            extracted = Some(msg.content.clone().into_text());
-            break;
-        }
-    }
-    let query_text = match extracted {
-        Some(text) => text,
+    let system_prompt: String = req
+        .messages
+        .iter()
+        .filter(|m| m.role == "system" || m.role == "developer")
+        .filter_map(|m| m.content.as_ref().map(|c| c.to_plain_text()))
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let has_tool_messages = req
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" || m.tool_call_id.is_some() || m.tool_calls.is_some());
+
+    let last_user_idx = req.messages.iter().rposition(|m| m.role == "user");
+    let query_text = match last_user_idx {
+        Some(idx) => req.messages[idx]
+            .content
+            .as_ref()
+            .map(|c| c.to_plain_text())
+            .unwrap_or_default(),
         None => req
             .messages
             .last()
-            .map(|m| m.content.clone().into_text())
+            .and_then(|m| m.content.as_ref().map(|c| c.to_plain_text()))
             .unwrap_or_default(),
     };
 
-    if query_text.trim().is_empty() {
+    if query_text.trim().is_empty() && !has_tool_messages {
         return Err(EdkvmError::InvalidInput("Empty prompt content".into()));
     }
+
+    let prior_turns: Vec<String> = req
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(idx, m)| {
+            Some(*idx) != last_user_idx && m.role != "system" && m.role != "developer"
+        })
+        .filter_map(|(_, m)| {
+            let txt = m.content.as_ref()?.to_plain_text();
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("{}:{}", m.role, trimmed))
+            }
+        })
+        .collect();
+
+    let header_tenant = headers
+        .get(&HEADER_TENANT_REQ)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let header_user = headers
+        .get(&HEADER_USER_REQ)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let tenant = req.tenant_id.as_deref().or(header_tenant.as_deref());
+    let user = req.user.as_deref().or(header_user.as_deref());
+    let mut scope = RequestScope::from_metadata(
+        tenant,
+        user,
+        if system_prompt.is_empty() {
+            None
+        } else {
+            Some(system_prompt.as_str())
+        },
+    );
+    scope.has_tools = has_tools;
+    scope.has_tool_messages = has_tool_messages;
+    if !prior_turns.is_empty() {
+        scope.multi_turn_context = Some(prior_turns.join(" | "));
+    }
+
+    let raw_messages: Vec<serde_json::Value> = req
+        .messages
+        .iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+    let upstream_context = Some(UpstreamChatContext {
+        messages: raw_messages,
+        tools: req.tools.clone(),
+        tool_choice: req.tool_choice.clone(),
+        user: user.map(str::to_string),
+    });
+
+    let effective_query = if query_text.trim().is_empty() {
+        "[tool_continuation]"
+    } else {
+        query_text.trim()
+    };
 
     let (trace, deferred) = {
         let mut engine = state.engine.lock().await;
         engine
             .process_query(
-                query_text.trim(),
+                effective_query,
                 ProcessQueryOptions {
                     sync_background: false,
+                    scope,
+                    upstream_context,
                     ..Default::default()
                 },
             )
@@ -240,11 +356,19 @@ async fn chat_completions(
             trace.risk_score,
             trace.lambda_at_decision,
             trace.tokens_saved_est,
+            &trace.namespace,
+            trace.guard_reason,
+            trace.writeback_skipped,
         );
         return Ok(response);
     }
 
     let completion_tokens = ((trace.response_text.chars().count() as f64) * 1.1).round() as usize;
+    let finish_reason = if trace.tool_calls.is_some() {
+        "tool_calls"
+    } else {
+        "stop"
+    };
     let payload = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",
@@ -255,8 +379,9 @@ async fn chat_completions(
             message: ChatResponseMessage {
                 role: "assistant",
                 content: trace.response_text,
+                tool_calls: trace.tool_calls,
             },
-            finish_reason: "stop",
+            finish_reason,
         }],
         usage: ChatUsage {
             prompt_tokens: trace.tokens_prompt_est,
@@ -269,6 +394,9 @@ async fn chat_completions(
             lambda_t: trace.lambda_at_decision,
             sheaf_energy: trace.sheaf_energy_after,
             tokens_saved: trace.tokens_saved_est,
+            namespace: trace.namespace.clone(),
+            guard_reason: trace.guard_reason,
+            writeback_skipped: trace.writeback_skipped,
         },
     };
 
@@ -279,6 +407,9 @@ async fn chat_completions(
         trace.risk_score,
         trace.lambda_at_decision,
         trace.tokens_saved_est,
+        &trace.namespace,
+        trace.guard_reason,
+        trace.writeback_skipped,
     );
     Ok(response)
 }
@@ -308,6 +439,11 @@ async fn run_query(
         return Err(EdkvmError::InvalidInput("Query text is required.".into()));
     }
     let sync_background = req.sync_background.unwrap_or(true);
+    let scope = RequestScope::from_metadata(
+        req.tenant_id.as_deref(),
+        req.user_id.as_deref(),
+        req.system_prompt.as_deref(),
+    );
 
     let (trace, deferred, metrics) = {
         let mut engine = state.engine.lock().await;
@@ -316,6 +452,7 @@ async fn run_query(
                 trimmed,
                 ProcessQueryOptions {
                     sync_background,
+                    scope,
                     ..Default::default()
                 },
             )
@@ -396,6 +533,26 @@ async fn get_precision_preset() -> Json<PrecisionPresetResponse> {
 
 async fn run_precision() -> EdkvmResult<Json<PrecisionBenchmarkReport>> {
     let report = run_precision_benchmark().await?;
+    Ok(Json(report))
+}
+
+async fn run_hardening() -> EdkvmResult<Json<HardeningBenchmarkReport>> {
+    let report = run_hardening_benchmark().await?;
+    Ok(Json(report))
+}
+
+async fn run_v2_algo() -> EdkvmResult<Json<AlgoV2BenchmarkReport>> {
+    let report = run_v2_algo_benchmark()?;
+    Ok(Json(report))
+}
+
+async fn run_zero_shot() -> EdkvmResult<Json<ZeroShotBenchmarkReport>> {
+    let report = run_zero_shot_benchmark().await?;
+    Ok(Json(report))
+}
+
+async fn run_v4_scale() -> EdkvmResult<Json<ScaleMemoryV4Report>> {
+    let report = run_v4_scale_benchmark()?;
     Ok(Json(report))
 }
 

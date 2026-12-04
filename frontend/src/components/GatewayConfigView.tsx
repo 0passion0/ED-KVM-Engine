@@ -30,6 +30,8 @@ export const GatewayConfigView: React.FC<GatewayConfigViewProps> = ({ onConfigSa
 
   const curlSnippet = `curl -X POST ${origin}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
+  -H "X-EDKVM-Tenant: acme" \\
+  -H "X-EDKVM-User: user-01" \\
   -d '{
     "model": "edkvm-manifold-proxy",
     "messages": [{"role": "user", "content": "差旅报销预算 500 元以内，发票齐全，请审批"}]
@@ -47,7 +49,7 @@ export const GatewayConfigView: React.FC<GatewayConfigViewProps> = ({ onConfigSa
     try {
       const result = await edkvmApi.testOpenAiProxy('帮我开通 VIP 会员并开启自动续费');
       setProxyTestOutput(
-        `HTTP ${result.status} | X-EDKVM-Route: ${result.routeHeader} | X-EDKVM-Risk: ${result.riskHeader}\n${JSON.stringify(result.body, null, 2)}`
+        `HTTP ${result.status} | Route: ${result.routeHeader} | Risk: ${result.riskHeader} | NS: ${result.namespaceHeader ?? 'public::default'} | Guard: ${result.guardHeader ?? 'NONE'} | Writeback: ${result.writebackHeader ?? 'ALLOWED'}\n${JSON.stringify(result.body, null, 2)}`
       );
       await onConfigSaved();
     } catch (err) {
@@ -257,6 +259,62 @@ export const GatewayConfigView: React.FC<GatewayConfigViewProps> = ({ onConfigSa
                 onChange={(e) => setConfig({ ...config, edgeThresh: Number(e.target.value) })}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
               />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100">
+            <div className="text-xs font-semibold text-slate-800 mb-2.5">
+              生产安全隔离与 Agent 工具链直通策略
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-md bg-slate-50/50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.strictTenantIsolation}
+                  onChange={(e) =>
+                    setConfig({ ...config, strictTenantIsolation: e.target.checked })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <div>
+                  <div className="text-xs font-medium text-slate-900">多租户/用户严格隔离</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    按 tenant::user::sys_hash 强隔离骨架库，阻断跨用户串话
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-md bg-slate-50/50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.enablePiiGuard}
+                  onChange={(e) => setConfig({ ...config, enablePiiGuard: e.target.checked })}
+                  className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <div>
+                  <div className="text-xs font-medium text-slate-900">双向 PII / 密钥防线</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    含密码、API Key、JWT、手机号/证件号的请求与响应禁止入库
+                  </div>
+                </div>
+              </label>
+
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 rounded-md bg-slate-50/50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={config.bypassVolatileIntents}
+                  onChange={(e) =>
+                    setConfig({ ...config, bypassVolatileIntents: e.target.checked })
+                  }
+                  className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                <div>
+                  <div className="text-xs font-medium text-slate-900">实时态与副作用直通</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    实时余额、天气、订单查询及写入操作自动穿透并跳过缓存写回
+                  </div>
+                </div>
+              </label>
             </div>
           </div>
         </form>
