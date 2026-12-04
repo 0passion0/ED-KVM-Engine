@@ -1,0 +1,275 @@
+//! Request and response DTOs for the OpenAI-compatible HTTP proxy and ED-KVM control plane.
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{BenchmarkReport, EdkvmConfig, EdkvmMetrics, QueryTrace, RouteTier};
+use crate::pipeline::AnalogyDiagnostics;
+
+/// Health probe payload returned by `GET /healthz`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthResponse {
+    pub ok: bool,
+}
+
+/// Model descriptor matching OpenAI `/v1/models` format.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelDescriptor {
+    pub id: &'static str,
+    pub object: &'static str,
+    pub created: u64,
+    pub owned_by: &'static str,
+}
+
+/// Response payload for `GET /v1/models`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelListResponse {
+    pub object: &'static str,
+    pub data: Vec<ModelDescriptor>,
+}
+
+/// Text part inside multimodal OpenAI chat message content arrays.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatContentPart {
+    #[serde(rename = "type")]
+    pub _kind: Option<String>,
+    pub text: Option<String>,
+}
+
+/// String or structured content array inside a chat message.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ChatContentInput {
+    Text(String),
+    Parts(Vec<ChatContentPart>),
+}
+
+impl ChatContentInput {
+    /// Extract concatenated text content cleanly.
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Text(s) => s,
+            Self::Parts(parts) => parts
+                .into_iter()
+                .filter_map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
+/// Incoming OpenAI chat message entry.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatMessageInput {
+    pub role: String,
+    pub content: ChatContentInput,
+}
+
+/// Incoming `POST /v1/chat/completions` payload.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: Option<String>,
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub messages: Vec<ChatMessageInput>,
+}
+
+/// Assistant message returned inside `ChatCompletionResponse`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatResponseMessage {
+    pub role: &'static str,
+    pub content: String,
+}
+
+/// Choice item returned inside non-streaming chat completion.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatChoice {
+    pub index: usize,
+    pub message: ChatResponseMessage,
+    pub finish_reason: &'static str,
+}
+
+/// Token accounting summary matching OpenAI `usage`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatUsage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// ED-KVM telemetry metadata attached to OpenAI responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct EdkvmResponseMeta {
+    pub route: RouteTier,
+    pub risk_score: f64,
+    pub lambda_t: f64,
+    pub sheaf_energy: f64,
+    pub tokens_saved: usize,
+}
+
+/// Non-streaming `POST /v1/chat/completions` JSON response.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: ChatUsage,
+    pub edkvm: EdkvmResponseMeta,
+}
+
+/// Streaming SSE delta object.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatChunkDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Streaming SSE choice object.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatChunkChoice {
+    pub index: usize,
+    pub delta: ChatChunkDelta,
+    pub finish_reason: Option<&'static str>,
+}
+
+/// Streaming SSE chunk emitted for `stream: true`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatCompletionChunk {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChunkChoice>,
+}
+
+/// Query string parameters for `GET /v1/edkvm/traces`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TracesQueryParams {
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `GET /v1/edkvm/traces`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TracesResponse {
+    pub traces: Vec<QueryTrace>,
+}
+
+/// Interactive query request for `POST /v1/edkvm/query`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveQueryRequest {
+    pub query: String,
+    pub sync_background: Option<bool>,
+}
+
+/// Interactive query response combining execution trace and updated metrics.
+#[derive(Debug, Clone, Serialize)]
+pub struct InteractiveQueryResponse {
+    pub trace: QueryTrace,
+    pub metrics: EdkvmMetrics,
+}
+
+/// Response wrapper for `GET /v1/edkvm/benchmark/latest`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LatestBenchmarkResponse {
+    pub report: Option<BenchmarkReport>,
+}
+
+/// Preset seed item returned by `GET /v1/edkvm/qa-eval/preset`.
+#[derive(Debug, Clone, Serialize)]
+pub struct QaPresetSeedItem {
+    #[serde(rename = "问题")]
+    pub question: String,
+    #[serde(rename = "模型回答")]
+    pub answer: String,
+}
+
+/// Preset question item returned by `GET /v1/edkvm/qa-eval/preset`.
+#[derive(Debug, Clone, Serialize)]
+pub struct QaPresetQuestionItem {
+    #[serde(rename = "问题")]
+    pub question: String,
+    #[serde(rename = "expectedQaIndex", skip_serializing_if = "Option::is_none")]
+    pub expected_qa_index: Option<usize>,
+}
+
+/// Preset payload for `GET /v1/edkvm/qa-eval/preset`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QaEvalPresetResponse {
+    pub qa_list: Vec<QaPresetSeedItem>,
+    pub question_list: Vec<QaPresetQuestionItem>,
+}
+
+/// Flexible request body accepted by `POST /v1/edkvm/qa-eval`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QaEvalRequest {
+    #[serde(default)]
+    pub qa_list: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "qaList", default)]
+    pub qa_list_camel: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub question_list: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "questionList", default)]
+    pub question_list_camel: Option<Vec<serde_json::Value>>,
+    #[serde(rename = "preWarmCrc", default)]
+    pub pre_warm_crc: Option<bool>,
+    #[serde(rename = "cosineThreshold", default)]
+    pub cosine_threshold: Option<f64>,
+}
+
+/// Preset counts returned by `GET /v1/edkvm/precision-benchmark/preset`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrecisionPresetResponse {
+    pub seed_count: usize,
+    pub core_query_count: usize,
+    pub stress_count: usize,
+}
+
+/// Request payload for `POST /v1/edkvm/analogy`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalogyRequest {
+    pub query_a: String,
+    pub query_b: String,
+}
+
+/// Response wrapper for `POST /v1/edkvm/config`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigUpdateResponse {
+    pub config: EdkvmConfig,
+    pub metrics: EdkvmMetrics,
+}
+
+/// Checkpoint persistence action verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistAction {
+    Save,
+    Load,
+    Reset,
+}
+
+/// Request payload for `POST /v1/edkvm/persist`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PersistRequest {
+    pub action: PersistAction,
+}
+
+/// Response payload for `POST /v1/edkvm/persist`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistResponse {
+    pub ok: bool,
+    pub action: PersistAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_at: Option<u64>,
+    pub metrics: EdkvmMetrics,
+}
+
+/// Re-export for route type signatures.
+pub type AnalogyResponse = AnalogyDiagnostics;

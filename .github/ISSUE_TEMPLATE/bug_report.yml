@@ -1,0 +1,28 @@
+name: 缺陷报告 / Bug Report
+description: 上报 ED-KVM 引擎、网关代理或控制台 UI 中的内部缺陷
+title: "[Bug]: "
+labels: ["bug", "internal"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 受影响模块 / Affected Module
+      options:
+        - Rust Core (FHRR / TTT / Sheaf / CRC)
+        - Axum API / Port 3000 Gateway
+        - React Frontend Console
+        - Benchmark Suites
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Reproduction
+      description: 请描述期望行为、实际行为以及复现输入（切勿粘贴真实 API Key）。
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 环境与测试输出 / Environment & Logs
+      description: 请附上 Rust / Node 版本及复现时的错误日志。

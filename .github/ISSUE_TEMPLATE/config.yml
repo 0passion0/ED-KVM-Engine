@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 专有仓库维护联系 / Proprietary Maintainer Contact
+    url: mailto:t44589622@gmail.com
+    about: 本项目为闭源专有项目，外部授权与安全反馈请直接邮件联系。

@@ -1,0 +1,10 @@
+# Proprietary Repository Ownership (Closed Source)
+# 闭源专有仓库代码所有权配置
+# Note: Replace with your GitHub @username or @org/team if desired; email format is supported by GitHub.
+
+*                   t44589622@gmail.com
+/backend/           t44589622@gmail.com
+/frontend/          t44589622@gmail.com
+/.github/           t44589622@gmail.com
+/server.ts          t44589622@gmail.com
+/LICENSE            t44589622@gmail.com
