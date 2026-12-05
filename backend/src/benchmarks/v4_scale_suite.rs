@@ -177,7 +177,7 @@ fn vec_cos(a: &[f32], b: &[f32]) -> f64 {
 }
 
 fn run_pillar1_tenant_lora() -> TenantLoraIsolationReport {
-    let mut enc = FhrrEncoder::new(128, 41);
+    let enc = FhrrEncoder::new(128, 41);
     let key_dim = 256;
     let val_dim = 24;
     let hidden_dim = 64;

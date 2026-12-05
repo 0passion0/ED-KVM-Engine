@@ -18,25 +18,30 @@ use tower_http::cors::{Any, CorsLayer};
 use crate::api::dto::{
     AnalogyRequest, AnalogyResponse, ChatChoice, ChatChunkChoice, ChatChunkDelta,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatResponseMessage,
-    ChatUsage, ConfigUpdateResponse, EdkvmResponseMeta, HealthResponse, InteractiveQueryRequest,
-    InteractiveQueryResponse, LatestBenchmarkResponse, ModelDescriptor, ModelListResponse,
-    PersistAction, PersistRequest, PersistResponse, PrecisionPresetResponse, QaEvalPresetResponse,
-    QaEvalRequest, QaPresetQuestionItem, QaPresetSeedItem, TracesQueryParams, TracesResponse,
+    ChatUsage, ConfigUpdateResponse, DagPreviewRequest, EdkvmResponseMeta,
+    EvalOracleRegisterRequest, EvalOracleRegisterResponse, HealthResponse, InteractiveQueryRequest,
+    InteractiveQueryResponse, InvalidateRequest, InvalidateResponse, LatestBenchmarkResponse,
+    ModelDescriptor, ModelListResponse, PersistAction, PersistRequest, PersistResponse,
+    PrecisionPresetResponse, QaEvalPresetResponse, QaEvalRequest, QaPresetQuestionItem,
+    QaPresetSeedItem, TracesQueryParams, TracesResponse,
 };
 use crate::api::state::AppState;
 use crate::benchmarks::{
     default_qa_question_list, default_qa_seed_list, long_engineering_80_questions,
     long_engineering_qa_list, normalize_qa_inputs, production_stress_pairs,
-    run_adversarial_benchmark, run_custom_qa_evaluation, run_hardening_benchmark,
-    run_precision_benchmark, run_v2_algo_benchmark, run_v4_scale_benchmark,
-    run_zero_shot_benchmark, AlgoV2BenchmarkReport, HardeningBenchmarkReport,
+    run_adversarial_benchmark, run_concurrency_benchmark, run_custom_qa_evaluation,
+    run_hardening_benchmark, run_hybrid_semantic_benchmark, run_precision_benchmark,
+    run_v2_algo_benchmark, run_v4_scale_benchmark, run_zero_shot_benchmark, AlgoV2BenchmarkReport,
+    ConcurrencyBenchmarkReport, HardeningBenchmarkReport, HybridSemanticBenchmarkReport,
     PrecisionBenchmarkReport, QaEvalReport, ScaleMemoryV4Report, ZeroShotBenchmarkReport,
 };
 use crate::domain::{
     current_epoch_ms, BenchmarkReport, BypassReason, EdkvmConfig, EdkvmError, EdkvmMetrics,
     EdkvmResult, PartialEdkvmConfig, RouteTier,
 };
-use crate::pipeline::{ProcessQueryOptions, RequestScope};
+use crate::pipeline::{
+    process_query_decoupled, AdminStatsSnapshot, CausalQueryDag, ProcessQueryOptions, RequestScope,
+};
 use crate::ports::UpstreamChatContext;
 
 const HEADER_ROUTE: HeaderName = HeaderName::from_static("x-edkvm-route");
@@ -46,8 +51,14 @@ const HEADER_TOKENS_SAVED: HeaderName = HeaderName::from_static("x-edkvm-tokens-
 const HEADER_NAMESPACE: HeaderName = HeaderName::from_static("x-edkvm-namespace");
 const HEADER_GUARD: HeaderName = HeaderName::from_static("x-edkvm-guard");
 const HEADER_WRITEBACK: HeaderName = HeaderName::from_static("x-edkvm-writeback");
+const HEADER_CACHE_TIER: HeaderName = HeaderName::from_static("x-edkvm-cache-tier");
+const HEADER_PARTIAL_HIT: HeaderName = HeaderName::from_static("x-edkvm-partial-hit");
+const HEADER_COALESCED: HeaderName = HeaderName::from_static("x-edkvm-coalesced");
+const HEADER_OUTPUT_SAVED: HeaderName = HeaderName::from_static("x-edkvm-output-tokens-saved");
 const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
 const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
+const HEADER_MODE_REQ: HeaderName = HeaderName::from_static("x-edkvm-mode");
+const HEADER_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 fn route_wire_str(route: RouteTier) -> &'static str {
     match route {
@@ -104,8 +115,10 @@ pub fn build_router(state: AppState) -> Router {
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
+            HEADER_API_KEY,
             HEADER_TENANT_REQ,
             HEADER_USER_REQ,
+            HEADER_MODE_REQ,
         ])
         .expose_headers([
             HEADER_ROUTE,
@@ -115,15 +128,24 @@ pub fn build_router(state: AppState) -> Router {
             HEADER_NAMESPACE,
             HEADER_GUARD,
             HEADER_WRITEBACK,
+            HEADER_CACHE_TIER,
+            HEADER_PARTIAL_HIT,
+            HEADER_COALESCED,
+            HEADER_OUTPUT_SAVED,
         ]);
 
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/admin/stats", get(get_admin_stats))
+        .route("/v1/admin/invalidate", post(admin_invalidate))
+        .route("/v1/admin/eval-oracle", post(admin_register_eval_oracle))
         .route("/v1/edkvm/metrics", get(get_metrics))
         .route("/v1/edkvm/traces", get(get_traces))
         .route("/v1/edkvm/query", post(run_query))
+        .route("/v1/edkvm/dag-preview", post(preview_dag))
         .route("/v1/edkvm/benchmark", post(run_benchmark))
         .route("/v1/edkvm/benchmark/latest", get(get_latest_benchmark))
         .route("/v1/edkvm/qa-eval/preset", get(get_qa_preset))
@@ -137,6 +159,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/edkvm/v2-algo-benchmark", post(run_v2_algo))
         .route("/v1/edkvm/zero-shot-benchmark", post(run_zero_shot))
         .route("/v1/edkvm/v4-scale-benchmark", post(run_v4_scale))
+        .route("/v1/edkvm/concurrency-benchmark", post(run_concurrency))
+        .route(
+            "/v1/edkvm/hybrid-semantic-benchmark",
+            post(run_hybrid_semantic),
+        )
         .route("/v1/edkvm/analogy", post(run_analogy))
         .route("/v1/edkvm/config", get(get_config).post(update_config))
         .route("/v1/edkvm/persist", post(handle_persist))
@@ -160,11 +187,112 @@ async fn list_models() -> Json<ModelListResponse> {
     })
 }
 
+fn verify_api_key_if_enforced(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let key_hdr = headers.get(&HEADER_API_KEY).and_then(|v| v.to_str().ok());
+    match state.shared_gateway.auth.verify(auth_hdr, key_hdr) {
+        Ok(caller) => Ok(caller),
+        Err(msg) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": { "message": msg, "type": "authentication_error" }
+            })),
+        )
+            .into_response()),
+    }
+}
+
+fn build_sse_response(
+    completion_id: String,
+    created: u64,
+    model_id: String,
+    text: &str,
+) -> Response {
+    let chars: Vec<char> = text.chars().collect();
+    let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+    if chars.is_empty() {
+        let chunk = ChatCompletionChunk {
+            id: completion_id.clone(),
+            object: "chat.completion.chunk",
+            created,
+            model: model_id.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    content: Some(String::new()),
+                },
+                finish_reason: None,
+            }],
+        };
+        if let Ok(json) = serde_json::to_string(&chunk) {
+            events.push(Ok(Event::default().data(json)));
+        }
+    } else {
+        for part in chars.chunks(16) {
+            let piece: String = part.iter().collect();
+            let chunk = ChatCompletionChunk {
+                id: completion_id.clone(),
+                object: "chat.completion.chunk",
+                created,
+                model: model_id.clone(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatChunkDelta {
+                        content: Some(piece),
+                    },
+                    finish_reason: None,
+                }],
+            };
+            if let Ok(json) = serde_json::to_string(&chunk) {
+                events.push(Ok(Event::default().data(json)));
+            }
+        }
+    }
+    let stop_chunk = ChatCompletionChunk {
+        id: completion_id,
+        object: "chat.completion.chunk",
+        created,
+        model: model_id,
+        choices: vec![ChatChunkChoice {
+            index: 0,
+            delta: ChatChunkDelta { content: None },
+            finish_reason: Some("stop"),
+        }],
+    };
+    if let Ok(json) = serde_json::to_string(&stop_chunk) {
+        events.push(Ok(Event::default().data(json)));
+    }
+    events.push(Ok(Event::default().data("[DONE]")));
+    Sse::new(stream::iter(events))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> EdkvmResult<Response> {
+    // 1. Optional API Key auth & per-caller token-bucket rate limiter.
+    let caller_id = match verify_api_key_if_enforced(&state, &headers) {
+        Ok(id) => id,
+        Err(resp) => return Ok(resp),
+    };
+    if !state.shared_gateway.rate_limiter.allow(&caller_id) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": {
+                    "message": "rate limit exceeded",
+                    "type": "rate_limit_error"
+                }
+            })),
+        )
+            .into_response());
+    }
+
     if req.messages.is_empty() {
         return Err(EdkvmError::InvalidInput(
             "messages array is required and must be non-empty".into(),
@@ -230,6 +358,10 @@ async fn chat_completions(
         .get(&HEADER_USER_REQ)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let header_shared_mode = headers
+        .get(&HEADER_MODE_REQ)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("shared"));
 
     let tenant = req.tenant_id.as_deref().or(header_tenant.as_deref());
     let user = req.user.as_deref().or(header_user.as_deref());
@@ -266,90 +398,139 @@ async fn chat_completions(
         query_text.trim()
     };
 
-    let (trace, deferred) = {
-        let mut engine = state.engine.lock().await;
-        engine
-            .process_query(
-                effective_query,
-                ProcessQueryOptions {
-                    sync_background: false,
-                    scope,
-                    upstream_context,
-                    ..Default::default()
-                },
-            )
-            .await?
-    };
-    state.dispatch_evolution(deferred);
-
     let model_id = req
         .model
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "edkvm-manifold-proxy".to_string());
+
+    let (cfg_snapshot, ref_qa) = {
+        let engine = state.engine.read().await;
+        (engine.config.clone(), engine.reference_qa_arc())
+    };
+
+    // Route through Enterprise SharedKvGateway (L1/L2 + Causal DAG + Semantic Singleflight)
+    // whenever L2 global sharing is enabled or caller passes `X-EDKVM-Mode: shared`.
+    if cfg_snapshot.enable_l2_global_sharing || header_shared_mode {
+        let mut eff_cfg = cfg_snapshot;
+        if header_shared_mode {
+            eff_cfg.enable_l2_global_sharing = true;
+        }
+        let outcome = state
+            .shared_gateway
+            .handle_chat_query(
+                effective_query,
+                &scope,
+                upstream_context.as_ref(),
+                &eff_cfg,
+                &ref_qa,
+            )
+            .await?;
+
+        let now_ms = current_epoch_ms();
+        let completion_id = format!("chatcmpl-l2-{now_ms}");
+        let created = now_ms / 1000;
+
+        let mut response = if req.stream.unwrap_or(false) {
+            build_sse_response(completion_id, created, model_id, &outcome.response_text)
+        } else {
+            let finish_reason = if outcome.tool_calls.is_some() {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            let payload = ChatCompletionResponse {
+                id: completion_id,
+                object: "chat.completion",
+                created,
+                model: model_id,
+                choices: vec![ChatChoice {
+                    index: 0,
+                    message: ChatResponseMessage {
+                        role: "assistant",
+                        content: outcome.response_text,
+                        tool_calls: outcome.tool_calls,
+                    },
+                    finish_reason,
+                }],
+                usage: ChatUsage {
+                    prompt_tokens: outcome.prompt_tokens_est,
+                    completion_tokens: outcome.output_tokens_est.max(4),
+                    total_tokens: outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
+                },
+                edkvm: EdkvmResponseMeta {
+                    route: outcome.route,
+                    risk_score: outcome.risk_score,
+                    lambda_t: outcome.lambda_t,
+                    sheaf_energy: outcome.risk_score,
+                    tokens_saved: outcome.tokens_saved_est,
+                    namespace: outcome.namespace.clone(),
+                    guard_reason: outcome.guard_reason,
+                    writeback_skipped: outcome.writeback_skipped,
+                    cache_tier: Some(outcome.cache_tier.as_str().to_string()),
+                    partial_hit: Some(outcome.was_partial_hit),
+                    coalesced: Some(outcome.was_coalesced),
+                    decontextualized: Some(outcome.was_decontextualized),
+                    similarity_score: Some(outcome.similarity_score),
+                    output_tokens_saved: Some(outcome.output_tokens_saved_est),
+                    dag_cached_nodes: Some(outcome.dag_cached_nodes),
+                    dag_total_nodes: Some(outcome.dag_node_count),
+                },
+            };
+            (StatusCode::OK, Json(payload)).into_response()
+        };
+
+        attach_edkvm_headers(
+            response.headers_mut(),
+            outcome.route,
+            outcome.risk_score,
+            outcome.lambda_t,
+            outcome.tokens_saved_est,
+            &outcome.namespace,
+            outcome.guard_reason,
+            outcome.writeback_skipped,
+        );
+        if let Ok(v) = HeaderValue::from_str(outcome.cache_tier.as_str()) {
+            response.headers_mut().insert(HEADER_CACHE_TIER, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(if outcome.was_partial_hit {
+            "true"
+        } else {
+            "false"
+        }) {
+            response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(if outcome.was_coalesced {
+            "true"
+        } else {
+            "false"
+        }) {
+            response.headers_mut().insert(HEADER_COALESCED, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&outcome.output_tokens_saved_est.to_string()) {
+            response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
+        }
+        return Ok(response);
+    }
+
+    let (trace, deferred) = process_query_decoupled(
+        &state.engine,
+        effective_query,
+        ProcessQueryOptions {
+            sync_background: false,
+            scope,
+            upstream_context,
+            ..Default::default()
+        },
+    )
+    .await?;
+    state.dispatch_evolution(deferred);
+
     let completion_id = format!("chatcmpl-{}", trace.trace_id);
     let created = trace.timestamp / 1000;
 
     if req.stream.unwrap_or(false) {
-        let chars: Vec<char> = trace.response_text.chars().collect();
-        let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-        if chars.is_empty() {
-            let chunk = ChatCompletionChunk {
-                id: completion_id.clone(),
-                object: "chat.completion.chunk",
-                created,
-                model: model_id.clone(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatChunkDelta {
-                        content: Some(String::new()),
-                    },
-                    finish_reason: None,
-                }],
-            };
-            if let Ok(json) = serde_json::to_string(&chunk) {
-                events.push(Ok(Event::default().data(json)));
-            }
-        } else {
-            for part in chars.chunks(16) {
-                let piece: String = part.iter().collect();
-                let chunk = ChatCompletionChunk {
-                    id: completion_id.clone(),
-                    object: "chat.completion.chunk",
-                    created,
-                    model: model_id.clone(),
-                    choices: vec![ChatChunkChoice {
-                        index: 0,
-                        delta: ChatChunkDelta {
-                            content: Some(piece),
-                        },
-                        finish_reason: None,
-                    }],
-                };
-                if let Ok(json) = serde_json::to_string(&chunk) {
-                    events.push(Ok(Event::default().data(json)));
-                }
-            }
-        }
-
-        let stop_chunk = ChatCompletionChunk {
-            id: completion_id,
-            object: "chat.completion.chunk",
-            created,
-            model: model_id,
-            choices: vec![ChatChunkChoice {
-                index: 0,
-                delta: ChatChunkDelta { content: None },
-                finish_reason: Some("stop"),
-            }],
-        };
-        if let Ok(json) = serde_json::to_string(&stop_chunk) {
-            events.push(Ok(Event::default().data(json)));
-        }
-        events.push(Ok(Event::default().data("[DONE]")));
-
-        let mut response = Sse::new(stream::iter(events))
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        let mut response =
+            build_sse_response(completion_id, created, model_id, &trace.response_text);
         attach_edkvm_headers(
             response.headers_mut(),
             trace.route,
@@ -397,6 +578,14 @@ async fn chat_completions(
             namespace: trace.namespace.clone(),
             guard_reason: trace.guard_reason,
             writeback_skipped: trace.writeback_skipped,
+            cache_tier: None,
+            partial_hit: None,
+            coalesced: None,
+            decontextualized: None,
+            similarity_score: None,
+            output_tokens_saved: None,
+            dag_cached_nodes: None,
+            dag_total_nodes: None,
         },
     };
 
@@ -414,8 +603,87 @@ async fn chat_completions(
     Ok(response)
 }
 
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let body = state.shared_gateway.render_prometheus_metrics();
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+async fn get_admin_stats(State(state): State<AppState>) -> Json<AdminStatsSnapshot> {
+    Json(state.shared_gateway.admin_stats())
+}
+
+async fn admin_invalidate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InvalidateRequest>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    if req.reset_all {
+        state.shared_gateway.reset().await;
+    }
+    let epoch = state
+        .shared_gateway
+        .invalidate_epoch(req.model_version.clone())
+        .await;
+    let stats = state.shared_gateway.admin_stats();
+    Json(InvalidateResponse {
+        ok: true,
+        knowledge_epoch: epoch,
+        active_model_version: stats.lifecycle.active_model_version,
+        reset_all: req.reset_all,
+    })
+    .into_response()
+}
+
+async fn admin_register_eval_oracle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<EvalOracleRegisterRequest>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    if req.clear {
+        state.shared_gateway.clear_eval_oracle();
+    }
+    let pairs: Vec<(String, String)> = req
+        .entries
+        .into_iter()
+        .map(|p| (p.question, p.answer))
+        .collect();
+    let count = state
+        .shared_gateway
+        .register_eval_oracle(pairs, req.delay_ms);
+    Json(EvalOracleRegisterResponse {
+        ok: true,
+        registered_keys: count,
+    })
+    .into_response()
+}
+
+async fn preview_dag(
+    State(state): State<AppState>,
+    Json(req): Json<DagPreviewRequest>,
+) -> EdkvmResult<Json<CausalQueryDag>> {
+    let trimmed = req.query.trim();
+    if trimmed.is_empty() {
+        return Err(EdkvmError::InvalidInput("query is required".into()));
+    }
+    Ok(Json(state.shared_gateway.preview_dag(trimmed)))
+}
+
 async fn get_metrics(State(state): State<AppState>) -> Json<EdkvmMetrics> {
-    let engine = state.engine.lock().await;
+    let engine = state.engine.read().await;
     Json(engine.metrics())
 }
 
@@ -424,7 +692,7 @@ async fn get_traces(
     Query(params): Query<TracesQueryParams>,
 ) -> Json<TracesResponse> {
     let limit = params.limit.unwrap_or(25).clamp(1, 60);
-    let engine = state.engine.lock().await;
+    let engine = state.engine.read().await;
     Json(TracesResponse {
         traces: engine.recent_traces(limit),
     })
@@ -445,22 +713,21 @@ async fn run_query(
         req.system_prompt.as_deref(),
     );
 
-    let (trace, deferred, metrics) = {
-        let mut engine = state.engine.lock().await;
-        let (trace, deferred) = engine
-            .process_query(
-                trimmed,
-                ProcessQueryOptions {
-                    sync_background,
-                    scope,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let metrics = engine.metrics();
-        (trace, deferred, metrics)
-    };
+    let (trace, deferred) = process_query_decoupled(
+        &state.engine,
+        trimmed,
+        ProcessQueryOptions {
+            sync_background,
+            scope,
+            ..Default::default()
+        },
+    )
+    .await?;
     state.dispatch_evolution(deferred);
+    let metrics = {
+        let engine = state.engine.read().await;
+        engine.metrics()
+    };
 
     Ok(Json(InteractiveQueryResponse { trace, metrics }))
 }
@@ -556,6 +823,16 @@ async fn run_v4_scale() -> EdkvmResult<Json<ScaleMemoryV4Report>> {
     Ok(Json(report))
 }
 
+async fn run_concurrency() -> EdkvmResult<Json<ConcurrencyBenchmarkReport>> {
+    let report = run_concurrency_benchmark().await?;
+    Ok(Json(report))
+}
+
+async fn run_hybrid_semantic() -> EdkvmResult<Json<HybridSemanticBenchmarkReport>> {
+    let report = run_hybrid_semantic_benchmark().await?;
+    Ok(Json(report))
+}
+
 async fn run_analogy(
     State(state): State<AppState>,
     Json(req): Json<AnalogyRequest>,
@@ -567,12 +844,12 @@ async fn run_analogy(
             "Both queryA and queryB are required.".into(),
         ));
     }
-    let mut engine = state.engine.lock().await;
+    let engine = state.engine.read().await;
     Ok(Json(engine.run_algebra_diagnostics(qa, qb)))
 }
 
 async fn get_config(State(state): State<AppState>) -> Json<EdkvmConfig> {
-    let engine = state.engine.lock().await;
+    let engine = state.engine.read().await;
     Json(engine.config.clone())
 }
 
@@ -580,8 +857,9 @@ async fn update_config(
     State(state): State<AppState>,
     Json(partial): Json<PartialEdkvmConfig>,
 ) -> Json<ConfigUpdateResponse> {
-    let mut engine = state.engine.lock().await;
+    let mut engine = state.engine.write().await;
     let config = engine.update_config(partial);
+    state.shared_gateway.sync_config(&config);
     let metrics = engine.metrics();
     Json(ConfigUpdateResponse { config, metrics })
 }
@@ -590,7 +868,7 @@ async fn handle_persist(
     State(state): State<AppState>,
     Json(req): Json<PersistRequest>,
 ) -> EdkvmResult<Json<PersistResponse>> {
-    let mut engine = state.engine.lock().await;
+    let mut engine = state.engine.write().await;
     match req.action {
         PersistAction::Save => {
             let saved = engine.save_checkpoint()?;
@@ -614,6 +892,7 @@ async fn handle_persist(
         }
         PersistAction::Reset => {
             engine.reset();
+            state.shared_gateway.reset().await;
             Ok(Json(PersistResponse {
                 ok: true,
                 action: PersistAction::Reset,

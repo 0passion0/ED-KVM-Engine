@@ -133,6 +133,27 @@ pub enum DecoderMode {
     LocalSlm,
 }
 
+/// Semantic encoding mode for unseen-domain zero-shot generalization & prototype matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncodingMode {
+    /// Legacy v3 character n-gram Bochner RFF baseline.
+    CharRff,
+    /// v6 Hybrid Lightweight Dense Semantic Vector (S^{127}) + Complex-Symbolic FHRR/Clifford Fiber.
+    #[default]
+    HybridDenseSymbolic,
+}
+
+impl EncodingMode {
+    /// Stable lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CharRff => "char_rff",
+            Self::HybridDenseSymbolic => "hybrid_dense_symbolic",
+        }
+    }
+}
+
 /// Numeric comparison operator used for boundary-sensitive clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NumericComparator {
@@ -407,6 +428,28 @@ pub struct EdkvmMetrics {
     pub wal_compactions: usize,
     #[serde(default)]
     pub wal_replayed_records: usize,
+    #[serde(default)]
+    pub concurrent_in_flight: usize,
+    #[serde(default)]
+    pub peak_concurrent_in_flight: usize,
+    #[serde(default)]
+    pub avg_lock_wait_us: f64,
+    #[serde(default)]
+    pub avg_lock_hold_us: f64,
+    #[serde(default)]
+    pub max_lock_hold_us: f64,
+    #[serde(default)]
+    pub rw_read_acquisitions: u64,
+    #[serde(default)]
+    pub rw_write_acquisitions: u64,
+    #[serde(default)]
+    pub io_time_unlocked_ms: f64,
+    #[serde(default)]
+    pub encoding_mode: EncodingMode,
+    #[serde(default)]
+    pub dense_embed_dim: usize,
+    #[serde(default)]
+    pub online_aligned_terms: usize,
 }
 
 /// Complete engine runtime configuration with invariant clamping.
@@ -442,10 +485,56 @@ pub struct EdkvmConfig {
     pub enable_zero_shot_distillation: bool,
     #[serde(default)]
     pub enable_wal: bool,
+    #[serde(default)]
+    pub encoding_mode: EncodingMode,
+    #[serde(default)]
+    pub embedding_base_url: String,
+    #[serde(default = "default_embedding_model")]
+    pub embedding_model: String,
+    #[serde(default)]
+    pub enable_l2_global_sharing: bool,
+    #[serde(default = "default_true")]
+    pub enable_dag_partial_hit: bool,
+    #[serde(default = "default_true")]
+    pub enable_semantic_singleflight: bool,
+    #[serde(default = "default_l2_capacity")]
+    pub l2_capacity: usize,
+    #[serde(default = "default_l2_similarity_threshold")]
+    pub l2_similarity_threshold: f64,
+    #[serde(default)]
+    pub postgres_url: String,
+    #[serde(default)]
+    pub redis_url: String,
+    #[serde(default = "default_rate_limit_rps")]
+    pub rate_limit_rps: u32,
+}
+
+fn default_embedding_model() -> String {
+    "bge-small-zh-v1.5".to_string()
+}
+
+fn default_l2_capacity() -> usize {
+    10_000
+}
+
+fn default_l2_similarity_threshold() -> f64 {
+    0.86
+}
+
+fn default_rate_limit_rps() -> u32 {
+    200
 }
 
 impl Default for EdkvmConfig {
     fn default() -> Self {
+        let enable_l2_global_sharing = std::env::var("EDKVM_ENABLE_L2_SHARING")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let rate_limit_rps = std::env::var("EDKVM_RATE_LIMIT_RPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or_else(default_rate_limit_rps);
         Self {
             fhrr_dim: 256,
             stalk_dim: 48,
@@ -475,6 +564,18 @@ impl Default for EdkvmConfig {
             bypass_volatile_intents: true,
             enable_zero_shot_distillation: true,
             enable_wal: false,
+            encoding_mode: EncodingMode::HybridDenseSymbolic,
+            embedding_base_url: std::env::var("EMBEDDING_BASE_URL").unwrap_or_default(),
+            embedding_model: std::env::var("EMBEDDING_MODEL")
+                .unwrap_or_else(|_| default_embedding_model()),
+            enable_l2_global_sharing,
+            enable_dag_partial_hit: true,
+            enable_semantic_singleflight: true,
+            l2_capacity: default_l2_capacity(),
+            l2_similarity_threshold: default_l2_similarity_threshold(),
+            postgres_url: std::env::var("DATABASE_URL").unwrap_or_default(),
+            redis_url: std::env::var("REDIS_URL").unwrap_or_default(),
+            rate_limit_rps,
         }
     }
 }
@@ -488,6 +589,9 @@ impl EdkvmConfig {
         self.crc_step_size = self.crc_step_size.max(0.001);
         self.edge_thresh = self.edge_thresh.max(0.001);
         self.audit_prob = self.audit_prob.clamp(0.0, 1.0);
+        self.l2_capacity = self.l2_capacity.clamp(16, 1_000_000);
+        self.l2_similarity_threshold = self.l2_similarity_threshold.clamp(0.50, 0.995);
+        self.rate_limit_rps = self.rate_limit_rps.clamp(1, 100_000);
     }
 }
 
@@ -514,6 +618,17 @@ pub struct PartialEdkvmConfig {
     pub bypass_volatile_intents: Option<bool>,
     pub enable_zero_shot_distillation: Option<bool>,
     pub enable_wal: Option<bool>,
+    pub encoding_mode: Option<EncodingMode>,
+    pub embedding_base_url: Option<String>,
+    pub embedding_model: Option<String>,
+    pub enable_l2_global_sharing: Option<bool>,
+    pub enable_dag_partial_hit: Option<bool>,
+    pub enable_semantic_singleflight: Option<bool>,
+    pub l2_capacity: Option<usize>,
+    pub l2_similarity_threshold: Option<f64>,
+    pub postgres_url: Option<String>,
+    pub redis_url: Option<String>,
+    pub rate_limit_rps: Option<u32>,
 }
 
 /// Adversarial benchmark dimension label.

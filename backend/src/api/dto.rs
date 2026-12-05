@@ -139,6 +139,22 @@ pub struct EdkvmResponseMeta {
     pub namespace: String,
     pub guard_reason: BypassReason,
     pub writeback_skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_hit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coalesced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decontextualized: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_saved: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dag_cached_nodes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dag_total_nodes: Option<usize>,
 }
 
 /// Non-streaming `POST /v1/chat/completions` JSON response.
@@ -307,6 +323,58 @@ pub struct PersistResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_at: Option<u64>,
     pub metrics: EdkvmMetrics,
+}
+
+/// Request payload for `POST /v1/admin/invalidate`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvalidateRequest {
+    pub model_version: Option<String>,
+    #[serde(default)]
+    pub reset_all: bool,
+}
+
+/// Response payload for `POST /v1/admin/invalidate`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvalidateResponse {
+    pub ok: bool,
+    pub knowledge_epoch: u64,
+    pub active_model_version: String,
+    pub reset_all: bool,
+}
+
+/// Request payload for `POST /v1/edkvm/dag-preview`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagPreviewRequest {
+    pub query: String,
+}
+
+/// Single Ground-Truth entry registered into the offline real-dataset evaluation Oracle.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EvalOraclePair {
+    pub question: String,
+    pub answer: String,
+}
+
+/// Request payload for `POST /v1/admin/eval-oracle`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalOracleRegisterRequest {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub entries: Vec<EvalOraclePair>,
+    pub delay_ms: Option<u64>,
+}
+
+/// Response payload for `POST /v1/admin/eval-oracle`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalOracleRegisterResponse {
+    pub ok: bool,
+    pub registered_keys: usize,
 }
 
 /// Re-export for route type signatures.

@@ -29,6 +29,8 @@ export type OracleProvider = 'mock' | 'openai' | 'gemini' | 'anthropic';
 
 export type DecoderMode = 'skeleton' | 'local_slm';
 
+export type EncodingMode = 'char_rff' | 'hybrid_dense_symbolic';
+
 export type NumericComparator = '<=' | '>=' | '<' | '>' | '==' | '!=';
 
 export interface Clause {
@@ -159,6 +161,17 @@ export interface EDKVMMetrics {
   walBytesWritten?: number;
   walCompactions?: number;
   walReplayedRecords?: number;
+  concurrentInFlight?: number;
+  peakConcurrentInFlight?: number;
+  avgLockWaitUs?: number;
+  avgLockHoldUs?: number;
+  maxLockHoldUs?: number;
+  rwReadAcquisitions?: number;
+  rwWriteAcquisitions?: number;
+  ioTimeUnlockedMs?: number;
+  encodingMode?: EncodingMode;
+  denseEmbedDim?: number;
+  onlineAlignedTerms?: number;
 }
 
 export interface EDKVMConfig {
@@ -184,6 +197,9 @@ export interface EDKVMConfig {
   strictTenantIsolation: boolean;
   enablePiiGuard: boolean;
   bypassVolatileIntents: boolean;
+  encodingMode?: EncodingMode;
+  embeddingBaseUrl?: string;
+  embeddingModel?: string;
 }
 
 export type BenchmarkCategory =
@@ -746,5 +762,154 @@ export interface ScaleMemoryV4Report {
   torusIndex: TorusIndexScaleReport;
   walDurability: WalDurabilityReport;
 }
+
+export interface ConcurrencyTimelineSpan {
+  id: string;
+  kind: 'slow' | 'fast' | string;
+  startMs: number;
+  endMs: number;
+  latencyMs: number;
+}
+
+export interface HeadOfLineReport {
+  simulatedOracleDelayMs: number;
+  concurrentSlowCalls: number;
+  concurrentFastPathA: number;
+  concurrentMetricsReads: number;
+  legacyPathAP50Ms: number;
+  legacyPathAP95Ms: number;
+  legacyPathAMaxMs: number;
+  decoupledPathAP50Ms: number;
+  decoupledPathAP95Ms: number;
+  decoupledPathAMaxMs: number;
+  pathAP95ReductionPct: number;
+  pathAP95Speedup: number;
+  legacyMetricsP95Ms: number;
+  decoupledMetricsP95Ms: number;
+  metricsP95Speedup: number;
+  legacyTimeline: ConcurrencyTimelineSpan[];
+  decoupledTimeline: ConcurrencyTimelineSpan[];
+  passed: boolean;
+}
+
+export interface ParallelThroughputReport {
+  concurrentSlowRequests: number;
+  simulatedOracleDelayMs: number;
+  legacyWallMs: number;
+  decoupledWallMs: number;
+  legacyRps: number;
+  decoupledRps: number;
+  throughputSpeedup: number;
+  peakConcurrentInFlight: number;
+  passed: boolean;
+}
+
+export interface MixedConcurrencyStressReport {
+  totalRequests: number;
+  tenantCount: number;
+  correctResponses: number;
+  crossTenantLeaks: number;
+  avgLockWaitUs: number;
+  avgLockHoldUs: number;
+  maxLockHoldUs: number;
+  rwReadAcquisitions: number;
+  rwWriteAcquisitions: number;
+  ioTimeUnlockedMs: number;
+  ioUnlockedRatioPct: number;
+  passed: boolean;
+}
+
+export interface ConcurrencyBenchmarkReport {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  totalPillars: number;
+  passedPillars: number;
+  allPassed: boolean;
+  holBlocking: HeadOfLineReport;
+  parallelThroughput: ParallelThroughputReport;
+  mixedStress: MixedConcurrencyStressReport;
+}
+
+export type HybridTestCategory =
+  | 'zero_overlap_paraphrase'
+  | 'cross_lingual_paraphrase'
+  | 'zero_overlap_causal_hit'
+  | 'negation_flip_trap'
+  | 'numeric_boundary_trap'
+  | 'causal_order_trap';
+
+export interface HybridCategorySummary {
+  category: HybridTestCategory;
+  label: string;
+  expectsLocalHit: boolean;
+  totalCases: number;
+  denseOnlyPassed: number;
+  denseOnlyFalseHits: number;
+  rffV3Passed: number;
+  rffV3FalseHits: number;
+  hybridV6Passed: number;
+  hybridV6FalseHits: number;
+  denseOnlyRate: number;
+  rffV3Rate: number;
+  hybridV6Rate: number;
+}
+
+export interface HybridCaseResult {
+  id: string;
+  domainLabel: string;
+  category: HybridTestCategory;
+  categoryLabel: string;
+  expectsLocalHit: boolean;
+  query: string;
+  expectedConclusion: string;
+  denseMaxCos: number;
+  denseOnlyHit: boolean;
+  denseOnlyPassed: boolean;
+  denseOnlyFalseHit: boolean;
+  rffV3Route: RouteTier;
+  rffV3Passed: boolean;
+  rffV3FalseHit: boolean;
+  hybridV6Route: RouteTier;
+  hybridV6Passed: boolean;
+  hybridV6FalseHit: boolean;
+  hybridV6MatchedProto: string | null;
+  hybridV6DistilledRegime: string | null;
+}
+
+export interface HybridSemanticBenchmarkReport {
+  runId: string;
+  timestamp: number;
+  durationMs: number;
+  denseEmbedDim: number;
+  fhrrDim: number;
+  seedQueries: number;
+  totalCases: number;
+  paraphraseCases: number;
+  trapCases: number;
+  denseOnlyAccuracy: number;
+  denseOnlyParaphraseRecall: number;
+  denseOnlyFalseHitRate: number;
+  denseOnlyFalseHits: number;
+  rffV3Accuracy: number;
+  rffV3ParaphraseRecall: number;
+  rffV3ZeroOverlapRecall: number;
+  rffV3CrossLingualRecall: number;
+  rffV3FalseHitRate: number;
+  rffV3FalseHits: number;
+  hybridV6Accuracy: number;
+  hybridV6ParaphraseRecall: number;
+  hybridV6ZeroOverlapRecall: number;
+  hybridV6CrossLingualRecall: number;
+  hybridV6FalseHitRate: number;
+  hybridV6FalseHits: number;
+  recallLiftPctPoints: number;
+  onlineAlignedTerms: number;
+  allPassed: boolean;
+  byCategory: HybridCategorySummary[];
+  cases: HybridCaseResult[];
+}
+
+
 
 

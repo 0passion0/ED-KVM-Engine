@@ -752,3 +752,310 @@ async fn wal_incremental_append_and_crash_replay_recovers_state_without_full_sav
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn concurrency_benchmark_proves_zero_hol_blocking_and_parallel_scaling() {
+    let report = edkvm_engine::benchmarks::run_concurrency_benchmark()
+        .await
+        .expect("v5 concurrency benchmark should execute cleanly");
+
+    assert_eq!(report.total_pillars, 3);
+    assert!(
+        report.hol_blocking.passed,
+        "HoL blocking pillar failed: {:?}",
+        report.hol_blocking
+    );
+    assert!(report.hol_blocking.path_a_p95_reduction_pct >= 80.0);
+    assert!(report.hol_blocking.decoupled_metrics_p95_ms < 10.0);
+
+    assert!(
+        report.parallel_throughput.passed,
+        "Parallel throughput pillar failed: {:?}",
+        report.parallel_throughput
+    );
+    assert!(report.parallel_throughput.throughput_speedup >= 4.0);
+    assert!(report.parallel_throughput.peak_concurrent_in_flight >= 8);
+
+    assert!(
+        report.mixed_stress.passed,
+        "Mixed concurrency stress failed: {:?}",
+        report.mixed_stress
+    );
+    assert_eq!(report.mixed_stress.cross_tenant_leaks, 0);
+    assert_eq!(
+        report.mixed_stress.correct_responses,
+        report.mixed_stress.total_requests
+    );
+    assert!(report.all_passed);
+}
+
+#[tokio::test]
+async fn axum_http_does_not_head_of_line_block_under_slow_oracle_storm() {
+    let temp_dir = std::env::temp_dir().join(format!("edkvm_http_conc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let cfg = EdkvmConfig {
+        data_dir: temp_dir.to_string_lossy().into_owned(),
+        audit_prob: 0.0,
+        enable_wal: false,
+        ..EdkvmConfig::default()
+    };
+    let delayed_oracle = Arc::new(edkvm_engine::benchmarks::DelayedOracleAdapter::new(
+        cfg.stalk_dim,
+        140,
+    ));
+    let (state, _worker) = AppState::new_with_oracle(cfg, delayed_oracle, false);
+
+    // Seed a Path-A verified entry and unlock cold start.
+    {
+        let mut guard = state.engine.write().await;
+        guard.ingest_verified_qa_pair_in_scope(
+            "数据库连接池打满时如何快速止损？",
+            "立即限流非核心接口并释放空闲长连接。",
+            2,
+            Some(0.0),
+            &edkvm_engine::pipeline::RequestScope::from_metadata(Some("corp-x"), None, None),
+        );
+        for _ in 0..32 {
+            guard.crc.online_update(0.05, 0.0, None);
+        }
+    }
+
+    let app = build_router(state);
+
+    // Fire 4 slow volatile Oracle requests in parallel via real Axum Router
+    let mut slow_handles = Vec::new();
+    for _ in 0..4 {
+        let router = app.clone();
+        slow_handles.push(tokio::spawn(async move {
+            let body = serde_json::json!({
+                "model": "edkvm-manifold-proxy",
+                "messages": [{ "role": "user", "content": "请问现在几点？查询实时股市行情" }]
+            });
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .header("x-edkvm-tenant", "corp-x")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["x-edkvm-route"], "FULL_ORACLE");
+        }));
+    }
+
+    // Wait 20ms so all 4 slow requests are actively awaiting upstream I/O
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Fire a fast Path-A query + a GET /v1/edkvm/metrics read RIGHT IN THE MIDDLE of the storm
+    let fast_start = std::time::Instant::now();
+    let fast_body = serde_json::json!({
+        "model": "edkvm-manifold-proxy",
+        "messages": [{ "role": "user", "content": "数据库连接池打满时如何快速止损？" }]
+    });
+    let fast_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-edkvm-tenant", "corp-x")
+                .body(Body::from(fast_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let fast_ms = fast_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fast_resp.status(), StatusCode::OK);
+    assert_eq!(fast_resp.headers()["x-edkvm-route"], "LOCAL_DIRECT");
+    assert!(
+        fast_ms < 50.0,
+        "Path-A request was head-of-line blocked by slow Oracle calls: {fast_ms:.2}ms"
+    );
+
+    let metrics_start = std::time::Instant::now();
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/edkvm/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_ms = metrics_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    assert!(
+        metrics_ms < 25.0,
+        "GET /v1/edkvm/metrics was head-of-line blocked: {metrics_ms:.2}ms"
+    );
+
+    let t_join = std::time::Instant::now();
+    for h in slow_handles {
+        h.await.unwrap();
+    }
+    // All 4 slow 140ms calls ran in parallel, so remaining wait after 20ms must be well under 300ms (vs ~560ms serial)
+    assert!(
+        t_join.elapsed().as_millis() < 350,
+        "4 slow Oracle calls appeared serialized instead of parallel"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn v6_hybrid_semantic_benchmark_breaks_rff_ceiling_with_zero_false_hits() {
+    let report = edkvm_engine::benchmarks::run_hybrid_semantic_benchmark()
+        .await
+        .expect("v6 hybrid semantic benchmark should succeed");
+
+    assert_eq!(report.total_cases, 30);
+    assert_eq!(report.paraphrase_cases, 18);
+    assert_eq!(report.trap_cases, 12);
+    assert_eq!(report.dense_embed_dim, 128);
+
+    // 1. v6 Hybrid achieves high paraphrase recall across zero-overlap + CN<->EN cross-lingual
+    //    AND 0% false hits on all 12 logical traps.
+    assert_eq!(
+        report.hybrid_v6_false_hits,
+        0,
+        "v6 Hybrid must have 0 false hits on logical traps, got {}:\n{:#?}",
+        report.hybrid_v6_false_hits,
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.hybrid_v6_passed)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.hybrid_v6_accuracy >= 0.95,
+        "expected v6 Hybrid accuracy >= 95%, got {:.1}%, failed cases:\n{:#?}",
+        report.hybrid_v6_accuracy * 100.0,
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.hybrid_v6_passed)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report.hybrid_v6_zero_overlap_recall >= 0.85,
+        "expected v6 zero-overlap recall >= 85%, got {:.1}%",
+        report.hybrid_v6_zero_overlap_recall * 100.0
+    );
+    assert!(
+        report.hybrid_v6_cross_lingual_recall >= 0.85,
+        "expected v6 cross-lingual recall >= 85%, got {:.1}%",
+        report.hybrid_v6_cross_lingual_recall * 100.0
+    );
+
+    // 2. Prove v3 Char-RFF collapses on cross-lingual/zero-overlap while Dense-Only collapses on traps.
+    assert!(
+        report.rff_v3_cross_lingual_recall < 0.25,
+        "expected v3 Char-RFF cross-lingual recall < 25%, got {:.1}%",
+        report.rff_v3_cross_lingual_recall * 100.0
+    );
+    assert!(
+        report.dense_only_false_hit_rate >= 0.60,
+        "expected Dense-Only false hit rate >= 60% on logical traps, got {:.1}%",
+        report.dense_only_false_hit_rate * 100.0
+    );
+    assert!(
+        report.recall_lift_pct_points >= 50.0,
+        "expected v6 recall lift over v3 Char-RFF >= +50pp, got {:.1}pp",
+        report.recall_lift_pct_points
+    );
+    assert!(
+        report.all_passed,
+        "v6 hybrid semantic benchmark overall pass gate failed"
+    );
+}
+
+#[tokio::test]
+async fn axum_http_hybrid_semantic_benchmark_and_encoding_config_work() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "edkvm_v6_http_{}_{}",
+        std::process::id(),
+        edkvm_engine::domain::current_epoch_ms()
+    ));
+    let config = EdkvmConfig {
+        data_dir: temp_dir.to_string_lossy().to_string(),
+        enable_wal: false,
+        ..EdkvmConfig::default()
+    };
+    let oracle = Arc::new(CompositeOracleAdapter::new(config.stalk_dim));
+    let (state, _worker) = AppState::new_with_oracle(config, oracle, false);
+    let app = build_router(state);
+
+    // 1. Default metrics report HybridDenseSymbolic + 128-d dense encoder.
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/edkvm/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_bytes = to_bytes(metrics_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let metrics_json: Value = serde_json::from_slice(&metrics_bytes).unwrap();
+    assert_eq!(metrics_json["encodingMode"], "hybrid_dense_symbolic");
+    assert_eq!(metrics_json["denseEmbedDim"], 128);
+
+    // 2. Runtime config toggle to char_rff and back to hybrid_dense_symbolic.
+    let toggle_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/edkvm/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "encodingMode": "char_rff" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggle_resp.status(), StatusCode::OK);
+    let toggle_bytes = to_bytes(toggle_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let toggle_json: Value = serde_json::from_slice(&toggle_bytes).unwrap();
+    assert_eq!(toggle_json["config"]["encodingMode"], "char_rff");
+    assert_eq!(toggle_json["metrics"]["encodingMode"], "char_rff");
+
+    // 3. Dedicated v6 benchmark endpoint returns 200 OK with allPassed=true.
+    let bench_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/edkvm/hybrid-semantic-benchmark")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench_resp.status(), StatusCode::OK);
+    let bench_bytes = to_bytes(bench_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let bench_json: Value = serde_json::from_slice(&bench_bytes).unwrap();
+    assert_eq!(bench_json["allPassed"], true);
+    assert_eq!(bench_json["hybridV6FalseHits"], 0);
+    assert_eq!(bench_json["totalCases"], 30);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

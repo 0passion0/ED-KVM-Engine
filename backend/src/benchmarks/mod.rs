@@ -1,20 +1,26 @@
 //! Adversarial, QA Generalization, and Precision/Recall/F1 Verification Benchmarks.
 
+pub mod concurrency_suite;
 pub mod cosine_baseline;
 pub mod eval_suite;
 pub mod hardening_suite;
+pub mod hybrid_semantic_suite;
 pub mod precision_suite;
 pub mod qa_eval;
 pub mod v2_algo_suite;
 pub mod v4_scale_suite;
 pub mod zero_shot_suite;
 
+pub use concurrency_suite::{
+    run_concurrency_benchmark, ConcurrencyBenchmarkReport, DelayedOracleAdapter,
+};
 pub use cosine_baseline::CosineSemanticCacheBaseline;
 pub use eval_suite::{adversarial_benchmark_cases, run_adversarial_benchmark};
 pub use hardening_suite::{
     run_hardening_benchmark, HardeningBenchmarkReport, HardeningCaseResult, HardeningDimension,
     HardeningDimensionSummary,
 };
+pub use hybrid_semantic_suite::{run_hybrid_semantic_benchmark, HybridSemanticBenchmarkReport};
 pub use precision_suite::{
     long_engineering_80_questions, long_engineering_qa_list, production_stress_pairs,
     run_precision_benchmark, PrecisionBenchmarkReport, PrecisionCaseGroup,

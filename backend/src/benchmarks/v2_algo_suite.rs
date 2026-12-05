@@ -169,7 +169,7 @@ fn make_clause(role: &str, value: &str, weight: f64) -> Clause {
 }
 
 fn run_clifford_experiment() -> CliffordOrderReport {
-    let mut enc = FhrrEncoder::new(256, 42);
+    let enc = FhrrEncoder::new(256, 42);
     let pairs: Vec<(&str, &str, &str, Clause, Clause)> = vec![
         (
             "CLF-01",

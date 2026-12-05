@@ -1,20 +1,27 @@
-//! Shared application state and background asynchronous manifold evolution worker.
+//! Shared application state and non-blocking concurrent manifold evolution worker.
 
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::adapters::{AtomicJsonCheckpointStore, CompositeOracleAdapter, ReqwestSlmRenderer};
 use crate::domain::{BenchmarkReport, EdkvmConfig};
-use crate::pipeline::{DeferredEvolutionJob, EdkvmEngine};
+use crate::pipeline::{DeferredEvolutionJob, EdkvmEngine, IntelligenceJudge, SharedKvGateway};
 use crate::ports::{OraclePort, OracleRuntimeConfig};
 
+const MAX_CONCURRENT_BACKGROUND_AUDITS: usize = 16;
+
 /// Thread-safe shared gateway state injected into Axum handlers.
+///
+/// Uses `Arc<RwLock<EdkvmEngine>>` paired with the 3-phase lock-decoupled query
+/// pipeline and the lock-free `SharedKvGateway` (Causal DAG + Semantic Singleflight +
+/// 4D Epistemic L1/L2 Storage) so concurrent readers and slow external I/O never block each other.
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<Mutex<EdkvmEngine>>,
+    pub engine: Arc<RwLock<EdkvmEngine>>,
+    pub shared_gateway: Arc<SharedKvGateway>,
     pub last_benchmark: Arc<RwLock<Option<BenchmarkReport>>>,
     pub oracle: Arc<dyn OraclePort>,
     pub evolution_tx: mpsc::UnboundedSender<DeferredEvolutionJob>,
@@ -24,10 +31,24 @@ impl AppState {
     /// Construct gateway `AppState` and spawn the non-blocking background evolution worker.
     pub fn new(config: EdkvmConfig, auto_load_checkpoint: bool) -> (Self, JoinHandle<()>) {
         let oracle: Arc<dyn OraclePort> = Arc::new(CompositeOracleAdapter::new(config.stalk_dim));
+        Self::new_with_oracle(config, oracle, auto_load_checkpoint)
+    }
+
+    /// Construct gateway `AppState` with a custom `OraclePort` (used by concurrent HTTP tests).
+    pub fn new_with_oracle(
+        config: EdkvmConfig,
+        oracle: Arc<dyn OraclePort>,
+        auto_load_checkpoint: bool,
+    ) -> (Self, JoinHandle<()>) {
         let slm = Arc::new(ReqwestSlmRenderer::new());
         let store = Arc::new(AtomicJsonCheckpointStore);
+        let shared_gateway = Arc::new(SharedKvGateway::new(
+            &config,
+            Arc::clone(&oracle),
+            slm.clone(),
+        ));
 
-        let engine = Arc::new(Mutex::new(EdkvmEngine::new(
+        let engine = Arc::new(RwLock::new(EdkvmEngine::new(
             config,
             Arc::clone(&oracle),
             slm,
@@ -41,6 +62,7 @@ impl AppState {
 
         let state = Self {
             engine,
+            shared_gateway,
             last_benchmark,
             oracle,
             evolution_tx: tx,
@@ -59,10 +81,12 @@ impl AppState {
 }
 
 fn spawn_evolution_worker(
-    engine: Arc<Mutex<EdkvmEngine>>,
+    engine: Arc<RwLock<EdkvmEngine>>,
     oracle: Arc<dyn OraclePort>,
     mut rx: mpsc::UnboundedReceiver<DeferredEvolutionJob>,
 ) -> JoinHandle<()> {
+    let audit_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BACKGROUND_AUDITS));
+
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
             match job {
@@ -77,41 +101,48 @@ fn spawn_evolution_worker(
                     global_bivector,
                     risk_score,
                 } => {
-                    let (oracle_cfg, ref_qa) = {
-                        let guard = engine.lock().await;
-                        (
-                            OracleRuntimeConfig {
-                                provider: guard.config.oracle_provider,
-                                openai_base_url: guard.config.openai_base_url.clone(),
-                                openai_model: guard.config.openai_model.clone(),
-                            },
-                            guard.reference_qa().clone(),
-                        )
-                    };
+                    let engine_cl = Arc::clone(&engine);
+                    let oracle_cl = Arc::clone(&oracle);
+                    let permits_cl = Arc::clone(&audit_permits);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = permits_cl.acquire_owned().await else {
+                            return;
+                        };
+                        let (oracle_cfg, ref_qa) = {
+                            let guard = engine_cl.read().await;
+                            (
+                                OracleRuntimeConfig {
+                                    provider: guard.config.oracle_provider,
+                                    openai_base_url: guard.config.openai_base_url.clone(),
+                                    openai_model: guard.config.openai_model.clone(),
+                                },
+                                guard.reference_qa_arc(),
+                            )
+                        };
 
-                    match oracle.call(&query_text, &oracle_cfg, &ref_qa).await {
-                        Ok(oracle_res) => {
-                            let mut guard = engine.lock().await;
-                            let loss_val = guard
-                                .judge
-                                .evaluate_divergence(&response_text, &oracle_res.text);
-                            guard.apply_audit_outcome(
-                                &namespace,
-                                &graph,
-                                &semantics,
-                                &global_key,
-                                &global_phase,
-                                &global_bivector,
-                                risk_score,
-                                loss_val,
-                                &oracle_res,
-                            );
-                            debug!(risk_score, loss_val, "completed async Path-A shadow audit");
+                        match oracle_cl.call(&query_text, &oracle_cfg, &ref_qa).await {
+                            Ok(oracle_res) => {
+                                let loss_val = IntelligenceJudge
+                                    .evaluate_divergence(&response_text, &oracle_res.text);
+                                let mut guard = engine_cl.write().await;
+                                guard.apply_audit_outcome(
+                                    &namespace,
+                                    &graph,
+                                    &semantics,
+                                    &global_key,
+                                    &global_phase,
+                                    &global_bivector,
+                                    risk_score,
+                                    loss_val,
+                                    &oracle_res,
+                                );
+                                debug!(risk_score, loss_val, "completed async Path-A shadow audit");
+                            }
+                            Err(err) => {
+                                warn!("async Path-A shadow audit failed: {err}");
+                            }
                         }
-                        Err(err) => {
-                            warn!("async Path-A shadow audit failed: {err}");
-                        }
-                    }
+                    });
                 }
                 DeferredEvolutionJob::SurgicalWriteback {
                     namespace,
@@ -129,51 +160,55 @@ fn spawn_evolution_worker(
                     risk_score,
                     run_audit,
                 } => {
-                    let audit_loss = if run_audit {
-                        let (oracle_cfg, ref_qa) = {
-                            let guard = engine.lock().await;
-                            (
-                                OracleRuntimeConfig {
-                                    provider: guard.config.oracle_provider,
-                                    openai_base_url: guard.config.openai_base_url.clone(),
-                                    openai_model: guard.config.openai_model.clone(),
-                                },
-                                guard.reference_qa().clone(),
-                            )
+                    let engine_cl = Arc::clone(&engine);
+                    let oracle_cl = Arc::clone(&oracle);
+                    let permits_cl = Arc::clone(&audit_permits);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = permits_cl.acquire_owned().await else {
+                            return;
                         };
-                        match oracle.call(&query_text, &oracle_cfg, &ref_qa).await {
-                            Ok(full_oracle) => {
-                                let guard = engine.lock().await;
-                                Some(
-                                    guard
-                                        .judge
-                                        .evaluate_divergence(&response_text, &full_oracle.text),
+                        let audit_loss = if run_audit {
+                            let (oracle_cfg, ref_qa) = {
+                                let guard = engine_cl.read().await;
+                                (
+                                    OracleRuntimeConfig {
+                                        provider: guard.config.oracle_provider,
+                                        openai_base_url: guard.config.openai_base_url.clone(),
+                                        openai_model: guard.config.openai_model.clone(),
+                                    },
+                                    guard.reference_qa_arc(),
                                 )
+                            };
+                            match oracle_cl.call(&query_text, &oracle_cfg, &ref_qa).await {
+                                Ok(full_oracle) => Some(
+                                    IntelligenceJudge
+                                        .evaluate_divergence(&response_text, &full_oracle.text),
+                                ),
+                                Err(err) => {
+                                    warn!("async Path-B shadow audit failed: {err}");
+                                    None
+                                }
                             }
-                            Err(err) => {
-                                warn!("async Path-B shadow audit failed: {err}");
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                        } else {
+                            None
+                        };
 
-                    let mut guard = engine.lock().await;
-                    guard.apply_surgical_writeback(
-                        &namespace,
-                        &graph,
-                        &semantics,
-                        &global_key,
-                        &global_phase,
-                        &global_bivector,
-                        &node_keys,
-                        &pinned_patches,
-                        &repaired_sections,
-                        &patch_res,
-                        risk_score,
-                        audit_loss,
-                    );
+                        let mut guard = engine_cl.write().await;
+                        guard.apply_surgical_writeback(
+                            &namespace,
+                            &graph,
+                            &semantics,
+                            &global_key,
+                            &global_phase,
+                            &global_bivector,
+                            &node_keys,
+                            &pinned_patches,
+                            &repaired_sections,
+                            &patch_res,
+                            risk_score,
+                            audit_loss,
+                        );
+                    });
                 }
                 DeferredEvolutionJob::OracleWriteback {
                     namespace,
@@ -189,7 +224,7 @@ fn spawn_evolution_worker(
                     risk_score,
                     counterfactual_loss,
                 } => {
-                    let mut guard = engine.lock().await;
+                    let mut guard = engine.write().await;
                     guard.apply_oracle_writeback(
                         &namespace,
                         &graph,

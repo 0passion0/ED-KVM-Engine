@@ -347,11 +347,14 @@ pub fn extract_stress_guards(raw: &str) -> StressGuardResult {
         guards.insert("ctx:anaphora".to_string());
     }
 
-    let clean_for_not = text.replace("是不是", "").replace("而不是", "");
+    let clean_for_not = text
+        .replace("是不是", "")
+        .replace("而不是", "")
+        .replace("要不要", "");
     let mut polarity = 0_u8;
     if clean_for_not.contains("不是")
         || has_any(
-            &text,
+            &clean_for_not,
             &[
                 "不想引入",
                 "不使用",

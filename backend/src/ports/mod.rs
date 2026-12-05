@@ -80,6 +80,43 @@ pub trait SlmRendererPort: Send + Sync {
     ) -> Option<String>;
 }
 
+/// Runtime parameters for the lightweight dense semantic embedder port.
+#[derive(Debug, Clone, Default)]
+pub struct EmbedderRuntimeConfig {
+    pub embedding_base_url: String,
+    pub embedding_model: String,
+}
+
+/// Abstraction over lightweight dense semantic encoders (local bilingual 128-d or external `/v1/embeddings`).
+#[async_trait]
+pub trait DenseEmbedderPort: Send + Sync {
+    /// Canonical projected dense vector dimension (`DENSE_EMBED_DIM = 128`).
+    fn dim(&self) -> usize;
+
+    /// Human-readable backend identifier for telemetry.
+    fn backend_name(&self) -> &'static str;
+
+    /// Synchronous read-concurrent local dense embedding (<100us, safe under shared RwLock).
+    fn embed_local(&self, text: &str) -> Vec<f32>;
+
+    /// Async dense embedding supporting optional external OpenAI/Ollama `/v1/embeddings` off-lock.
+    async fn embed(&self, text: &str, config: &EmbedderRuntimeConfig) -> Vec<f32> {
+        let _ = config;
+        self.embed_local(text)
+    }
+
+    /// Online Hebbian co-occurrence refinement for newly distilled unseen-domain vocabulary.
+    fn observe_cooccurrence(&self, _terms: &[String], _target_centroid: &[f32], _lr: f32) {}
+
+    /// Number of online-aligned unseen terms currently tracked by the dense encoder.
+    fn learned_term_count(&self) -> usize {
+        0
+    }
+
+    /// Clear online-aligned unseen terms (called on engine reset).
+    fn clear_online_terms(&self) {}
+}
+
 /// Abstraction over atomic manifold checkpoint storage and incremental Write-Ahead Logging (WAL).
 pub trait CheckpointStore: Send + Sync {
     /// Atomically persist serialized JSON state to `data_dir/filename` and return path.

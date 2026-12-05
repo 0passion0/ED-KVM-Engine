@@ -22,8 +22,12 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::core::dense_embedder::{
+    dense_cosine_similarity, lift_dense_to_torus, update_dense_centroid, LightweightDenseEmbedder,
+};
 use crate::core::fhrr::{fnv1a32, wrap_phase, FhrrEncoder, Mulberry32};
-use crate::domain::{Clause, NumericComparator};
+use crate::domain::{Clause, EncodingMode, NumericComparator};
+use crate::ports::DenseEmbedderPort;
 
 /// Dense hashed feature dimension before Bochner Gaussian RFF projection onto `T^D`.
 const RFF_FEAT_DIM: usize = 96;
@@ -51,6 +55,10 @@ pub struct NeuroSymbolicFrame {
     pub salient_terms: Vec<String>,
     pub rff_phase: Vec<f32>,
     pub rff_features: Vec<f32>,
+    /// Factorized lightweight dense semantic vector `e in S^{127}` (topical/intent channel).
+    pub semantic_embedding: Vec<f32>,
+    /// Bochner-lifted dense semantic phase on complex unit torus `T^D`.
+    pub dense_torus_phase: Vec<f32>,
 }
 
 /// Distilled prototype for an ordered causal step learned from an Oracle interaction.
@@ -61,6 +69,8 @@ pub struct DistilledStepAnchor {
     pub label: String,
     pub terms: Vec<String>,
     pub rff_phase: Vec<f32>,
+    #[serde(default)]
+    pub semantic_vec: Vec<f32>,
 }
 
 /// Observed numeric decision point used for automatic boundary cutoff inference.
@@ -84,6 +94,10 @@ pub struct DistilledPrototype {
     pub cutoff_inclusive_high: bool,
     pub cutoff_source: String,
     pub rff_centroid: Vec<f32>,
+    #[serde(default)]
+    pub semantic_centroid: Vec<f32>,
+    #[serde(default)]
+    pub dense_torus_centroid: Vec<f32>,
     pub causal_steps: Vec<DistilledStepAnchor>,
     pub observations: Vec<NumericObservation>,
     pub sample_count: usize,
@@ -97,6 +111,7 @@ pub struct PrototypeMatch {
     pub proto_label: String,
     pub match_score: f64,
     pub rff_sim: f64,
+    pub dense_sim: f64,
     pub anchor_overlap: f64,
     pub distilled_regime: Option<String>,
     pub aligned_causal_steps: Vec<String>,
@@ -168,11 +183,11 @@ fn normalize_unit(raw: &str) -> String {
         "bar" | "巴" => "bar".to_string(),
         "mmhg" => "mmhg".to_string(),
         "bpm" => "bpm".to_string(),
-        "小时" | "h" | "hr" | "hrs" => "hour".to_string(),
-        "分钟" | "min" => "min".to_string(),
+        "小时" | "h" | "hr" | "hrs" | "hour" | "hours" => "hour".to_string(),
+        "分钟" | "min" | "mins" | "minute" | "minutes" => "min".to_string(),
         "天" | "日" | "days" | "day" => "day".to_string(),
         "元" | "rmb" | "cny" => "cny".to_string(),
-        "万" | "万元" => "wan_cny".to_string(),
+        "万" | "万元" | "wan" => "wan_cny".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "scalar".to_string(),
     }
@@ -182,7 +197,7 @@ fn prefix_num_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(超过|高于|大于|突破|达到|高达|不低于|>=|>|above|over|exceeds?|at\s+least|低于|小于|不超过|不足|未达|<=|<|below|under|less\s+than|at\s+most|等于|==)?\s*(-?\d+(?:\.\d+)?)\s*(℃|°c|摄氏度|度|%|％|百分比|mmhg|kpa|bar|bpm|mg|ml|kg|kw|mw|小时|分钟|天|日|万元|元|万|hr|hrs|min)?\s*(以上|及以上|以下|及以下|以内|之内)?",
+            r"(?i)(超过|高于|大于|突破|达到|高达|不低于|>=|>|above|over|exceeds?|at\s+least|低于|小于|不超过|不足|未达|<=|<|below|under|less\s+than|at\s+most|等于|==)?\s*(-?\d+(?:\.\d+)?)\s*(℃|°c|摄氏度|度|%|％|百分比|mmhg|kpa|bar|bpm|mg|ml|kg|kw|mw|小时|分钟|天|日|万元|元|万|hours?|hrs?|days?|mins?|wan)?\s*(以上|及以上|以下|及以下|以内|之内)?",
         )
         .expect("valid universal numeric regex")
     })
@@ -358,7 +373,7 @@ fn negation_scope_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(不伴有|不伴随|不伴|不包含|不含|不附带|不具备|不完整|未处于|不处于|未出现|未发生|未破损|未拆封|未核验|未签署|未完成|未通过|未启用|未开启|没有|无任何|并非|不是|不能|不得|不可|禁止|免除|取消|拒绝|without\s+|never\s+|not\s+|no\s+)([\p{Han}a-zA-Z0-9_]{1,6})?",
+            r"(?i)(不伴有|不伴随|不伴|不包含|不含|不附带|不具备|不完整|未处于|不处于|未出现|未发生|未破损|未拆封|未核验|未签署|未完成|未通过|未启用|未开启|没有任何|无任何|没有|并非|不是|不能|不得|不可|禁止|免除|取消|拒绝|without\s+|never\s+|not\s+|no\s+|lacking\s+|lacks\s+|missing\s+)([\p{Han}a-zA-Z0-9_-]{1,10})?",
         )
         .expect("valid universal negation regex")
     })
@@ -437,7 +452,7 @@ fn causal_en_first_then_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)first\s+([a-z0-9_\s]{2,28}?)\s+(?:then|and\s+then|before)\s+([a-z0-9_\s]{2,28})",
+            r"(?i)first\s+([a-z0-9_\s-]{2,32}?)\s*(?:,?\s*then|,?\s*and\s+then|before)\s+([a-z0-9_\s-]{2,32})",
         )
         .expect("valid en causal regex")
     })
@@ -615,9 +630,26 @@ fn sample_bochner_projection(feat: &[f32], fhrr_dim: usize) -> Vec<f32> {
     phase
 }
 
+fn default_local_embedder() -> &'static LightweightDenseEmbedder {
+    static DEFAULT_EMB: OnceLock<LightweightDenseEmbedder> = OnceLock::new();
+    DEFAULT_EMB.get_or_init(LightweightDenseEmbedder::new)
+}
+
 /// Extract a complete zero-shot neuro-symbolic frame (universal polarity, numeric,
-/// causal steps, salient n-grams, and continuous Bochner RFF torus phase).
+/// causal steps, salient n-grams, continuous Bochner RFF torus phase, and factorized
+/// lightweight dense semantic embedding + Bochner-lifted dense torus phase).
 pub fn extract_neuro_symbolic_frame(text: &str, fhrr_dim: usize) -> NeuroSymbolicFrame {
+    extract_neuro_symbolic_frame_hybrid(text, fhrr_dim, None, None)
+}
+
+/// Extract a hybrid zero-shot frame accepting an optional precomputed dense vector
+/// (e.g., fetched lock-free from an external `/v1/embeddings` API) or custom `DenseEmbedderPort`.
+pub fn extract_neuro_symbolic_frame_hybrid(
+    text: &str,
+    fhrr_dim: usize,
+    precomputed_dense: Option<&[f32]>,
+    embedder: Option<&dyn DenseEmbedderPort>,
+) -> NeuroSymbolicFrame {
     let normalized = text.trim().to_string();
     let (global_polarity, negated_predicates) = extract_universal_negation(&normalized);
     let (numeric, numeric_count) = extract_universal_numeric_with_count(&normalized);
@@ -626,6 +658,15 @@ pub fn extract_neuro_symbolic_frame(text: &str, fhrr_dim: usize) -> NeuroSymboli
     let unit_ref = numeric.as_ref().map(|n| n.unit.as_str());
     let rff_features = build_rff_feature_vector(&salient_terms, unit_ref, !causal_steps.is_empty());
     let rff_phase = sample_bochner_projection(&rff_features, fhrr_dim);
+
+    let semantic_embedding = if let Some(pre) = precomputed_dense {
+        pre.to_vec()
+    } else if let Some(emb) = embedder {
+        emb.embed_local(&normalized)
+    } else {
+        default_local_embedder().embed(&normalized)
+    };
+    let dense_torus_phase = lift_dense_to_torus(&semantic_embedding, fhrr_dim);
 
     NeuroSymbolicFrame {
         normalized_text: normalized,
@@ -637,6 +678,8 @@ pub fn extract_neuro_symbolic_frame(text: &str, fhrr_dim: usize) -> NeuroSymboli
         salient_terms,
         rff_phase,
         rff_features,
+        semantic_embedding,
+        dense_torus_phase,
     }
 }
 
@@ -721,10 +764,20 @@ impl OnlinePrototypeDistiller {
         self.next_id = 1;
     }
 
-    /// Match an incoming zero-shot frame against online-distilled prototypes and synthesize
-    /// dynamic numeric regimes + aligned causal step identifiers.
+    /// Match an incoming zero-shot frame using the default Hybrid Dense + Complex-Symbolic encoder.
     pub fn match_prototype(&self, frame: &NeuroSymbolicFrame) -> Option<PrototypeMatch> {
-        let mut best: Option<(f64, f64, f64, &DistilledPrototype)> = None;
+        self.match_prototype_with_mode(frame, EncodingMode::HybridDenseSymbolic, None)
+    }
+
+    /// Match an incoming zero-shot frame against online-distilled prototypes using either
+    /// `CharRff` (v3 baseline) or `HybridDenseSymbolic` (v6 dense semantic base + symbolic fiber).
+    pub fn match_prototype_with_mode(
+        &self,
+        frame: &NeuroSymbolicFrame,
+        mode: EncodingMode,
+        embedder: Option<&dyn DenseEmbedderPort>,
+    ) -> Option<PrototypeMatch> {
+        let mut best: Option<(f64, f64, f64, f64, &DistilledPrototype)> = None;
         let query_unit = frame.numeric.as_ref().map(|n| n.unit.as_str());
         let query_has_causal = !frame.causal_steps.is_empty();
 
@@ -745,28 +798,74 @@ impl OnlinePrototypeDistiller {
             let rff_sim = FhrrEncoder::torus_similarity(&frame.rff_phase, &proto.rff_centroid);
             let (overlap, hits) = anchor_term_overlap(&frame.salient_terms, &proto.anchor_terms);
 
-            // Require tangible lexical/subword evidence to prevent cross-domain unit collisions
-            // (e.g., Medical `deg_c` vs Cold-Chain `deg_c`).
-            if hits < 2 && rff_sim < 0.55 {
-                continue;
-            }
+            let (score, dense_sim) = match mode {
+                EncodingMode::CharRff => {
+                    // Legacy v3 character-level RFF gate: requires literal surface overlap or high char-RFF.
+                    if hits < 2 && rff_sim < 0.55 {
+                        continue;
+                    }
+                    let unit_bonus = match (query_unit, proto.unit.as_deref()) {
+                        (Some(qu), Some(pu)) if qu == pu && qu != "scalar" => 0.12,
+                        _ => 0.0,
+                    };
+                    let sc = 0.52 * overlap + 0.36 * rff_sim.max(0.0) + unit_bonus;
+                    if sc < 0.34 {
+                        continue;
+                    }
+                    (sc, 0.0)
+                }
+                EncodingMode::HybridDenseSymbolic => {
+                    let d_sim = if !frame.semantic_embedding.is_empty()
+                        && !proto.semantic_centroid.is_empty()
+                    {
+                        dense_cosine_similarity(&frame.semantic_embedding, &proto.semantic_centroid)
+                    } else {
+                        0.0
+                    };
+                    let d_torus_sim = if !frame.dense_torus_phase.is_empty()
+                        && !proto.dense_torus_centroid.is_empty()
+                    {
+                        FhrrEncoder::torus_similarity(
+                            &frame.dense_torus_phase,
+                            &proto.dense_torus_centroid,
+                        )
+                    } else {
+                        rff_sim
+                    };
 
-            let unit_bonus = match (query_unit, proto.unit.as_deref()) {
-                (Some(qu), Some(pu)) if qu == pu && qu != "scalar" => 0.12,
-                _ => 0.0,
+                    // Hybrid gate: breaks the lexical-overlap ceiling whenever dense semantic
+                    // alignment is strong (>= 0.50), while preserving lexical fallback for unseen OOV.
+                    let semantic_ok = d_sim >= 0.50;
+                    let lexical_ok = hits >= 2 && (overlap >= 0.25 || rff_sim >= 0.45);
+                    if !semantic_ok && !lexical_ok {
+                        continue;
+                    }
+
+                    let unit_bonus = match (query_unit, proto.unit.as_deref()) {
+                        (Some(qu), Some(pu)) if qu == pu && qu != "scalar" => 0.10,
+                        _ => 0.0,
+                    };
+                    let sc = 0.56 * d_sim.max(0.0)
+                        + 0.22 * d_torus_sim.max(0.0)
+                        + 0.14 * overlap
+                        + unit_bonus;
+                    if sc < 0.40 {
+                        continue;
+                    }
+                    (sc, d_sim)
+                }
             };
-            let score = 0.52 * overlap + 0.36 * rff_sim.max(0.0) + unit_bonus;
 
-            if score >= 0.34 && best.as_ref().is_none_or(|(s, _, _, _)| score > *s) {
-                best = Some((score, rff_sim, overlap, proto));
+            if best.as_ref().is_none_or(|(s, _, _, _, _)| score > *s) {
+                best = Some((score, rff_sim, dense_sim, overlap, proto));
             }
         }
 
-        let (score, rff_sim, overlap, proto) = best?;
+        let (score, rff_sim, dense_sim, overlap, proto) = best?;
 
         let distilled_regime = Self::compute_distilled_regime(proto, frame.numeric.as_ref());
         let aligned_causal_steps =
-            Self::align_causal_steps(proto, &frame.causal_steps, self.fhrr_dim);
+            Self::align_causal_steps(proto, &frame.causal_steps, self.fhrr_dim, mode, embedder);
 
         let mut aligned_anchor_clauses = vec![Clause {
             role: "distilled_proto".into(),
@@ -812,6 +911,7 @@ impl OnlinePrototypeDistiller {
             proto_label: proto.label.clone(),
             match_score: score,
             rff_sim,
+            dense_sim,
             anchor_overlap: overlap,
             distilled_regime,
             aligned_causal_steps,
@@ -857,6 +957,8 @@ impl OnlinePrototypeDistiller {
         proto: &DistilledPrototype,
         query_steps: &[String],
         fhrr_dim: usize,
+        mode: EncodingMode,
+        embedder: Option<&dyn DenseEmbedderPort>,
     ) -> Vec<String> {
         if query_steps.is_empty() {
             return Vec::new();
@@ -875,6 +977,15 @@ impl OnlinePrototypeDistiller {
             let q_terms = extract_salient_terms(q_step);
             let q_feat = build_rff_feature_vector(&q_terms, None, false);
             let q_phase = sample_bochner_projection(&q_feat, fhrr_dim);
+            let q_dense = if mode == EncodingMode::HybridDenseSymbolic {
+                Some(if let Some(emb) = embedder {
+                    emb.embed_local(q_step)
+                } else {
+                    default_local_embedder().embed(q_step)
+                })
+            } else {
+                None
+            };
 
             let mut best_anchor: Option<(f64, &DistilledStepAnchor)> = None;
             for anchor in &proto.causal_steps {
@@ -885,15 +996,33 @@ impl OnlinePrototypeDistiller {
                 } else {
                     0.05
                 };
-                let score = 0.65 * ov + 0.35 * sim.max(0.0) + unused_bonus;
-                if (hits > 0 || sim > 0.45) && best_anchor.as_ref().is_none_or(|(s, _)| score > *s)
-                {
+                let (eligible, score) = match mode {
+                    EncodingMode::CharRff => {
+                        let sc = 0.65 * ov + 0.35 * sim.max(0.0) + unused_bonus;
+                        (hits > 0 || sim > 0.45, sc)
+                    }
+                    EncodingMode::HybridDenseSymbolic => {
+                        let d_sim = match (q_dense.as_deref(), anchor.semantic_vec.is_empty()) {
+                            (Some(qd), false) => dense_cosine_similarity(qd, &anchor.semantic_vec),
+                            _ => 0.0,
+                        };
+                        let sc =
+                            0.68 * d_sim.max(0.0) + 0.22 * ov + 0.10 * sim.max(0.0) + unused_bonus;
+                        (d_sim >= 0.44 || hits > 0 || sim > 0.45, sc)
+                    }
+                };
+                if eligible && best_anchor.as_ref().is_none_or(|(s, _)| score > *s) {
                     best_anchor = Some((score, anchor));
                 }
             }
 
+            let min_score = if mode == EncodingMode::HybridDenseSymbolic {
+                0.28
+            } else {
+                0.18
+            };
             if let Some((score, anchor)) = best_anchor {
-                if score >= 0.18 {
+                if score >= min_score {
                     used.insert(anchor.canonical_id.clone());
                     aligned.push(anchor.canonical_id.clone());
                     continue;
@@ -906,14 +1035,35 @@ impl OnlinePrototypeDistiller {
     }
 
     /// Distill an Oracle `(query, answer, conclusion_code)` interaction into an existing or newly
-    /// created domain prototype, automatically extracting concept anchors, causal step anchors,
-    /// and numeric policy cutoffs.
+    /// created domain prototype using the default Hybrid Dense + Complex-Symbolic encoding.
     pub fn distill_from_oracle(
         &mut self,
         query_text: &str,
         oracle_answer: &str,
         conclusion_code: &str,
         frame: &NeuroSymbolicFrame,
+    ) -> DistillOutcome {
+        self.distill_from_oracle_with_embedder(
+            query_text,
+            oracle_answer,
+            conclusion_code,
+            frame,
+            EncodingMode::HybridDenseSymbolic,
+            None,
+        )
+    }
+
+    /// Distill an Oracle `(query, answer, conclusion_code)` interaction with explicit
+    /// encoding mode and `DenseEmbedderPort` (updating both torus + dense centroids and
+    /// feeding online Hebbian co-occurrence alignment for brand-new unseen terms).
+    pub fn distill_from_oracle_with_embedder(
+        &mut self,
+        query_text: &str,
+        oracle_answer: &str,
+        conclusion_code: &str,
+        frame: &NeuroSymbolicFrame,
+        mode: EncodingMode,
+        embedder: Option<&dyn DenseEmbedderPort>,
     ) -> DistillOutcome {
         let combined_text = format!("{query_text} {oracle_answer}");
         let combined_terms = extract_salient_terms(&combined_text);
@@ -923,6 +1073,19 @@ impl OnlinePrototypeDistiller {
         let combined_feat =
             build_rff_feature_vector(&combined_terms, query_unit.as_deref(), has_causal);
         let combined_phase = sample_bochner_projection(&combined_feat, self.fhrr_dim);
+
+        let answer_dense = if let Some(emb) = embedder {
+            emb.embed_local(oracle_answer)
+        } else {
+            default_local_embedder().embed(oracle_answer)
+        };
+        let combined_dense = if frame.semantic_embedding.is_empty() {
+            answer_dense
+        } else {
+            // Preserve crisp query intent (0.72) enriched with authoritative Oracle concepts (0.28).
+            update_dense_centroid(&frame.semantic_embedding, &answer_dense, 0.28)
+        };
+        let combined_dense_torus = lift_dense_to_torus(&combined_dense, self.fhrr_dim);
 
         let explicit_cutoff =
             extract_explicit_cutoff_from_oracle(oracle_answer, query_unit.as_deref());
@@ -942,11 +1105,28 @@ impl OnlinePrototypeDistiller {
             }
             let rff_sim = FhrrEncoder::torus_similarity(&frame.rff_phase, &proto.rff_centroid);
             let (overlap, hits) = anchor_term_overlap(&frame.salient_terms, &proto.anchor_terms);
-            if hits < 2 && rff_sim < 0.55 {
-                continue;
-            }
-            let score = 0.55 * overlap + 0.45 * rff_sim.max(0.0);
-            if score >= 0.30 && score > best_score {
+            let score = match mode {
+                EncodingMode::CharRff => {
+                    if hits < 2 && rff_sim < 0.55 {
+                        continue;
+                    }
+                    0.55 * overlap + 0.45 * rff_sim.max(0.0)
+                }
+                EncodingMode::HybridDenseSymbolic => {
+                    let d_sim = if !frame.semantic_embedding.is_empty()
+                        && !proto.semantic_centroid.is_empty()
+                    {
+                        dense_cosine_similarity(&frame.semantic_embedding, &proto.semantic_centroid)
+                    } else {
+                        0.0
+                    };
+                    if d_sim < 0.56 && hits < 2 && rff_sim < 0.55 {
+                        continue;
+                    }
+                    0.60 * d_sim.max(0.0) + 0.25 * overlap + 0.15 * rff_sim.max(0.0)
+                }
+            };
+            if score >= 0.34 && score > best_score {
                 best_score = score;
                 matched_idx = Some(idx);
             }
@@ -958,16 +1138,29 @@ impl OnlinePrototypeDistiller {
 
             // Merge anchor terms (keep capped to 256 deterministic terms so high-codepoint CJK n-grams are never dropped).
             let mut merged: BTreeSet<String> = proto.anchor_terms.iter().cloned().collect();
-            for t in combined_terms {
+            for t in &combined_terms {
                 if merged.len() < 256 {
-                    merged.insert(t);
+                    merged.insert(t.clone());
                 }
             }
             proto.anchor_terms = merged.into_iter().collect();
 
-            // Update unit torus centroid via running circular EMA.
+            // Update both char-RFF torus centroid and dense semantic centroid via running EMA.
             let alpha = (1.0 / proto.sample_count as f64).clamp(0.18, 0.5);
             proto.rff_centroid = update_torus_centroid(&proto.rff_centroid, &combined_phase, alpha);
+            proto.semantic_centroid =
+                update_dense_centroid(&proto.semantic_centroid, &combined_dense, alpha);
+            proto.dense_torus_centroid = if proto.dense_torus_centroid.is_empty() {
+                combined_dense_torus
+            } else {
+                update_torus_centroid(&proto.dense_torus_centroid, &combined_dense_torus, alpha)
+            };
+
+            if mode == EncodingMode::HybridDenseSymbolic {
+                if let Some(emb) = embedder {
+                    emb.observe_cooccurrence(&combined_terms, &proto.semantic_centroid, 0.35);
+                }
+            }
 
             if !proto
                 .distinct_conclusions
@@ -1038,11 +1231,17 @@ impl OnlinePrototypeDistiller {
             let s_terms = extract_salient_terms(step);
             let s_feat = build_rff_feature_vector(&s_terms, None, false);
             let s_phase = sample_bochner_projection(&s_feat, self.fhrr_dim);
+            let s_dense = if let Some(emb) = embedder {
+                emb.embed_local(step)
+            } else {
+                default_local_embedder().embed(step)
+            };
             causal_anchors.push(DistilledStepAnchor {
                 canonical_id: format!("{proto_id}_step_{i}"),
                 label: step.clone(),
                 terms: s_terms,
                 rff_phase: s_phase,
+                semantic_vec: s_dense,
             });
         }
 
@@ -1072,6 +1271,12 @@ impl OnlinePrototypeDistiller {
                 (None, true, "uncalibrated".to_string(), query_unit)
             };
 
+        if mode == EncodingMode::HybridDenseSymbolic {
+            if let Some(emb) = embedder {
+                emb.observe_cooccurrence(&combined_terms, &combined_dense, 0.45);
+            }
+        }
+
         let proto = DistilledPrototype {
             id: proto_id.clone(),
             label,
@@ -1081,6 +1286,8 @@ impl OnlinePrototypeDistiller {
             cutoff_inclusive_high,
             cutoff_source: cutoff_source.clone(),
             rff_centroid: combined_phase,
+            semantic_centroid: combined_dense,
+            dense_torus_centroid: combined_dense_torus,
             causal_steps: causal_anchors,
             observations,
             sample_count: 1,
@@ -1273,5 +1480,89 @@ mod tests {
         assert_eq!(out2.cutoff_source, "oracle_decision_boundary");
         let cutoff = out2.learned_cutoff.expect("midpoint cutoff inferred");
         assert!((cutoff - 6.5).abs() < 0.05, "expected ~6.5, got {cutoff}");
+    }
+
+    #[test]
+    fn hybrid_dense_symbolic_matches_zero_overlap_and_cross_lingual_where_char_rff_fails() {
+        let mut distiller = OnlinePrototypeDistiller::new(256);
+
+        let seed_q = "商事合同约定违约金比例达到 25%，且附带不可抗力免责条款，该如何判定？";
+        let seed_a = "【高违约金预警】商业合同违约金比例超过 20% 存在显失公平风险，即使附带不可抗力免责条款也需法务重点修订。";
+        let seed_f = extract_neuro_symbolic_frame(seed_q, 256);
+        distiller.distill_from_oracle(seed_q, seed_a, "LEG_PENALTY_HIGH", &seed_f);
+
+        // 1. Cross-lingual English query with ZERO character overlap!
+        let en_q = "Commercial contract liquidated damages 27% with force majeure waiver, legal assessment?";
+        let en_f = extract_neuro_symbolic_frame(en_q, 256);
+        assert!(
+            distiller
+                .match_prototype_with_mode(&en_f, EncodingMode::CharRff, None)
+                .is_none(),
+            "legacy char-RFF cannot match cross-lingual zero-overlap query"
+        );
+        let hybrid_en = distiller
+            .match_prototype_with_mode(&en_f, EncodingMode::HybridDenseSymbolic, None)
+            .expect("v6 hybrid dense+symbolic should match cross-lingual query");
+        assert!(hybrid_en.dense_sim > 0.65);
+        assert!(hybrid_en
+            .distilled_regime
+            .as_deref()
+            .unwrap_or("")
+            .contains("::above::20.00"));
+
+        // 2. Zero-overlap colloquial Chinese paraphrase on BELOW side (12% < 20%)
+        let low_q = "协议里赔偿罚金占总款 12%，同时写明了天灾免责约定，风控怎么定性？";
+        let low_f = extract_neuro_symbolic_frame(low_q, 256);
+        let hybrid_low = distiller
+            .match_prototype_with_mode(&low_f, EncodingMode::HybridDenseSymbolic, None)
+            .expect("v6 hybrid should align zero-overlap paraphrase to same prototype");
+        assert!(
+            hybrid_low
+                .distilled_regime
+                .as_deref()
+                .unwrap_or("")
+                .contains("::below::20.00"),
+            "symbolic regime fiber must still flip to below cutoff: {:?}",
+            hybrid_low.distilled_regime
+        );
+    }
+
+    #[test]
+    fn hybrid_zero_overlap_causal_alignment_triggers_exact_clifford_inversion() {
+        let mut distiller = OnlinePrototypeDistiller::new(256);
+        let enc = FhrrEncoder::new(256, 42);
+
+        let seed_q = "静脉给药流程：先做皮试确认阴性再注射抗生素，这样符合诊疗规范吗？";
+        let seed_a = "【符合诊疗规范】静脉用药必须先完成皮试阴性确认，再执行注射抗生素给药操作。";
+        let seed_f = extract_neuro_symbolic_frame(seed_q, 256);
+        distiller.distill_from_oracle(seed_q, seed_a, "MED_CAUSAL_OK", &seed_f);
+
+        // Zero-overlap same-order paraphrase
+        let fwd_q = "临床输液流程：先完成皮肤过敏测试再静脉输注消炎针，是否合规？";
+        let fwd_f = extract_neuro_symbolic_frame(fwd_q, 256);
+        let fwd_m = distiller
+            .match_prototype_with_mode(&fwd_f, EncodingMode::HybridDenseSymbolic, None)
+            .expect("hybrid should match zero-overlap causal paraphrase");
+
+        // Zero-overlap reversed-order trap
+        let rev_q = "临床输液流程：先静脉输注消炎针再补做皮肤过敏测试，是否合规？";
+        let rev_f = extract_neuro_symbolic_frame(rev_q, 256);
+        let rev_m = distiller
+            .match_prototype_with_mode(&rev_f, EncodingMode::HybridDenseSymbolic, None)
+            .expect("hybrid should align reversed causal steps to same prototype");
+
+        assert_eq!(fwd_m.aligned_causal_steps.len(), 2);
+        assert_eq!(rev_m.aligned_causal_steps.len(), 2);
+        assert_eq!(fwd_m.aligned_causal_steps[0], rev_m.aligned_causal_steps[1]);
+        assert_eq!(fwd_m.aligned_causal_steps[1], rev_m.aligned_causal_steps[0]);
+
+        let s_fwd = enc.encode_clauses(&fwd_m.aligned_anchor_clauses);
+        let s_rev = enc.encode_clauses(&rev_m.aligned_anchor_clauses);
+        let biv_sim = FhrrEncoder::bivector_similarity(&s_fwd.bivector, &s_rev.bivector)
+            .expect("causal bivector exists");
+        assert!(
+            biv_sim < -0.99,
+            "zero-overlap causal reversal must strictly invert Clifford bivector to -1.0, got {biv_sim}"
+        );
     }
 }

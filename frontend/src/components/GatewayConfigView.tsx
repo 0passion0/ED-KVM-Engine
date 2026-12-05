@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, Save, Send } from 'lucide-react';
 import { edkvmApi } from '../api/client';
-import type { DecoderMode, EDKVMConfig, OracleProvider } from '../types/edkvm';
+import type { DecoderMode, EDKVMConfig, EncodingMode, OracleProvider } from '../types/edkvm';
 
 interface GatewayConfigViewProps {
   onConfigSaved: () => Promise<void>;
@@ -259,6 +259,60 @@ export const GatewayConfigView: React.FC<GatewayConfigViewProps> = ({ onConfigSa
                 onChange={(e) => setConfig({ ...config, edgeThresh: Number(e.target.value) })}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
               />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100">
+            <div className="text-xs font-semibold text-slate-800 mb-2.5">
+              v6 语义编码流形与可选外部 Embedding 适配器（无锁预取）
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div>
+                <label htmlFor="cfg-encoding-mode" className="block text-xs font-medium text-slate-700 mb-1">
+                  语义编码模式
+                </label>
+                <select
+                  id="cfg-encoding-mode"
+                  value={config.encodingMode ?? 'hybrid_dense_symbolic'}
+                  onChange={(e) =>
+                    setConfig({ ...config, encodingMode: e.target.value as EncodingMode })
+                  }
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-md bg-white focus:outline-none focus:border-blue-600"
+                >
+                  <option value="hybrid_dense_symbolic">
+                    v6 混合稠密向量 + 复数符号（推荐）
+                  </option>
+                  <option value="char_rff">v3 字符级 RFF + 复数符号（基线）</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="cfg-embed-url" className="block text-xs font-medium text-slate-700 mb-1">
+                  外部 Embedding Base URL（留空走本地亚毫秒编码）
+                </label>
+                <input
+                  id="cfg-embed-url"
+                  type="text"
+                  placeholder="http://localhost:11434/v1 或留空"
+                  value={config.embeddingBaseUrl ?? ''}
+                  onChange={(e) => setConfig({ ...config, embeddingBaseUrl: e.target.value })}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="cfg-embed-model" className="block text-xs font-medium text-slate-700 mb-1">
+                  外部 Embedding 模型名（可选，密钥走 EMBEDDING_API_KEY）
+                </label>
+                <input
+                  id="cfg-embed-model"
+                  type="text"
+                  placeholder="bge-m3 / text-embedding-3-small"
+                  value={config.embeddingModel ?? ''}
+                  onChange={(e) => setConfig({ ...config, embeddingModel: e.target.value })}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-md focus:outline-none focus:border-blue-600"
+                />
+              </div>
             </div>
           </div>
 

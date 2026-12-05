@@ -8,10 +8,14 @@ use regex::Regex;
 
 use crate::core::fhrr::{fnv1a32, Mulberry32};
 use crate::domain::{
-    Clause, DomainShardId, EdgeType, NumericComparator, QueryGraph, SheafEdge, SubtaskNode,
+    Clause, DomainShardId, EdgeType, EncodingMode, NumericComparator, QueryGraph, SheafEdge,
+    SubtaskNode,
 };
-use crate::pipeline::neuro_symbolic::{extract_neuro_symbolic_frame, OnlinePrototypeDistiller};
+use crate::pipeline::neuro_symbolic::{
+    extract_neuro_symbolic_frame_hybrid, OnlinePrototypeDistiller,
+};
 use crate::pipeline::tech_qa::{analyze_tech_qa_profile, extract_stress_guards, TopicAtom};
+use crate::ports::DenseEmbedderPort;
 
 /// Extracted semantic intent frame with separated polarity & numeric boundaries.
 #[derive(Debug, Clone)]
@@ -708,7 +712,6 @@ impl QueryParser {
                 "启用",
                 "开启",
                 "升级",
-                "办理",
                 "订阅",
                 "激活",
                 "activate",
@@ -716,7 +719,8 @@ impl QueryParser {
                 "enable",
                 "upgrade",
             ],
-        ) {
+        ) || (domain != DomainShardId::General && has_any(&text, &["办理"]))
+        {
             action = if domain == DomainShardId::Policy {
                 "access_action"
             } else {
@@ -841,13 +845,13 @@ impl QueryParser {
                     "并非",
                     "无需",
                     "禁止",
-                    "不要",
                     "not ",
                     "cannot ",
                     "isn't",
                     "aren't",
                 ],
-            ) {
+            ) || (text.contains("不要") && !text.contains("要不要"))
+            {
                 action_polarity = 1;
             }
         }
@@ -1137,6 +1141,25 @@ impl QueryParser {
         query_text: &str,
         distiller: Option<&OnlinePrototypeDistiller>,
     ) -> (QueryGraph, ParsedSemantics) {
+        self.decompose_with_hybrid(
+            query_text,
+            distiller,
+            None,
+            None,
+            EncodingMode::HybridDenseSymbolic,
+        )
+    }
+
+    /// Build subproblem topology graph `G = (V, E)` using explicit Hybrid Dense + Complex-Symbolic
+    /// encoding mode and optional precomputed dense embedding (for lock-free external API calls).
+    pub fn decompose_with_hybrid(
+        &self,
+        query_text: &str,
+        distiller: Option<&OnlinePrototypeDistiller>,
+        embedder: Option<&dyn DenseEmbedderPort>,
+        precomputed_dense: Option<&[f32]>,
+        encoding_mode: EncodingMode,
+    ) -> (QueryGraph, ParsedSemantics) {
         let mut sem = self.extract_semantics(query_text);
 
         // Zero-Shot Neuro-Symbolic & Online Distillation Path:
@@ -1145,7 +1168,32 @@ impl QueryParser {
         if let Some(dist) = distiller {
             if sem.domain == DomainShardId::General && !sem.is_tech_qa && sem.action == "info_query"
             {
-                let frame = extract_neuro_symbolic_frame(query_text, dist.fhrr_dim);
+                // Unseen General domains are governed by the universal neuro-symbolic frame
+                // rather than hardcoded enterprise DevOps/Finance/Policy keyword guards.
+                sem.emergency_override = false;
+                if matches!(
+                    sem.precondition.as_deref(),
+                    Some(
+                        "emergency_override"
+                            | "exec_approval"
+                            | "change_window_open"
+                            | "full_time_status"
+                    )
+                ) {
+                    sem.precondition = None;
+                    sem.precondition_polarity = 0;
+                }
+                if sem.secondary_constraint.as_deref() != Some("zs_neg_scope") {
+                    sem.secondary_constraint = None;
+                    sem.secondary_polarity = 0;
+                }
+
+                let frame = extract_neuro_symbolic_frame_hybrid(
+                    query_text,
+                    dist.fhrr_dim,
+                    precomputed_dense,
+                    embedder,
+                );
                 if frame.global_polarity == 1 {
                     sem.action_polarity = 1;
                 }
@@ -1160,7 +1208,7 @@ impl QueryParser {
                     sem.numeric_metric = Some(format!("zs_metric:{}", num.unit));
                 }
 
-                if let Some(pm) = dist.match_prototype(&frame) {
+                if let Some(pm) = dist.match_prototype_with_mode(&frame, encoding_mode, embedder) {
                     sem.distilled_proto_id = Some(pm.proto_id.clone());
                     sem.distilled_regime = pm.distilled_regime.clone();
                     sem.action = format!("zs::{}", pm.proto_id);

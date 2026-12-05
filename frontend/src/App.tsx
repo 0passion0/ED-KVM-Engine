@@ -15,12 +15,20 @@ import { HardeningAuditPanel } from './components/HardeningAuditPanel';
 import { AlgoV2Panel } from './components/AlgoV2Panel';
 import { ZeroShotDistillPanel } from './components/ZeroShotDistillPanel';
 import { ScaleMemoryV4Panel } from './components/ScaleMemoryV4Panel';
+import { ConcurrencyV5Panel } from './components/ConcurrencyV5Panel';
+import { HybridSemanticV6Panel } from './components/HybridSemanticV6Panel';
 import { PrimitivesLabView } from './components/PrimitivesLabView';
 import { GatewayConfigView } from './components/GatewayConfigView';
 import { useEdkvmWorkspace } from './hooks/useEdkvmWorkspace';
 
 type NavTab = 'console' | 'hardening' | 'benchmark' | 'primitives' | 'gateway';
-type VerificationSubTab = 'v4-scale' | 'zero-shot' | 'v2-algo' | 'security-agent';
+type VerificationSubTab =
+  | 'v6-hybrid'
+  | 'v5-concurrency'
+  | 'v4-scale'
+  | 'zero-shot'
+  | 'v2-algo'
+  | 'security-agent';
 
 const NAV_ITEMS: Array<{
   id: NavTab;
@@ -38,7 +46,7 @@ const NAV_ITEMS: Array<{
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('hardening');
   const [verificationSubTab, setVerificationSubTab] =
-    useState<VerificationSubTab>('v4-scale');
+    useState<VerificationSubTab>('v6-hybrid');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const {
@@ -220,6 +228,32 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={verificationSubTab === 'v6-hybrid'}
+                  onClick={() => setVerificationSubTab('v6-hybrid')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'v6-hybrid'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  v6 混合语义编码（30 题）
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={verificationSubTab === 'v5-concurrency'}
+                  onClick={() => setVerificationSubTab('v5-concurrency')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    verificationSubTab === 'v5-concurrency'
+                      ? 'bg-blue-700 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                  }`}
+                >
+                  v5 并发锁解耦
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={verificationSubTab === 'v4-scale'}
                   onClick={() => setVerificationSubTab('v4-scale')}
                   className={`px-3 py-1.5 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
@@ -228,7 +262,7 @@ export default function App() {
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                   }`}
                 >
-                  v4 嵌套记忆/OGP 与 LSH-HNSW/WAL
+                  v4 嵌套记忆 / HNSW
                 </button>
                 <button
                   type="button"
@@ -241,7 +275,7 @@ export default function App() {
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                   }`}
                 >
-                  v3 零样本神经符号与在线蒸馏（24 题）
+                  v3 零样本蒸馏
                 </button>
                 <button
                   type="button"
@@ -254,7 +288,7 @@ export default function App() {
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                   }`}
                 >
-                  v2 高维算法实测（Clifford · MIRAS）
+                  v2 高维算法
                 </button>
                 <button
                   type="button"
@@ -267,10 +301,12 @@ export default function App() {
                       : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
                   }`}
                 >
-                  安全隔离与 Agent 专项实测（24 项）
+                  安全与 Agent
                 </button>
               </div>
 
+              {verificationSubTab === 'v6-hybrid' && <HybridSemanticV6Panel />}
+              {verificationSubTab === 'v5-concurrency' && <ConcurrencyV5Panel />}
               {verificationSubTab === 'v4-scale' && <ScaleMemoryV4Panel />}
               {verificationSubTab === 'zero-shot' && <ZeroShotDistillPanel />}
               {verificationSubTab === 'v2-algo' && <AlgoV2Panel />}

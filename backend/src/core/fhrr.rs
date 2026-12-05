@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,15 +84,34 @@ pub struct FhrrSerializedState {
     pub filler_cache: BTreeMap<String, Vec<f32>>,
 }
 
-/// Holographic complex-torus algebra encoder `T^D`.
-#[derive(Debug, Clone)]
+/// Holographic complex-torus algebra encoder `T^D` with read-concurrent symbol caches.
+#[derive(Debug)]
 pub struct FhrrEncoder {
     pub dim: usize,
     pub seed: u32,
     pub neg_phase: Vec<f32>,
     numeric_base_phase: Vec<f32>,
-    role_bank: BTreeMap<String, Vec<f32>>,
-    filler_cache: BTreeMap<String, Vec<f32>>,
+    role_bank: RwLock<BTreeMap<String, Vec<f32>>>,
+    filler_cache: RwLock<BTreeMap<String, Vec<f32>>>,
+}
+
+impl Clone for FhrrEncoder {
+    fn clone(&self) -> Self {
+        let role_bank = self.role_bank.read().map(|g| g.clone()).unwrap_or_default();
+        let filler_cache = self
+            .filler_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Self {
+            dim: self.dim,
+            seed: self.seed,
+            neg_phase: self.neg_phase.clone(),
+            numeric_base_phase: self.numeric_base_phase.clone(),
+            role_bank: RwLock::new(role_bank),
+            filler_cache: RwLock::new(filler_cache),
+        }
+    }
 }
 
 impl FhrrEncoder {
@@ -104,8 +124,8 @@ impl FhrrEncoder {
             seed,
             neg_phase,
             numeric_base_phase,
-            role_bank: BTreeMap::new(),
-            filler_cache: BTreeMap::new(),
+            role_bank: RwLock::new(BTreeMap::new()),
+            filler_cache: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -143,32 +163,40 @@ impl FhrrEncoder {
     }
 
     /// Retrieve or lazily allocate quasi-orthogonal role vector `R_r` in `T^D`.
-    pub fn get_role_phase(&mut self, role: &str) -> Vec<f32> {
+    pub fn get_role_phase(&self, role: &str) -> Vec<f32> {
         let key = role.trim().to_lowercase();
-        if let Some(existing) = self.role_bank.get(&key) {
-            return existing.clone();
+        if let Ok(bank) = self.role_bank.read() {
+            if let Some(existing) = bank.get(&key) {
+                return existing.clone();
+            }
         }
         let h = fnv1a32(&format!("role::{key}::{}", self.seed));
         let vec = Self::sample_uniform_phase(self.dim, h);
-        self.role_bank.insert(key, vec.clone());
+        if let Ok(mut bank) = self.role_bank.write() {
+            bank.entry(key).or_insert_with(|| vec.clone());
+        }
         vec
     }
 
     /// Retrieve or lazily allocate deterministic semantic filler vector `phi(v)` in `T^D`.
-    pub fn get_token_phase(&mut self, token: &str) -> Vec<f32> {
+    pub fn get_token_phase(&self, token: &str) -> Vec<f32> {
         let key = token.trim().to_lowercase();
-        if let Some(existing) = self.filler_cache.get(&key) {
-            return existing.clone();
+        if let Ok(cache) = self.filler_cache.read() {
+            if let Some(existing) = cache.get(&key) {
+                return existing.clone();
+            }
         }
         let h = fnv1a32(&format!("filler::{key}::{}", self.seed));
         let vec = Self::sample_uniform_phase(self.dim, h);
-        self.filler_cache.insert(key, vec.clone());
+        if let Ok(mut cache) = self.filler_cache.write() {
+            cache.entry(key).or_insert_with(|| vec.clone());
+        }
         vec
     }
 
     /// Fractional Power Encoding (FPE) binding comparator direction, unit/metric, and log-scaled value.
     pub fn encode_numeric_filler(
-        &mut self,
+        &self,
         comparator: &str,
         numeric_value: f64,
         unit_or_tag: &str,
@@ -356,7 +384,7 @@ impl FhrrEncoder {
     }
 
     /// Encode ordered clauses into `T^D x Lambda^2(R^8)` via FHRR torus superposition + Clifford wedge bivector.
-    pub fn encode_clauses(&mut self, clauses: &[Clause]) -> FhrrEncodedState {
+    pub fn encode_clauses(&self, clauses: &[Clause]) -> FhrrEncodedState {
         if clauses.is_empty() {
             let zero_phase = self.get_token_phase("__empty__");
             let key = Self::phase_to_key(&zero_phase);
@@ -431,18 +459,24 @@ impl FhrrEncoder {
 
     /// Number of allocated role basis vectors.
     pub fn role_count(&self) -> usize {
-        self.role_bank.len()
+        self.role_bank.read().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Serialize encoder state including deterministic operator & cached symbol banks.
     pub fn serialize(&self) -> FhrrSerializedState {
+        let role_bank = self.role_bank.read().map(|g| g.clone()).unwrap_or_default();
+        let filler_cache = self
+            .filler_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         FhrrSerializedState {
             dim: self.dim,
             seed: self.seed,
             neg_phase: self.neg_phase.clone(),
             numeric_base_phase: self.numeric_base_phase.clone(),
-            role_bank: self.role_bank.clone(),
-            filler_cache: self.filler_cache.clone(),
+            role_bank,
+            filler_cache,
         }
     }
 
@@ -453,8 +487,8 @@ impl FhrrEncoder {
             seed: data.seed,
             neg_phase: data.neg_phase,
             numeric_base_phase: data.numeric_base_phase,
-            role_bank: data.role_bank,
-            filler_cache: data.filler_cache,
+            role_bank: RwLock::new(data.role_bank),
+            filler_cache: RwLock::new(data.filler_cache),
         }
     }
 }
@@ -466,7 +500,7 @@ mod tests {
 
     #[test]
     fn exact_bind_unbind_inverse_and_polarity_orthogonality() {
-        let mut enc = FhrrEncoder::new(512, 42);
+        let enc = FhrrEncoder::new(512, 42);
         let a = enc.get_token_phase("open_membership");
         let b = enc.get_role_phase("action");
 
@@ -537,7 +571,7 @@ mod tests {
 
     #[test]
     fn operator_level_analogical_transfer_and_persistence() {
-        let mut enc = FhrrEncoder::new(512, 42);
+        let enc = FhrrEncoder::new(512, 42);
         let role_a = enc.get_role_phase("action");
         let op_upgrade = enc.get_token_phase("upgrade_transform");
         let tier_basic = enc.get_token_phase("tier_basic");
@@ -554,7 +588,7 @@ mod tests {
 
         let restored = FhrrEncoder::deserialize(enc.serialize());
         let sim_restored = FhrrEncoder::torus_similarity(
-            &restored.clone().get_role_phase("action"),
+            &restored.get_role_phase("action"),
             &enc.get_role_phase("action"),
         );
         assert!(sim_restored > 0.999999);
@@ -562,7 +596,7 @@ mod tests {
 
     #[test]
     fn clifford_bivector_wedge_strictly_inverts_under_causal_order_reversal() {
-        let mut enc = FhrrEncoder::new(512, 42);
+        let enc = FhrrEncoder::new(512, 42);
         let c_approve = Clause {
             role: "step".into(),
             value: "security_approval".into(),

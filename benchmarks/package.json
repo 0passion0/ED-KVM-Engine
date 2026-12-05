@@ -1,0 +1,9 @@
+{
+  "name": "edkvm-real-benchmarks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@huggingface/transformers": "^3.4.0"
+  }
+}

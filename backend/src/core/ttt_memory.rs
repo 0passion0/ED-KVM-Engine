@@ -735,16 +735,10 @@ impl SurpriseTttMemory {
         self.tenant_adapters.len()
     }
 
-    /// Non-mutating forward deduction + Pre-Oracle Epistemic Surprise `S_pre(x_t)` on the public manifold.
-    pub fn forward_with_surprise(&mut self, k: &[f32], beta: f64) -> TttForwardResult {
-        self.forward_with_surprise_for_namespace(PUBLIC_NAMESPACE, k, beta)
-    }
-
-    /// Namespace-aware forward deduction + Pre-Oracle Epistemic Surprise.
-    /// Isolated tenant namespaces add their private LoRA residual (`scale * B_ns A_ns h`) on top
-    /// of the shared slow backbone without reading or perturbing any other tenant's adapter.
-    pub fn forward_with_surprise_for_namespace(
-        &mut self,
+    /// Pure read-only (`&self`) namespace-aware forward deduction + Pre-Oracle Epistemic Surprise.
+    /// Safe for unlimited concurrent readers under a shared `RwLock::read()` guard.
+    pub fn forward_with_surprise_readonly(
+        &self,
         namespace: &str,
         k: &[f32],
         beta: f64,
@@ -761,11 +755,6 @@ impl SurpriseTttMemory {
                 })
                 .sum();
             let surprise = eval.rec_loss + beta * grad_norm_sq;
-            self.avg_surprise = if self.avg_surprise == 0.0 {
-                surprise
-            } else {
-                0.9 * self.avg_surprise + 0.1 * surprise
-            };
             return TttForwardResult {
                 v_hat: eval.v_hat,
                 k_rec: eval.k_rec,
@@ -801,11 +790,8 @@ impl SurpriseTttMemory {
             let z_norm_sq: f64 = z_rec.iter().map(|&z| z * z).sum();
             let dy_norm_sq: f64 = dy_rec.iter().map(|&d| d * d).sum();
             let scale_sq = scale * scale;
-            // Output-head LoRA gradient norm ||dL/dB_rec||_F^2 = scale^2 * ||dy||^2 * ||z||^2,
-            // strictly monotonic in reconstruction error without ||B_rec|| norm inflation.
             dy_norm_sq * (1.0 + scale_sq * z_norm_sq / rank.max(1) as f64)
         } else {
-            // Untrained tenant falls back to base reconstruction gradient magnitude without mutating base.
             let h_norm_sq: f64 = cache
                 .h
                 .iter()
@@ -819,14 +805,6 @@ impl SurpriseTttMemory {
         };
 
         let surprise = rec_loss + beta * grad_norm_sq;
-        if let Some(adapter) = self.tenant_adapters.get_mut(namespace) {
-            adapter.avg_surprise = if adapter.avg_surprise == 0.0 {
-                surprise
-            } else {
-                0.9 * adapter.avg_surprise + 0.1 * surprise
-            };
-        }
-
         TttForwardResult {
             v_hat: cache.v_hat,
             k_rec: cache.k_rec,
@@ -834,6 +812,42 @@ impl SurpriseTttMemory {
             grad_norm_sq,
             surprise,
         }
+    }
+
+    /// Update rolling EMA surprise telemetry during brief write commit.
+    pub fn record_surprise_ema(&mut self, namespace: &str, surprise: f64) {
+        if namespace == PUBLIC_NAMESPACE {
+            self.avg_surprise = if self.avg_surprise == 0.0 {
+                surprise
+            } else {
+                0.9 * self.avg_surprise + 0.1 * surprise
+            };
+        } else if let Some(adapter) = self.tenant_adapters.get_mut(namespace) {
+            adapter.avg_surprise = if adapter.avg_surprise == 0.0 {
+                surprise
+            } else {
+                0.9 * adapter.avg_surprise + 0.1 * surprise
+            };
+        }
+    }
+
+    /// Non-mutating forward deduction + Pre-Oracle Epistemic Surprise `S_pre(x_t)` on the public manifold.
+    pub fn forward_with_surprise(&mut self, k: &[f32], beta: f64) -> TttForwardResult {
+        self.forward_with_surprise_for_namespace(PUBLIC_NAMESPACE, k, beta)
+    }
+
+    /// Namespace-aware forward deduction + Pre-Oracle Epistemic Surprise.
+    /// Isolated tenant namespaces add their private LoRA residual (`scale * B_ns A_ns h`) on top
+    /// of the shared slow backbone without reading or perturbing any other tenant's adapter.
+    pub fn forward_with_surprise_for_namespace(
+        &mut self,
+        namespace: &str,
+        k: &[f32],
+        beta: f64,
+    ) -> TttForwardResult {
+        let res = self.forward_with_surprise_readonly(namespace, k, beta);
+        self.record_surprise_ema(namespace, res.surprise);
+        res
     }
 
     /// Compute data-driven forget gate `alpha_t in [0, 0.05]`.
@@ -1411,6 +1425,34 @@ impl DomainShardedTttMemory {
         })
     }
 
+    /// Pure read-only (`&self`) namespace-aware forward deduction + epistemic surprise.
+    /// Allows unlimited parallel readers under `RwLock::read()`.
+    pub fn forward_with_surprise_readonly(
+        &self,
+        domain: DomainShardId,
+        namespace: &str,
+        k: &[f32],
+        beta: f64,
+    ) -> TttForwardResult {
+        if let Some(shard) = self.shards.get(&domain) {
+            shard.forward_with_surprise_readonly(namespace, k, beta)
+        } else {
+            let fallback = SurpriseTttMemory::new(
+                self.key_dim,
+                self.val_dim,
+                self.hidden_dim,
+                fnv1a32(domain.as_str()),
+            );
+            fallback.forward_with_surprise_readonly(namespace, k, beta)
+        }
+    }
+
+    /// Record surprise EMA telemetry on the corresponding domain shard during Phase-3 write commit.
+    pub fn record_surprise_ema(&mut self, domain: DomainShardId, namespace: &str, surprise: f64) {
+        self.get_shard_mut(domain)
+            .record_surprise_ema(namespace, surprise);
+    }
+
     /// Evaluate forward deduction and epistemic surprise on a specific domain shard (public namespace).
     pub fn forward_with_surprise(
         &mut self,
@@ -1531,7 +1573,7 @@ mod tests {
     #[test]
     fn analytical_backpropagation_matches_finite_differences() {
         let mut mem = SurpriseTttMemory::new(16, 6, 8, 99);
-        let mut enc = FhrrEncoder::new(8, 7);
+        let enc = FhrrEncoder::new(8, 7);
         let k = enc
             .encode_clauses(&[Clause {
                 role: "act".into(),
@@ -1595,7 +1637,7 @@ mod tests {
 
     #[test]
     fn online_compression_reduces_surprise_and_isolates_shards() {
-        let mut enc = FhrrEncoder::new(256, 42);
+        let enc = FhrrEncoder::new(256, 42);
         let mut sharded = DomainShardedTttMemory::new(512, 32, 64, 101);
 
         let k_seen = enc
@@ -1697,7 +1739,7 @@ mod tests {
 
     #[test]
     fn miras_huber_attentional_bias_resists_adversarial_outlier_poisoning() {
-        let mut enc = FhrrEncoder::new(64, 17);
+        let enc = FhrrEncoder::new(64, 17);
         let k_clean = enc
             .encode_clauses(&[Clause {
                 role: "action".into(),
@@ -1783,7 +1825,7 @@ mod tests {
 
     #[test]
     fn tenant_lora_adapters_guarantee_zero_cross_tenant_weight_interference() {
-        let mut enc = FhrrEncoder::new(128, 73);
+        let enc = FhrrEncoder::new(128, 73);
         let mut mem = SurpriseTttMemory::new(256, 24, 64, 505);
 
         let k_shared = enc

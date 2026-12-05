@@ -2,9 +2,11 @@ import type {
   AlgoV2BenchmarkReport,
   AnalogyDiagnostics,
   BenchmarkReport,
+  ConcurrencyBenchmarkReport,
   EDKVMConfig,
   EDKVMMetrics,
   HardeningBenchmarkReport,
+  HybridSemanticBenchmarkReport,
   PersistAction,
   PersistResponse,
   PrecisionBenchmarkReport,
@@ -148,6 +150,22 @@ export const edkvmApi = {
       '/v1/edkvm/v4-scale-benchmark',
       { method: 'POST' },
       'v4 嵌套记忆/OGP 与 LSH-HNSW/WAL 实测执行失败'
+    );
+  },
+
+  runConcurrencyBenchmark(): Promise<ConcurrencyBenchmarkReport> {
+    return requestJson<ConcurrencyBenchmarkReport>(
+      '/v1/edkvm/concurrency-benchmark',
+      { method: 'POST' },
+      'v5 并发锁解耦实测执行失败'
+    );
+  },
+
+  runHybridSemanticBenchmark(): Promise<HybridSemanticBenchmarkReport> {
+    return requestJson<HybridSemanticBenchmarkReport>(
+      '/v1/edkvm/hybrid-semantic-benchmark',
+      { method: 'POST' },
+      'v6 混合语义编码实测执行失败'
     );
   },
 

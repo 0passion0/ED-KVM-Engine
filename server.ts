@@ -16,16 +16,18 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT ?? 3000);
+const PORT = Number(process.env.EDKVM_GATEWAY_PORT ?? process.env.DEFAULT_APP_PORT ?? 3000);
 const BACKEND_HOST = process.env.EDKVM_BACKEND_HOST ?? '127.0.0.1';
-const BACKEND_PORT = Number(process.env.EDKVM_BACKEND_PORT ?? 8080);
+const BACKEND_PORT = Number(process.env.EDKVM_BACKEND_PORT ?? 18080);
 const BACKEND_ADDR = `${BACKEND_HOST}:${BACKEND_PORT}`;
 const isProduction = process.env.NODE_ENV === 'production';
 
 function spawnRustBackend(): ChildProcess {
   const releaseBinary = path.resolve(__dirname, 'backend/target/release/edkvm-server');
+  const cargoBin = path.join(process.env.HOME ?? '/root', '.cargo/bin');
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    PATH: `${cargoBin}:/usr/local/cargo/bin:${process.env.PATH ?? ''}`,
     EDKVM_BACKEND_ADDR: BACKEND_ADDR,
   };
 
@@ -129,6 +131,7 @@ async function startGateway(): Promise<void> {
 
   const app = express();
   app.get('/healthz', proxyToRustBackend);
+  app.get('/metrics', proxyToRustBackend);
   app.use('/v1', proxyToRustBackend);
 
   if (!isProduction) {

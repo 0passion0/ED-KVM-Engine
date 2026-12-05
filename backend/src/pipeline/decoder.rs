@@ -524,6 +524,36 @@ impl LocalDualTrackDecoder {
         }
     }
 
+    /// Optionally polish a deterministically rendered output via external 1B-3B SLM HTTP endpoint.
+    /// Runs completely lock-free without holding any reference to `LocalDualTrackDecoder`.
+    pub async fn polish_rendered_output(
+        config: &DecoderConfig,
+        slm: &Arc<dyn SlmRendererPort>,
+        query_text: &str,
+        has_skeleton: bool,
+        mut out: RenderedOutput,
+    ) -> RenderedOutput {
+        if has_skeleton
+            && config.mode == DecoderMode::LocalSlm
+            && !config.local_slm_base_url.trim().is_empty()
+        {
+            let slots_json = serde_json::to_string(&out.slots).unwrap_or_else(|_| "{}".into());
+            if let Some(polished) = slm
+                .polish(
+                    &config.local_slm_base_url,
+                    &config.local_slm_model,
+                    query_text,
+                    &out.text,
+                    &slots_json,
+                )
+                .await
+            {
+                out.text = polished;
+            }
+        }
+        out
+    }
+
     /// Render output and optionally polish prose via an external local 1B-3B SLM HTTP endpoint.
     pub async fn render(
         &self,
@@ -534,32 +564,21 @@ impl LocalDualTrackDecoder {
         repaired_slot_overrides: Option<&BTreeMap<String, SlotValue>>,
         slm: &Arc<dyn SlmRendererPort>,
     ) -> RenderedOutput {
-        let mut out = self.render_deterministic(
+        let out = self.render_deterministic(
             graph,
             sem,
             primary_skeleton,
             patched_text,
             repaired_slot_overrides,
         );
-        if primary_skeleton.is_some()
-            && self.config.mode == DecoderMode::LocalSlm
-            && !self.config.local_slm_base_url.trim().is_empty()
-        {
-            let slots_json = serde_json::to_string(&out.slots).unwrap_or_else(|_| "{}".into());
-            if let Some(polished) = slm
-                .polish(
-                    &self.config.local_slm_base_url,
-                    &self.config.local_slm_model,
-                    &graph.query_text,
-                    &out.text,
-                    &slots_json,
-                )
-                .await
-            {
-                out.text = polished;
-            }
-        }
-        out
+        Self::polish_rendered_output(
+            &self.config,
+            slm,
+            &graph.query_text,
+            primary_skeleton.is_some(),
+            out,
+        )
+        .await
     }
 
     /// Clear all stored skeletons and rebuild an empty Ring-LSH + HNSW index.
