@@ -47,6 +47,8 @@ impl AppState {
             Arc::clone(&oracle),
             slm.clone(),
         ));
+        let _cluster_sync =
+            shared_gateway.spawn_cluster_sync_loop(std::time::Duration::from_secs(1));
 
         let engine = Arc::new(RwLock::new(EdkvmEngine::new(
             config,

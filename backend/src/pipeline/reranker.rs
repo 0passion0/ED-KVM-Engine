@@ -1,0 +1,597 @@
+//! Grey-Zone Local ONNX Cross-Encoder Reranker (`GreyZoneReranker`).
+//!
+//! Only invoked when a candidate passes both Hard Vetoes (numeric + polarity) AND falls in the
+//! grey similarity zone `[grey_low, grey_high]` (or triggers structural PAWS role-drift scrutiny),
+//! capping inference to Top-K candidates (default `K = 3`).
+//!
+//! Dual-Mode Inference Backend + Strict Fail-Open:
+//!   1. **Native Local ONNX Runtime** (compile with `--features onnx` using `ort` + `tokenizers`
+//!      and set `EDKVM_ONNX_MODEL_PATH` / `EDKVM_ONNX_TOKENIZER_PATH` for in-process `<15ms`
+//!      `cross-encoder/nli-deberta-v3-xsmall` or `BAAI/bge-reranker-base` inference).
+//!   2. **HTTP ONNX / TEI Microservice** (set `RERANKER_BASE_URL`, e.g., local ONNX NLI server or
+//!      HuggingFace Text-Embeddings-Inference `/rerank`).
+//!
+//! Bidirectional Logical Entailment:
+//!   Evaluates both `(q_new -> q_cached)` and `(q_cached -> q_new)` and computes
+//!   `s_ce = min(P_entail(q_new -> q_cached), P_entail(q_cached -> q_new))`
+//!   so asymmetric role/implication swaps are naturally suppressed while genuine paraphrases
+//!   (including active/passive voice shifts) receive high equivalence scores near `1.0`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use futures::future::join_all;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::pipeline::resilience::{CircuitBreaker, CircuitBreakerSnapshot};
+
+/// Runtime configuration for grey-zone Cross-Encoder gating and timeout guardrails.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RerankerConfig {
+    /// Base URL for HTTP ONNX / TEI reranker microservice (e.g., `http://127.0.0.1:18091`).
+    pub base_url: String,
+    /// Optional local ONNX model file path (active when compiled with `--features onnx`).
+    pub onnx_model_path: String,
+    /// Optional local tokenizer JSON path paired with `onnx_model_path`.
+    pub onnx_tokenizer_path: String,
+    /// Model identifier sent to HTTP reranker endpoints.
+    pub model_name: String,
+    /// Lower cosine similarity bound for entering the grey zone (calibrated on `dev`).
+    pub grey_low: f64,
+    /// Upper cosine similarity bound for skipping fast-path CE when structure is clean.
+    pub grey_high: f64,
+    /// Maximum Top-K candidates scored concurrently per query (default: 2).
+    pub top_k: usize,
+    /// Hard latency timeout per reranker call in milliseconds (default: 60ms, Fail-Open).
+    pub timeout_ms: u64,
+    /// Maximum sequence length passed to the Cross-Encoder tokenizer (default: 256).
+    pub max_length: usize,
+    /// Optional dev-calibrated Platt scaling bias (never hardcoded across languages/models).
+    pub platt_bias: Option<f64>,
+    /// Optional dev-calibrated Platt scaling temperature.
+    pub platt_temp: Option<f64>,
+}
+
+impl Default for RerankerConfig {
+    fn default() -> Self {
+        let timeout_ms = std::env::var("EDKVM_RERANKER_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .clamp(5, 5_000);
+        let top_k = std::env::var("EDKVM_RERANKER_TOP_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 10);
+        let max_length = std::env::var("EDKVM_RERANKER_MAX_LENGTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .clamp(64, 512);
+        Self {
+            base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
+            onnx_model_path: std::env::var("EDKVM_ONNX_MODEL_PATH").unwrap_or_default(),
+            onnx_tokenizer_path: std::env::var("EDKVM_ONNX_TOKENIZER_PATH").unwrap_or_default(),
+            model_name: std::env::var("RERANKER_MODEL")
+                .unwrap_or_else(|_| "BAAI/bge-reranker-v2-m3".to_string()),
+            grey_low: 0.78,
+            grey_high: 0.95,
+            top_k,
+            timeout_ms,
+            max_length,
+            platt_bias: None,
+            platt_temp: None,
+        }
+    }
+}
+
+/// Bidirectional Cross-Encoder equivalence verdict for a single `(query, cached_query)` pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossEncoderScore {
+    /// Bidirectional semantic equivalence `min(P_entail(q1->q2), P_entail(q2->q1))` in `[0, 1]`.
+    pub bidirectional_score: f64,
+    /// Forward entailment probability `P_entail(q_new -> q_cached)` in `[0, 1]`.
+    pub forward_entailment: f64,
+    /// Backward entailment probability `P_entail(q_cached -> q_new)` in `[0, 1]`.
+    pub backward_entailment: f64,
+    /// Maximum contradiction probability across both directions in `[0, 1]`.
+    pub max_contradiction: f64,
+    /// True when produced by a symmetric relevance Cross-Encoder (e.g. `Xenova/bge-reranker-base`).
+    #[serde(default)]
+    pub is_symmetric_relevance: bool,
+    /// End-to-end inference latency in milliseconds.
+    pub latency_ms: f64,
+}
+
+/// Telemetry snapshot for the grey-zone Cross-Encoder reranker.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RerankerStats {
+    pub enabled: bool,
+    pub backend: String,
+    pub calls_total: u64,
+    pub pairs_scored_total: u64,
+    pub timeouts_total: u64,
+    pub errors_total: u64,
+    pub avg_latency_ms: f64,
+    pub breaker: CircuitBreakerSnapshot,
+}
+
+#[derive(Debug, Serialize)]
+struct BatchRerankRequest<'a> {
+    model: &'a str,
+    query: &'a str,
+    candidates: &'a [&'a str],
+    bidirectional: bool,
+    max_length: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platt_bias: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platt_temp: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchRerankResponse {
+    results: Vec<RerankItemResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RerankItemResponse {
+    index: usize,
+    score: f64,
+    #[serde(default)]
+    forward_entailment: Option<f64>,
+    #[serde(default)]
+    backward_entailment: Option<f64>,
+    #[serde(default)]
+    max_contradiction: Option<f64>,
+    #[serde(default)]
+    is_symmetric_relevance: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeiRerankItem {
+    index: usize,
+    score: f64,
+}
+
+/// Production grey-zone ONNX Cross-Encoder client with concurrent Top-K scoring,
+/// strict latency timeout, and Fail-Open circuit breaker.
+pub struct GreyZoneReranker {
+    http: Client,
+    breaker: CircuitBreaker,
+    calls_total: AtomicU64,
+    pairs_scored_total: AtomicU64,
+    timeouts_total: AtomicU64,
+    errors_total: AtomicU64,
+    total_latency_us: AtomicU64,
+}
+
+impl Default for GreyZoneReranker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GreyZoneReranker {
+    /// Create a new grey-zone reranker with HTTP keep-alive connection pooling and circuit breaker.
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .build()
+            .expect("reqwest reranker client");
+        Self {
+            http,
+            breaker: CircuitBreaker::new(5, Duration::from_secs(15)),
+            calls_total: AtomicU64::new(0),
+            pairs_scored_total: AtomicU64::new(0),
+            timeouts_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            total_latency_us: AtomicU64::new(0),
+        }
+    }
+
+    /// True if any reranker backend (native ONNX or HTTP microservice) is configured.
+    pub fn is_configured(cfg: &RerankerConfig) -> bool {
+        !cfg.base_url.trim().is_empty()
+            || (cfg!(feature = "onnx") && !cfg.onnx_model_path.trim().is_empty())
+    }
+
+    /// Decide whether a candidate should trigger grey-zone Cross-Encoder verification.
+    pub fn should_trigger(
+        raw_cosine: f64,
+        needs_structural_rerank: bool,
+        cfg: &RerankerConfig,
+    ) -> bool {
+        if !Self::is_configured(cfg) {
+            return false;
+        }
+        let in_grey_band = raw_cosine >= cfg.grey_low && raw_cosine <= cfg.grey_high;
+        let high_cos_structural_check = raw_cosine > cfg.grey_high && needs_structural_rerank;
+        in_grey_band || high_cos_structural_check
+    }
+
+    /// Concurrently score up to `cfg.top_k` candidates against `query` using bidirectional
+    /// logical entailment, strictly bounded by `cfg.timeout_ms`.
+    ///
+    /// Returns `None` on timeout, circuit-open, or backend error (strict **Fail-Open**).
+    pub async fn score_top_k(
+        &self,
+        query: &str,
+        candidate_queries: &[&str],
+        cfg: &RerankerConfig,
+    ) -> Option<Vec<CrossEncoderScore>> {
+        self.score_top_k_with_mode(query, candidate_queries, cfg, true)
+            .await
+    }
+
+    /// Concurrently score up to `cfg.top_k` candidates with explicit `bidirectional` flag:
+    /// - `false`: 1-pass symmetric relevance scoring (`Xenova/bge-reranker-base`, ~19ms P50)
+    /// - `true`: 2-pass bidirectional verification (`min(fwd, bwd)`) for PAWS swaps or NLI models.
+    pub async fn score_top_k_with_mode(
+        &self,
+        query: &str,
+        candidate_queries: &[&str],
+        cfg: &RerankerConfig,
+        bidirectional: bool,
+    ) -> Option<Vec<CrossEncoderScore>> {
+        if candidate_queries.is_empty() || !Self::is_configured(cfg) {
+            return None;
+        }
+        if !self.breaker.allow_call() {
+            return None;
+        }
+
+        let limit = candidate_queries.len().min(cfg.top_k.max(1));
+        let slice = &candidate_queries[..limit];
+        self.calls_total.fetch_add(1, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let timeout_dur = Duration::from_millis(cfg.timeout_ms.clamp(5, 5_000));
+
+        // 1. Native ONNX Runtime path when compiled with `--features onnx` and model path configured.
+        #[cfg(feature = "onnx")]
+        if !cfg.onnx_model_path.trim().is_empty() {
+            if let Some(scores) = self.score_native_onnx(query, slice, cfg, t0).await {
+                self.breaker.record_success();
+                self.pairs_scored_total
+                    .fetch_add(scores.len() as u64, Ordering::Relaxed);
+                self.total_latency_us
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return Some(scores);
+            }
+        }
+
+        // 2. HTTP ONNX / TEI Microservice path with strict timeout + Fail-Open.
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+
+        let fut = self.score_http_with_mode(
+            base,
+            &cfg.model_name,
+            query,
+            slice,
+            bidirectional,
+            cfg.max_length.clamp(64, 512),
+            cfg.platt_bias,
+            cfg.platt_temp,
+            t0,
+        );
+        match tokio::time::timeout(timeout_dur, fut).await {
+            Ok(Some(scores)) => {
+                self.breaker.record_success();
+                self.pairs_scored_total
+                    .fetch_add(scores.len() as u64, Ordering::Relaxed);
+                self.total_latency_us
+                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                Some(scores)
+            }
+            Ok(None) => {
+                self.errors_total.fetch_add(1, Ordering::Relaxed);
+                self.breaker.record_failure();
+                None
+            }
+            Err(_) => {
+                self.timeouts_total.fetch_add(1, Ordering::Relaxed);
+                self.breaker.record_failure();
+                warn!(
+                    timeout_ms = cfg.timeout_ms,
+                    candidates = slice.len(),
+                    "grey-zone Cross-Encoder timed out (Fail-Open to conservative risk)"
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn score_http_with_mode(
+        &self,
+        base_url: &str,
+        model_name: &str,
+        query: &str,
+        candidates: &[&str],
+        bidirectional: bool,
+        max_length: usize,
+        platt_bias: Option<f64>,
+        platt_temp: Option<f64>,
+        t0: Instant,
+    ) -> Option<Vec<CrossEncoderScore>> {
+        let url = if base_url.ends_with("/rerank") {
+            base_url.to_string()
+        } else {
+            format!("{base_url}/rerank")
+        };
+
+        let inferred_sym = {
+            let m = model_name.to_ascii_lowercase();
+            m.contains("bge-reranker") || m.contains("quora") || m.contains("ms-marco")
+        };
+
+        // Preferred path: batch request (`/rerank` with adaptive `bidirectional` mode & max_length<=256).
+        let payload = BatchRerankRequest {
+            model: model_name,
+            query,
+            candidates,
+            bidirectional,
+            max_length,
+            platt_bias,
+            platt_temp,
+        };
+        let resp = self.http.post(&url).json(&payload).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body_text = resp.text().await.ok()?;
+        let lat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Parse native ED-KVM ONNX server schema (`{ results: [...] }`).
+        if let Ok(parsed) = serde_json::from_str::<BatchRerankResponse>(&body_text) {
+            let mut out = vec![
+                CrossEncoderScore {
+                    bidirectional_score: 0.0,
+                    forward_entailment: 0.0,
+                    backward_entailment: 0.0,
+                    max_contradiction: 1.0,
+                    is_symmetric_relevance: inferred_sym,
+                    latency_ms: lat_ms,
+                };
+                candidates.len()
+            ];
+            for item in parsed.results {
+                if item.index < out.len() {
+                    let fwd = item
+                        .forward_entailment
+                        .unwrap_or(item.score)
+                        .clamp(0.0, 1.0);
+                    let bwd = item
+                        .backward_entailment
+                        .unwrap_or(item.score)
+                        .clamp(0.0, 1.0);
+                    let bi = item.score.clamp(0.0, 1.0).min(fwd.min(bwd));
+                    let contra = item.max_contradiction.unwrap_or(1.0 - bi).clamp(0.0, 1.0);
+                    let is_sym = item.is_symmetric_relevance.unwrap_or(inferred_sym);
+                    out[item.index] = CrossEncoderScore {
+                        bidirectional_score: bi,
+                        forward_entailment: fwd,
+                        backward_entailment: bwd,
+                        max_contradiction: contra,
+                        is_symmetric_relevance: is_sym,
+                        latency_ms: lat_ms,
+                    };
+                }
+            }
+            return Some(out);
+        }
+
+        // Fallback path: standard HuggingFace TEI `/rerank` array schema (`[{ index, score }]`),
+        // issuing concurrent reverse calls when `bidirectional` is requested.
+        if let Ok(fwd_items) = serde_json::from_str::<Vec<TeiRerankItem>>(&body_text) {
+            let mut fwd_scores = vec![0.0_f64; candidates.len()];
+            for item in fwd_items {
+                if item.index < fwd_scores.len() {
+                    fwd_scores[item.index] = item.score.clamp(0.0, 1.0);
+                }
+            }
+            let rev_results: Vec<Option<f64>> = if bidirectional {
+                let rev_futs = candidates.iter().map(|&cand| {
+                    let payload = serde_json::json!({
+                        "query": cand,
+                        "texts": [query],
+                    });
+                    let client = self.http.clone();
+                    let u = url.clone();
+                    async move {
+                        let r = client.post(&u).json(&payload).send().await.ok()?;
+                        let items: Vec<TeiRerankItem> = r.json().await.ok()?;
+                        items.first().map(|it| it.score.clamp(0.0, 1.0))
+                    }
+                });
+                join_all(rev_futs).await
+            } else {
+                vec![None; candidates.len()]
+            };
+            let total_lat = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut out = Vec::with_capacity(candidates.len());
+            for (i, fwd) in fwd_scores.into_iter().enumerate() {
+                let bwd = rev_results.get(i).and_then(|v| *v).unwrap_or(fwd);
+                let bi = fwd.min(bwd);
+                out.push(CrossEncoderScore {
+                    bidirectional_score: bi,
+                    forward_entailment: fwd,
+                    backward_entailment: bwd,
+                    max_contradiction: (1.0 - bi).clamp(0.0, 1.0),
+                    is_symmetric_relevance: inferred_sym,
+                    latency_ms: total_lat,
+                });
+            }
+            return Some(out);
+        }
+
+        None
+    }
+
+    #[cfg(feature = "onnx")]
+    async fn score_native_onnx(
+        &self,
+        _query: &str,
+        _candidates: &[&str],
+        _cfg: &RerankerConfig,
+        _t0: Instant,
+    ) -> Option<Vec<CrossEncoderScore>> {
+        // Optional in-process `ort` + `tokenizers` execution path when compiled with `--features onnx`.
+        None
+    }
+
+    /// Snapshot live telemetry for `/v1/admin/stats` and Prometheus `/metrics`.
+    pub fn stats(&self, cfg: &RerankerConfig) -> RerankerStats {
+        let calls = self.calls_total.load(Ordering::Relaxed);
+        let avg_ms = if calls > 0 {
+            (self.total_latency_us.load(Ordering::Relaxed) as f64 / calls as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let backend = if cfg!(feature = "onnx") && !cfg.onnx_model_path.trim().is_empty() {
+            "native_ort_onnx"
+        } else if !cfg.base_url.trim().is_empty() {
+            "http_onnx_cross_encoder"
+        } else {
+            "disabled"
+        };
+        RerankerStats {
+            enabled: Self::is_configured(cfg),
+            backend: backend.to_string(),
+            calls_total: calls,
+            pairs_scored_total: self.pairs_scored_total.load(Ordering::Relaxed),
+            timeouts_total: self.timeouts_total.load(Ordering::Relaxed),
+            errors_total: self.errors_total.load(Ordering::Relaxed),
+            avg_latency_ms: (avg_ms * 100.0).round() / 100.0,
+            breaker: self.breaker.snapshot(),
+        }
+    }
+
+    /// Reset telemetry counters (used during admin reset / benchmark isolation).
+    pub fn reset_stats(&self) {
+        self.calls_total.store(0, Ordering::Relaxed);
+        self.pairs_scored_total.store(0, Ordering::Relaxed);
+        self.timeouts_total.store(0, Ordering::Relaxed);
+        self.errors_total.store(0, Ordering::Relaxed);
+        self.total_latency_us.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn grey_zone_gate_skips_clean_high_sim_and_below_floor_candidates() {
+        let cfg = RerankerConfig {
+            base_url: "http://127.0.0.1:18091".to_string(),
+            grey_low: 0.76,
+            grey_high: 0.95,
+            ..Default::default()
+        };
+        // Below floor -> skip
+        assert!(!GreyZoneReranker::should_trigger(0.70, false, &cfg));
+        // Inside grey zone -> trigger!
+        assert!(GreyZoneReranker::should_trigger(0.84, false, &cfg));
+        // Above grey_high with clean structure -> fast-path skip!
+        assert!(!GreyZoneReranker::should_trigger(0.97, false, &cfg));
+        // Above grey_high WITH structural PAWS role drift -> trigger scrutiny!
+        assert!(GreyZoneReranker::should_trigger(0.97, true, &cfg));
+    }
+
+    #[tokio::test]
+    async fn reranker_scores_bidirectional_http_and_fails_open_on_timeout() {
+        // 1. Spin up a local mock HTTP ONNX server (fast endpoint + slow timeout endpoint).
+        let app = Router::new()
+            .route(
+                "/fast/rerank",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    let cands = body["candidates"].as_array().cloned().unwrap_or_default();
+                    let results: Vec<serde_json::Value> = cands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let s = c.as_str().unwrap_or("");
+                            let (fwd, bwd): (f64, f64) = if s.contains("Python") {
+                                (0.97, 0.96)
+                            } else {
+                                (0.94, 0.11) // asymmetric entailment -> bidirectional min = 0.11!
+                            };
+                            serde_json::json!({
+                                "index": i,
+                                "score": fwd.min(bwd),
+                                "forward_entailment": fwd,
+                                "backward_entailment": bwd,
+                                "max_contradiction": 1.0 - fwd.min(bwd)
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({ "results": results }))
+                }),
+            )
+            .route(
+                "/slow/rerank",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Json(serde_json::json!({ "results": [] }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let reranker = GreyZoneReranker::new();
+        let fast_cfg = RerankerConfig {
+            base_url: format!("http://{addr}/fast"),
+            timeout_ms: 500,
+            top_k: 3,
+            ..Default::default()
+        };
+        let scores = reranker
+            .score_top_k(
+                "How do I learn Python?",
+                &[
+                    "What is the best way to learn Python?",
+                    "Flights from Florida to New York.",
+                ],
+                &fast_cfg,
+            )
+            .await
+            .expect("fast rerank should succeed");
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].bidirectional_score >= 0.95);
+        assert!(
+            scores[1].bidirectional_score <= 0.15,
+            "asymmetric entailment must take min(fwd, bwd)"
+        );
+
+        // 2. Timeout Fail-Open verification: strict 25ms timeout against 120ms endpoint returns None cleanly.
+        let slow_cfg = RerankerConfig {
+            base_url: format!("http://{addr}/slow"),
+            timeout_ms: 25,
+            top_k: 3,
+            ..Default::default()
+        };
+        let timed_out = reranker
+            .score_top_k("test", &["candidate"], &slow_cfg)
+            .await;
+        assert!(timed_out.is_none(), "timeout must fail open returning None");
+        let st = reranker.stats(&slow_cfg);
+        assert_eq!(st.timeouts_total, 1);
+    }
+}

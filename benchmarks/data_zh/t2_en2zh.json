@@ -1,0 +1,839 @@
+{
+  "name": "t2_en2zh",
+  "source": {
+    "dataset": "C-MTEB/T2Reranking_en2zh",
+    "config": "default",
+    "split": "dev",
+    "lodo_blind_only": false
+  },
+  "dev": [
+    {
+      "id": "t2_en2zh_pos_0",
+      "dataset": "t2_en2zh",
+      "sentence1": "What if the beehive is wrong with the mail code?",
+      "sentence2": "【重新获取取件码】 1、首先来到丰巢快递柜前,点击屏幕上的【取快递】; 2、然后选择取件码取件; 3、在输入取件码的右下方,有一个【忘记取件码】,点击; 4、然后输入快递使用的手机号码,点击“获取验证码”,验证码输入后,点击【下一步】; 5、可以看到当前柜机中存放的快递信息,点击右上角的【取件】,将快递取出即可。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_0",
+      "dataset": "t2_en2zh",
+      "sentence1": "What if the beehive is wrong with the mail code?",
+      "sentence2": "找寄件人改号码",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_12",
+      "dataset": "t2_en2zh",
+      "sentence1": "It no longer is light.",
+      "sentence2": "监控系统组成主要包括,控制部前端部分:摄像机,镜头,红外灯,云台,智能球形摄像机,支架等。传输部分:视频线,电源线,控制线等。视频分配器,监视器,显示器,大屏幕拼接电视墙,硬盘录像机,矩阵主机等。 解决方法: 1、如果确定线路、接头、摄像机和摄像头正常的话,那就是录像机的系统设置错误导致的。 2、首先在显示屏桌面上右键",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_12",
+      "dataset": "t2_en2zh",
+      "sentence1": "It no longer is light.",
+      "sentence2": "地址:广东省东莞市长安镇夏厦岗工业区复兴路9号B栋三楼",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_14",
+      "dataset": "t2_en2zh",
+      "sentence1": "How to be loved at the long balloon.",
+      "sentence2": "想必有很多的朋友们都不是特别的清楚吧,那么今天我就为大家详细介绍一下吧,以上意见仅供参考,不足之处请留言。 第一步,我们要准备好五颜六色的气球,接着是打气筒,或者就采用心形的气球就可以,一吹即可成型。 气球都准备好,选择好自己喜欢的颜色,准备好,大家记住一点,咱们吹长气球的时候一定要留个长尾巴。 然后会发现两个气球尾部",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_14",
+      "dataset": "t2_en2zh",
+      "sentence1": "How to be loved at the long balloon.",
+      "sentence2": "如果大家想要用西瓜皮拉花,首先要把一片西瓜的果皮和果肉分离,然后去掉西瓜皮中的白色部分并打上自己想要的花刀,最后用牙签固定好就可以了。接下来小编给大家详细讲解一下。 首先将一张长方形折纸沿中线对折,然后把两个底角沿中线折成三角形,接着把折成的三角形向内侧折,然后把两个底角沿中线对折,接着把顶角往下折叠,最后做出飞机的两",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_19",
+      "dataset": "t2_en2zh",
+      "sentence1": "What is the fourth great powering of Asia?",
+      "sentence2": "1:轩辕剑;黄金色之千年古剑,传说是天界诸神赐予轩辕皇帝击败蚩尤之旷世神剑,内蕴无穷之力,为斩妖除魔的神剑。 2:盘古斧;天地混沌之初,盘古由睡梦中醒来,见天地晦暗,遂拿一巨大之斧劈开天与地,自此才有我们之世界。此斧拥有分天开地、穿梭太虚之力。威力不下轩辕剑。 3:炼妖壶;古称九黎壶,乃上古异宝之一,拥有不可思议的力量",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_19",
+      "dataset": "t2_en2zh",
+      "sentence1": "What is the fourth great powering of Asia?",
+      "sentence2": "八尺琼勾玉(日语:八尺琼勾玉/やさかにのまがたま):又称“八阪琼曲玉”,一颗尖辣椒形状的玉坠,“三神器”之二。现在被很多日本人认为供奉于东京的皇居,是三神器中唯一可能存在有实物的,但没有实证。三神器都在日本“记纪神话”里和天照大神有关故事的部分中被提及。名称中的“八咫”与“八尺”原先只是在形容这两者的尺寸相当大,后来就",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_21",
+      "dataset": "t2_en2zh",
+      "sentence1": "Overview of the girls'section of student associations",
+      "sentence2": "学生会女生部是学生会为了活跃校园学习生活氛围,提高女同学们的综合素质和艺术修养而设置的工作部门。 主要任务是: 1、协助学校举办丰富多彩的适应女生特点的校园文化活动。 2、协助学校大型活动的礼仪工作。 3、协助学校举办适应女生特点的比赛活动 4、协助学校举办解决女生关心的切身问题的学习交流活动。 5、协助有关部门、教师",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_21",
+      "dataset": "t2_en2zh",
+      "sentence1": "Overview of the girls'section of student associations",
+      "sentence2": "1、负责学 校女生事宜工 作:2、做好 女生的思想政 治工作,了解 掌握和反映女 生 的 有 关 特 殊 情 况 。 3 、 立 足 女 生 特 点 , 开 展 各 种 活 动 , 发 挥 女 生 的 积 极 作 湍 箍 婴 灼 踏 欣 评 捅 描 揽 利 杜 甄 天 匠 淬 嘘 李 供 漫 症 春 忍 央 瓶 鞋 酵",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_28",
+      "dataset": "t2_en2zh",
+      "sentence1": "China's RTD DV cards",
+      "sentence2": "继国产处理器获得突破之后,国产GPU/显卡也取得了重大进展。 媒体报道称,我国科研人员基于完全自主知识产权的国产3D图形处理器芯片“凌久芯”,已成功研发5款显卡,包括MXM、OpenVPX、XMC、FMC、CPEX等规格。 据悉,这五款显卡支持主流国产处理器和国产操作系统,完全自主可控,可以满足国产电子平台对2D/3D",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_28",
+      "dataset": "t2_en2zh",
+      "sentence1": "China's RTD DV cards",
+      "sentence2": "因为中国不需要100%纯原创的操作系统 以及Linus是芬兰人,开源软件属于全人类,不属于包括美国在内的任何一个国家",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_32",
+      "dataset": "t2_en2zh",
+      "sentence1": "- A sewup of shirts.",
+      "sentence2": "小编教你如何做有飘带的衬衣 1.首先吧两根衬衫飘带上下重叠,系出交叉的状态。 2.把上面的飘带从压在下边的飘带绕过去,然后从两条飘带中间抽出拉紧打结; 3.将下面的带子折叠成蝴蝶结的一边S型,顺着带子的方向放置在右边; 4.再用上面的带子从蝴蝶结的上方向下方绕; 5.上面的带子绕过右边的蝴蝶结后,折叠成另一边蝴蝶结; ",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_32",
+      "dataset": "t2_en2zh",
+      "sentence1": "- A sewup of shirts.",
+      "sentence2": "搜索 女士飘带领衬衣的裁剪方法 接下来播放",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_35",
+      "dataset": "t2_en2zh",
+      "sentence1": "A grandsteric class of fame!",
+      "sentence2": "后期称号多,分分钟名声500。所以本文主要介绍前期赚名声的方法。 提高名声方法 1.属性100然后给称号,6个基本属性就60了,茶酒毒什么的很容易100。 内功貌似没称号,不过这不是重点,重点是练到100,基本都有名声加。 2.闲逛的事件,不要总选袖手旁观,能打就打,虚真打法王之类的事件能帮的就帮。这个也是主要来源。 ",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_35",
+      "dataset": "t2_en2zh",
+      "sentence1": "A grandsteric class of fame!",
+      "sentence2": "查看:1390|回复:0 积分人气评议 顶顶顶顶顶顶顶顶 , Processed in 0.229030 second(s), 16 queries , Gzip On, Memcache On.",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_38",
+      "dataset": "t2_en2zh",
+      "sentence1": "And what's with your wildly, wetly-",
+      "sentence2": "说明:引用此文请注明出处,并务请保留后面的有效链接地址,谢谢! wide与widely用法的三点区别 本站特约作者陈仁祯 两者均可用作副词,区别如下: 区别1wide用作副词主要表示“张大”“睁大”到最大程度,侧重指物体从一边到另一边的距离(联系其形容词用法),通常与wide, apart等连用。如: Open you",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_38",
+      "dataset": "t2_en2zh",
+      "sentence1": "And what's with your wildly, wetly-",
+      "sentence2": "前面,例如:be widely thought. 被广泛认为。",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_39",
+      "dataset": "t2_en2zh",
+      "sentence1": "It's a t-shaped picture.",
+      "sentence2": "《马王堆一号汉墓T型帛画》画面的内容可分上、中、下三部分,分别代表天上、人间和地下。整个帛画画面和协自然,色彩浓烈多彩,富丽华贵,庄重典雅。 形象 该幅画作中的人物形象仍如战国帛画,取侧面像,平面排列,主要注意于情态的表达。其人物的造型以写实为基础,略带夸张,充分体现出楚汉文化的神秘色彩。以线为主的“白描”式的造型手段",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_39",
+      "dataset": "t2_en2zh",
+      "sentence1": "It's a t-shaped picture.",
+      "sentence2": "老妪应是死者生前的形象。老妪发上所饰带白珠的长簪,是汉代贵族妇女特有的一种首饰。老妪和侍女所穿曲裾长袍,形制与墓内所出实物一致,为当时贵族妇女服装的特点。三个侍女的长袍分别为黄、红、白色。跪迎的两个男人的长袍则为红色和青色。这些人物的脚下,有白色的平台,平台的侧面饰以勾连雷纹。平台之下,斜置一个划分成十六个的方板,板的",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_45",
+      "dataset": "t2_en2zh",
+      "sentence1": "You know if Bouncer is bronze?",
+      "sentence2": "第一代产品将于2010年退出市场,第二代产品将成为低端产品,第三代产品和部分第二代产品将成为中端产品。2011年至2015年,智能电网将在输电、变电、配电、通信等七大方面进入全面建设阶段,在智能电网建设方面的投资总额将接近2万亿元。2011年初,国务院决定实施新一轮农村电网改造升级工程。新一轮的农村电网改造工程将给低压",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_45",
+      "dataset": "t2_en2zh",
+      "sentence1": "You know if Bouncer is bronze?",
+      "sentence2": "两者不同的是两者原理,是空气开关和漏电开关的区别之一,也是唯一的不同点之外,两者还在保护作用方面也是不一样的。空气开关一般长期用于防止电路承载过重,为防止人体触电,只是起着保险丝的作用;而漏电开关则是防止人体触电和漏电,在电路承载过重方面并不会起太大的作用。因为其两者的工作原理不同,导致的安全保护方面也是不一样的,所以",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_46",
+      "dataset": "t2_en2zh",
+      "sentence1": "The lowest volume of cigarette oil.",
+      "sentence2": "焦油量:1mg,烟碱量0.2mg,一氧化碳量:3mg,类型:烤烟型。这款烟抽起来细腻优雅,余香甘甜,使人心情舒畅。 南京(梦都尊喜) 售价为20元一包。焦油量:3mg,烟碱量0.3mg,一氧化碳量:2mg,类型:烤烟型。这是一款细支烟适合喜欢抽淡烟的朋友,抽完过后口腔里没什么烟味。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_46",
+      "dataset": "t2_en2zh",
+      "sentence1": "The lowest volume of cigarette oil.",
+      "sentence2": "喜欢抽烟的人应该都知道香烟的烟碱含量越低那么对身体的危害就要小一些,但劲道也会小,很多刚开始抽烟的朋友都比较适合抽欢劲道小的香烟。下面中国香烟网小编就给大家介绍几款烟碱量比较低的香烟,希望大家能够喜欢。 烟碱量最低的烟 中南海1mg 售价为18元一包。焦油量:1mg,烟碱量0.1mg,一氧化碳量:1mg,类型:混合型。",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_51",
+      "dataset": "t2_en2zh",
+      "sentence1": "There's a guy with lots of shaken, soft eyes.",
+      "sentence2": "文章从内容分发、内容生产、社区氛围和变现途径4个方面对短视频产品快手、抖音和微视进行了对比分析,探究了决定抖音和快手差距持续拉大的背后因素。 短视频作为时下最流行的内容形态,短短两三年的时间,它的行业渗透率就超过了70%,完成了前期的流量积累,打通了商业化变现之路。 自2018年8月开始,短短一年的时间,快手和抖音的月",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_51",
+      "dataset": "t2_en2zh",
+      "sentence1": "There's a guy with lots of shaken, soft eyes.",
+      "sentence2": "话说昨晚凌晨又刷了一个小时的抖音,里面各种小姐姐,小剪辑,小创意看的我目不转睛,直到眼睛告诉我:“你TMD不能再看了,再看老子要瞎了!”这才收手。 不光是抖音,我还去隔壁微视看了下。 把二者稍作对比后深深的为微视感到担忧。这是搞不过呀,搞不过呀。 搞不过呀搞不过!!! 首先名字就不照呀! 微视相较与抖音,差的简直不只五",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_53",
+      "dataset": "t2_en2zh",
+      "sentence1": "And with the effects and the effects of the Drake.",
+      "sentence2": "谢谢邀请,杜仲要煮着里面的成分才会出来。另外单独的一味杜仲可能补肾效果不理想。最好是综合评估辨证用药才好,切不可自己给自己诊断为肾虚,自己滥用补肾药,可能适得其反",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_pos_57",
+      "dataset": "t2_en2zh",
+      "sentence1": "How good is the floating wetlands in St Eunsky?",
+      "sentence2": "1.浮田型浮动湿地简介 浮田型高分子纤维浮动湿地,是一种可以用于湖泊、水库等风浪大的水体以及北方寒冷地区的生态浮岛,一般称为漂浮湿地、浮动湿地或者浮田型浮岛,主要材质是高分子纤维材料。 浮田型浮动湿地参数要求如下: 适用范围:风浪大的湖泊、水库、河道以及北方寒冷等地区。 主要材质:高分子纤维、植物纤维、不锈钢骨架。 使",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_57",
+      "dataset": "t2_en2zh",
+      "sentence1": "How good is the floating wetlands in St Eunsky?",
+      "sentence2": "021-6818 8219 地址: 邮箱: 人工湖浮岛(浮田型漂浮湿地)满足陆生、水生植物及生物多样性需求,构建植物与微生物共生体系对水质进行净化,具有抑藻和供氧作用,经一段时间的演变,变成鸟类的天堂,最终将成为水上的“漂浮湿地”,解决了人工湖存在的主要污染问题,而被应用在人工湖治理中,净化水质的同时,美化环境,改善生",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_58",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is it okay?",
+      "sentence2": "\" 玻璃茶水杯大华、三光云彩、乐美雅、青苹果、富光这些牌子都比较好,推荐如下: 1、大华 大华玻璃茶杯是我们国家知名的一个茶具品牌,大华一直专注于我国人工吹制玻璃器皿产品的经营,并凭借着它精湛的制作工艺,以及稳定的产品质量,在市场上获得了超高的人气。 2、三光云彩 三光云彩是韩国知名的一款玻璃茶杯制造厂家,位于全球十大",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_58",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is it okay?",
+      "sentence2": "关注京东 客户服务 网站导航 搜索 暂无对比项 京东价￥-1.00￥79.00 所属品牌乐美雅(Luminarc)青苹果 产地安徽 售后服务七天质保 包装规格套 产品毛重2.0kg1.14kg 主体 品牌--青苹果 型号--EJ5627 材质--玻璃 尺寸(长宽高、杯口、杯底直径、容量)--57*202 类别--酒杯 ",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_59",
+      "dataset": "t2_en2zh",
+      "sentence1": "Girl sells a tiles?",
+      "sentence2": "其实都可以的,重在你选择什么。 如果挣得钱一样多,那开心就行,或者哪个轻松干哪个。瓷砖导购还是要选择大品牌,知名度好,客户选择性大,同样也需要一定的专业知识,去工厂的话也可以,肯定是有技术含量的工资高一些。 个人建议,希望可以给你提供些参考。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_59",
+      "dataset": "t2_en2zh",
+      "sentence1": "Girl sells a tiles?",
+      "sentence2": "刚好是从业者,说说个人体会吧,就三点 第一,瓷砖销售和家具销售都是销售,从业绩上来说,没有轻松和困难的区别,都是以业绩说话,没业绩就没工资 第二,从难度上来说,瓷砖销售难度比家具销售难度低,因为瓷砖体量小,家具体量大,但是从入门方面,又是家具比瓷砖好入门,而且卖家具比卖瓷砖轻松,你瓷砖卖好几套出去才比得上家具一套 第三",
+      "label": 0
+    }
+  ],
+  "blind_test": [
+    {
+      "id": "t2_en2zh_pos_1",
+      "dataset": "t2_en2zh",
+      "sentence1": "After the labor, you still have a stomach.",
+      "sentence2": "女性生物孩子后很多人肚子会留下厚厚的一层赘肉,对于爱美的女人是不能接受的,那么要怎么做才能在产后消除腹部赘肉呢?下面小编就带你一起来了解一下吧! 一、剖腹产后如何温和消除腹部赘肉? 1、保持耐心 不要忘了你的身体是历经9个月才获得这些重量,所以它不可能一夕消失。慢慢来、保持耐心,这是产后减肥的基础,特别是你刚经历过手术",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_1",
+      "dataset": "t2_en2zh",
+      "sentence1": "After the labor, you still have a stomach.",
+      "sentence2": "让产后妈妈最烦恼的是什么?不用多想肯定是产后如何恢复肚子,都说生育是女人的分水岭一点也不错,生完孩子后我的肚子一层一层的像千层糕一样叠在肚皮上,松松垮垮,穿什么衣服都走形,而且怎么减都减不掉,即使因怀孕而发胖的其他部分都在逐渐恢复,但凸起的肚子似乎没有任何动摇。为此老公还调侃我肚子里还有一个,平时出门也有嘴欠的说我“孩",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_2",
+      "dataset": "t2_en2zh",
+      "sentence1": "You were going to sit in college and you didn't say anything.",
+      "sentence2": "选的时候,一个班固定某几个宿舍,如果你认识的人和你不是一个班的,就不能选到一起。银行卡应该没什么限制,如果不放心,就用工行的卡吧,绝对没问题。河北大学的电话,是打不通的,别打了。 建议早点选宿舍,就算交不了钱,也先选上,这样这个床位就是你的了,可以开学交现金,主楼前有一个棚子是专门收住宿费现金的。如果现在没能在网上选上",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_2",
+      "dataset": "t2_en2zh",
+      "sentence1": "You were going to sit in college and you didn't say anything.",
+      "sentence2": "出国留学高考网为大家提供武汉多所高校开通了网上自主选寝室系统,更多高考资讯请关注我们网站的更新! 武汉多所高校开通了网上自主选寝室系统 2015年武汉多所高校开通了网上自主选寝室系统,大一新生们在跨入学校大门之前可以选择寝室。出国留学网记者了解到,不少新生利用这一功能,变相选择未来的室友。为了找到志同道合者,新生们各出",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_3",
+      "dataset": "t2_en2zh",
+      "sentence1": "Well, what is to tell if eggs are alive? How can they survive?",
+      "sentence2": "早上鱼产卵了,但大部分都被鱼吃了,只抢救出很小一部分,刚才,我拿放大镜观察了一下。有的鱼卵能够看见鱼卵里有小黑点,很明显是眼睛,可有的里面就什么都没有。 请问各位,有小黑点的卵是不是就是受精卵呢,是否就能够孵化呢。里面没小黑点的是不是就是没受精的或者是空卵呢,请帮忙说说,谢谢 有小黑点的应该就是受精了的 没受精的应该会",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_3",
+      "dataset": "t2_en2zh",
+      "sentence1": "Well, what is to tell if eggs are alive? How can they survive?",
+      "sentence2": "哇这也有问着问题的。我答:“鱼卵可以在土里存活30~40年。",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_4",
+      "dataset": "t2_en2zh",
+      "sentence1": "How important is choline?",
+      "sentence2": "胆碱是一种人体必不可少的微量元素,各种体内重要生理功能和身体健康里都扮演着重要的角色。为了保持最佳的健康状况,下面介绍一些增加胆碱摄入,避免缺乏的方法。 虽然它并不是一般意义上的“维生素”,但胆碱是一种身体里必不可少的微量元素。健康的肝脏功能和大脑的发育保健都依赖于胆碱,因而它对孕妇尤其重要。作为一种神经递质前体,胆碱",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_4",
+      "dataset": "t2_en2zh",
+      "sentence1": "How important is choline?",
+      "sentence2": "磷脂水解的产物包括二脂酰甘油,其本身即是一种信使分子,又是 脂质代谢的中介物。正常情况下,蛋白激活酶处于折叠状态使得一个内源性的“假性底物”区域被结合在酶的 催化部位,从而抑制了其活性。二脂酰甘油使蛋白激活酶构象发生改变,导致其从铰链区发生扭曲,释放“假性底物”,开放催化部位。二脂酰甘油在膜上存在的时间是极为短暂的,因",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_5",
+      "dataset": "t2_en2zh",
+      "sentence1": "The rib bow is connected for 7-to-10 to the ribs in turn.",
+      "sentence2": "病情分析: 7-10肋弓骨折伴明显错位性改变,左肺尖近侧胸壁处见线状高密度影。左肺尖近侧胸壁处见线状高密度影?这个有没有片子?完全错开了没有?可能会有胸膜破了气胸的表现,左侧肋膈角变钝提示有少许炎症,肋骨骨折愈合很快,临床上只要为完全错开,两端搭上即可愈合的很好,但是要防止一系列并发症。 指导意见: 3根肋骨骨折有位移",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_5",
+      "dataset": "t2_en2zh",
+      "sentence1": "The rib bow is connected for 7-to-10 to the ribs in turn.",
+      "sentence2": "豆丁首页 社区 企业工具 创业 微案例 会议 工作总结 作文 股票 医疗 论文 生活休闲 外语 心理学 全部 建筑频道 建筑文本 施组 方案 交底 充值 VIP 消息 设置 书房 阅读 会议PPT 上传书房注册 论文中学教育高等教育外语学习IT计算机研究报告办公文档行业资料生活休闲建筑/环境法律/法学通信/电子研究生考",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_6",
+      "dataset": "t2_en2zh",
+      "sentence1": "The Decepticons introduce him.",
+      "sentence2": "在与汽车人联手放逐了五面怪之后,因为民品与军品的不同政见,使得塞伯顿陷入长期内战。霸天虎都是天生的战士,他们的目标只有一个:征服一切。在该动画片一开始,他们曾取得了全面的胜利,汽车人被迫逃离赛柏坦。结果在宇宙中和追击的霸天虎发生激战,双双坠毁在地球之上。 大约四百万年之后,双方复苏过来,而留守在塞伯顿的霸天虎战士震荡波",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_6",
+      "dataset": "t2_en2zh",
+      "sentence1": "The Decepticons introduce him.",
+      "sentence2": "1、擎天柱(Optimus Prime) 作为当之无愧的第一主角,汽车人领袖擎天柱必须被加以浓墨重彩。在前两集中,擎天柱可谓越战越 勇,打残了威震天,击溃了堕落者。在新的一集,摆在他眼前的挑战和灾难远胜于以往。就算是正义的朋 友擎天柱,也要认真准备才行哦! 除了前两集中加农炮、 电光刀、 电光斧、 能量钩等常用兵刃以外",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_7",
+      "dataset": "t2_en2zh",
+      "sentence1": "We'll choose which one we want in my specialisation.",
+      "sentence2": "各个阶段提升学历的最佳选择方法(中专升专科、中专升本科、高中升专科、高中升本科、专科升本科)各个阶段提升学历的最佳方法一、中专、中专升专科中专在读:可以通过单招考试考入专科(和高考同一性质主要针对中职学生考上也是统招)可以通过高考(难度大需要学习高中课程)可以通过自考可以通过成人高考中专已经毕业自考成人高考、中专升本科",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_7",
+      "dataset": "t2_en2zh",
+      "sentence1": "We'll choose which one we want in my specialisation.",
+      "sentence2": "升本虽然不像高考那样轰轰烈烈,但也是影响后几年发展的考试,因此选择专业选择学校很重要。 2015年的升本考试定在3.28、29两天,对考生来说只剩下努力了。下面说一下选择专业以及学校应注意些什么。 首先,构思一下自己以后的就业方向,是不是要跟现在所学的专业一致呢?还是想从事别的行业,现在学的专业跟以后的就业有很大关联,",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_8",
+      "dataset": "t2_en2zh",
+      "sentence1": "The main countries that import cod in China are the ones that do that.",
+      "sentence2": "中国鱼粉产量不算很高,主要产地在浙江、山东,其次为河北、天津、福建、广西等省市,山东主要集中在青岛。20世纪末期,每年我国大约进口鱼粉70万吨,约80%来自秘鲁,10%来自智利,还有少量来自日本、美国及一些东南亚国家。鱼皮中提取胶原蛋白鱼皮是食品工业、化工生产及医药的重要原料,近几年鱼皮的价值渐被许多国家重视,充分利用",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_8",
+      "dataset": "t2_en2zh",
+      "sentence1": "The main countries that import cod in China are the ones that do that.",
+      "sentence2": "03047100 冻鳕鱼鱼片 的贸易数据 中国总共出口了多少: 年份 出口总量 (千克) 出口总额 (美元) 出口均价 (美元) 2017年132735798 $747818054 $5.63 /千克 2018年121213212 $795943636 $6.57 /千克 2019年121843040 $8137065",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_9",
+      "dataset": "t2_en2zh",
+      "sentence1": "Quinquin and its resonance.",
+      "sentence2": "如对您有帮助,可购买打赏,谢谢 桂苓散的功效与作用 药用价值 用法用量 导语:桂苓散怎么吃?桂苓散虽为中医的一味方剂,但对很多疾病都 是有治疗效果的,那么根据不同的疾病,桂苓散应该怎么吃呢?下面 为大家揭晓答案。 桂苓散怎么吃?桂苓散虽为中医的一味方剂,但对很多疾病都是有 治疗效果的,那么根据不同的疾病,桂苓散应该怎么",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_9",
+      "dataset": "t2_en2zh",
+      "sentence1": "Quinquin and its resonance.",
+      "sentence2": "关于桂苓散的简单介绍,相信大家对桂苓散也有了一定 生活常识分享 如对您有帮助,可购买打赏,谢谢 的了解,需要提醒大家的是,在服用桂苓散的时候,应该按照正确的 方法,这样才能更好地发挥桂苓散的药效 。 生活常识分享",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_10",
+      "dataset": "t2_en2zh",
+      "sentence1": "An outline of Mina's sister, sports",
+      "sentence2": "根据最新消息,腾讯再次赢得了NBA的独家转播权。我相信很多粉丝都发现CCTV和腾讯现在才可以看NBA,这次转播权价格也上涨了200%,成本高达15亿美元(约合人民币103亿元),是前五年合约的三倍! 在得知这个好消息之后,nba一姐美娜写道:“最幸福的事情是解决了NBA版权问题,最后,还是一个五年腾讯独家,NBA球迷们",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_10",
+      "dataset": "t2_en2zh",
+      "sentence1": "An outline of Mina's sister, sports",
+      "sentence2": "这一段时间因为疫情的原因,所以的体育比赛几乎都是推迟或者取消了,像NBA比赛也都是暂停了很长一段时间了,这对于很多球迷来说绝对是一种煎熬,毕竟习惯了看NBA,一段时间不看总觉得少点什么。 当然对于小编来讲很长时间没有看到那些NBA美女主播也是挺难受的,相信有这种感受的绝对不止小编一人,其实这也是腾讯体育的一种手段,现在",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_11",
+      "dataset": "t2_en2zh",
+      "sentence1": "exo length distribution",
+      "sentence2": "节目第一集开始,成员们流露出察言观色、难以适应首次担当综艺节目固定班底的模样。12位成员们在没有主持人、只有一台摄影机的情况下,皆以不知所措的表情相互对视着对方。一段时间之后,成员们逐渐进入状态,展现了像是在宿舍聊天般自然的模样。EXO决定将他们毫不做作的样子献给观众。对于粉丝们提出的“眨眼”要求,成员们不禁叹息。比起",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_11",
+      "dataset": "t2_en2zh",
+      "sentence1": "exo length distribution",
+      "sentence2": "EXO-M新生代人气天团、由6为成员组成、其中KRIS、LUHAN、LAY、TAO为中国成员、XIU MIN、CHEN为韩国成员、EXO-M的新专辑为《MAMA》",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_13",
+      "dataset": "t2_en2zh",
+      "sentence1": "China Dragon play a number",
+      "sentence2": "美术中国龙教案,怎么用数字画一条龙,二年级小学生画中国龙 龙的绘画图片 怎么用数字画一条龙 二年级小学生画中国龙 可以到网上中国风素材中去找一下,有矢量的,也有很炫的,自己徒手画需要的功力太高深了~ 中国龙手抄报图画。 相关教案大全 热门教案大全 三思语文网整理并分享语文教学资源包含中小学语文教案设计、中小学语文教学设",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_13",
+      "dataset": "t2_en2zh",
+      "sentence1": "China Dragon play a number",
+      "sentence2": "龙代表什么吉祥数字 你好,属龙 性格: 具有崇高理想 胆识过人且气质非凡。白天出生的肖龙者集中力强、斗志高昂。 夜晚出生者则为完美主义者惜缺乏耐力毅力。肖龙者一般经不起重重考验要想在事业与爱情上取得成功需有坚韧不拔的精神。 命理: 生年地支辰年生 五行辰属土 五常土属信 吉祥方位西、西北及北方 吉祥颜色金、银、灰白忌红",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_15",
+      "dataset": "t2_en2zh",
+      "sentence1": "Cyenne was useless.",
+      "sentence2": "导读:预付卡还没用或者没用完却已经超过有效期,商家不给换怎么办?正在召开的省十二届人大常委会第三十六次会议上,省人大法制委员会副主任委员顾东武作关于《陕西省消费者权益保护条例 预付卡还没用或者没用完却已经超过有效期,商家不给换怎么办?正在召开的省十二届人大常委会第三十六次会议上,省人大法制委员会副主任委员顾东武作关于《",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_15",
+      "dataset": "t2_en2zh",
+      "sentence1": "Cyenne was useless.",
+      "sentence2": "退款",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_16",
+      "dataset": "t2_en2zh",
+      "sentence1": "Can they make that film de-hox?",
+      "sentence2": "二氧化硫既能使品红溶液褪色,也能使高锰酸钾等有色物质褪色,这两种褪色有何不同? 答案: 解析: 二氧化硫能和某些有色物质生成不稳定的无色物质,因此二氧化硫的漂白具有暂时性.同时,二氧化硫使高锰酸钾等有色物质褪色是还原性的表现,这与二氧化硫使品红溶液褪色有本质区别. 练习册系列答案 年级高中课程年级初中课程 相关习题 科",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_16",
+      "dataset": "t2_en2zh",
+      "sentence1": "Can they make that film de-hox?",
+      "sentence2": "15.下列实验一定能证明有SO2存在的是:①能使澄清石灰水变混浊②能使蓝色石蕊试纸变 色③能使品红溶液褪色④通入溴水能使溴水褪色.再滴加氯化钡溶液有白色沉淀生成⑤ 先通入足量的NaOH溶液.再滴加氯化钡溶液有白色沉淀生成 ( ) A.都能证明 B.只有④能证明 C.③④⑤能证明 D.都不能证明 元素代号 L M Q R",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_17",
+      "dataset": "t2_en2zh",
+      "sentence1": "Ma ran over her child, hit her when she went home.",
+      "sentence2": "【#桂林一妈妈倒车时不慎撞死自己孩子#】近日,在桂林市某小区一名女子开车时不小心把自己的孩子撞倒身亡。据了解,事故车辆是一辆白色的电动汽车,车后有撞击凹痕,还贴有“实习”标志,现场大片血迹已经用黄沙盖住。该小区物业一位工作人证实,开车的是孩子的妈妈,倒车时不慎撞到了自己孩子。目前,该事件还在进一步调查中。 燃视频截图:",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_17",
+      "dataset": "t2_en2zh",
+      "sentence1": "Ma ran over her child, hit her when she went home.",
+      "sentence2": "桂林一妈妈倒车时不慎撞死自己孩子 原标题:桂林一妈妈倒车时不慎撞死自己孩子 值班主任:田艳敏 新闻精选 舜网-济南日报 舜网-济南日报",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_18",
+      "dataset": "t2_en2zh",
+      "sentence1": "There is never a poem!",
+      "sentence2": "“黄沙百战穿金甲,不破楼兰终不还”出自唐朝诗人王昌龄的古诗作品《从军行》的第三四句,其全文如下: 【注释】 1、穿:磨破 2、金甲:战衣,金属制的铠甲 4、楼兰:汉代西域国名,这里泛指当时骚扰西北边疆的敌人 【翻译】 青海上空的阴云遮暗了雪山,遥望着远方的玉门关。塞外的将士身经百战磨穿了盔和甲,攻不下西部的楼兰城誓不回",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_18",
+      "dataset": "t2_en2zh",
+      "sentence1": "There is never a poem!",
+      "sentence2": "雪山即河西走廊南面横亘廷伸的祁连山脉。青海与玉门关东西相距数千里,却同在一幅画面上出现,于是对这两句就有种种不同的解说。有的说,上句是向前极目,下句是回望故乡。这很奇怪。青海、雪山在前,玉门关在后,则抒情主人公回望的故乡该是玉门关西的西域,那不是汉兵,倒成胡兵了。 另一说,次句即“孤城玉门关遥望”之倒文,而遥望的对象则",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_20",
+      "dataset": "t2_en2zh",
+      "sentence1": "Northeast is in charge of the Whites and the Whites list.",
+      "sentence2": "大家或多或少的应该都知道东北地区的人是很豪爽的,而东北地区的酒也像东北的人一样,也是度数比较大、味道比较醇厚的。在我国酒的种类是有很多的,有很多地区都会有自己独特的酒,例如有泸州老窖、宁城老窖、北京红星二锅头等等,那么东北有哪些名酒呢?下面就来详细介绍一下东北十大名酒有哪些。 1、老村长(黑龙江省双城市酿酒厂) 2、北",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_20",
+      "dataset": "t2_en2zh",
+      "sentence1": "Northeast is in charge of the Whites and the Whites list.",
+      "sentence2": "吉林的大泉源酒好不错,是固态发酵的粮食酒,几百年历史了,很好的酒,现在还用清朝的酒海储藏酒呢,口感很不错的。",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_22",
+      "dataset": "t2_en2zh",
+      "sentence1": "\"When will the name Jinju be made China?",
+      "sentence2": "重庆古称渝州,后改为恭州,后( )又改恭州为重庆。 A、宋太祖赵匡胤 B、宋光宗赵惇 C、宋宁宗赵扩 D、宋高宗赵构 答案:B",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_22",
+      "dataset": "t2_en2zh",
+      "sentence1": "\"When will the name Jinju be made China?",
+      "sentence2": "A、宋太祖赵匡胤 B、宋光宗赵惇 C、宋宁宗赵扩 D、宋高宗赵构 答案:B 帮助: 输入题目中3-5个关键字即可快速查找答案; 支持学习强国:挑战答题、四人赛、双人对战所有题目答案查询。 Powered By © 2019-2022",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_23",
+      "dataset": "t2_en2zh",
+      "sentence1": "Now, don't you know... the law is illegal because I forced a girl to kiss another?",
+      "sentence2": "广东度道律师事务所 擅长:刑事辩护,合同事务,诉讼仲裁房产纠 刘跃律师,广东度道律师事务所执业律师,办理了大量的经济类合同、公司经营、劳动工 伤、婚姻家庭等纠纷案件,并担任多家公司的法律顾问,其兢兢业业的工作态度、耐心负责的沟通方式,得到了当事人的好评。刘律师思维敏捷,法律专业知识娴熟,办案经验丰富,精通各种法律法规;",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_23",
+      "dataset": "t2_en2zh",
+      "sentence1": "Now, don't you know... the law is illegal because I forced a girl to kiss another?",
+      "sentence2": "无罪,你强行把她按在地上,拔掉衣服,做爱做的事,都无罪。你可以百度一下刚发生的女演员被奸事件,被现场抓到都他妈无罪。拍照、采集样本、证件证人都在,无罪!时代在改变!我不是在开玩笑,如果你只是想知道有没有罪。 不过如果我是那个女孩子,我会恨死你的。",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_24",
+      "dataset": "t2_en2zh",
+      "sentence1": "Cleaner Production (CCP) enterprise development perspective",
+      "sentence2": "【摘要】阐述了我国清洁生产的现状和存在问题,虽然取得了可喜的成绩,但是仍然任重道远。对当前实施清洁生产的企业存在的主要问题进行了具体的分析,农业和服务业在清洁生产方面相比其它工业领域,严重滞后,环保意识、资金、技术等问题则制约着它的进一步发展。最后,就如何使得我国能够顺利、深入地开展清洁生产的问题提出了几点建议和对策。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_24",
+      "dataset": "t2_en2zh",
+      "sentence1": "Cleaner Production (CCP) enterprise development perspective",
+      "sentence2": "学校编码:10384 分类号 密级 学号:X200415358 UDC 硕士学位论文晋江兴业皮革公司实施清洁生产 实践研究 Study on the Cleaner Production Practice of Jinjiang Xingye Leather Corporation 陈垂汉 指导老师姓名:许志端 教授 ",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_25",
+      "dataset": "t2_en2zh",
+      "sentence1": "Well, we're doing a little, uh, the best for a chess game.",
+      "sentence2": "中间炮打过去,把对方的士吃了,然后再用车砍士将军,对方的车不会吃你的炮,放心。 然后炮打对方的车将军,自己的车再上挪一步。 最后,对方气急败坏的将你的军,但是已经于是无补,无力回天,稳输! 先将自己的帅向左挪一步,然后车再向前挪至少两部,但是不要把对方兵吃了,挪到你能让两个车一条线即可。 这个时候电脑就会急了,直接送车",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_25",
+      "dataset": "t2_en2zh",
+      "sentence1": "Well, we're doing a little, uh, the best for a chess game.",
+      "sentence2": "3步即可通关,车到象口将军,送给象吃,目的也是让象飞走。然后用马挂士角将军,将被逼无奈只好移动,移动就让另一只马将军,即可绝杀 87关步骤略长先用车连将军两次,把将堵在左边,然后用马将军。 然后车必须做一个抽炮吃的举动,否则会被炮各种阻碍进一步发展。吃完后记得再回去将军,做下一步的准备。 车往左边走,让马将军,再吃兵将",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_26",
+      "dataset": "t2_en2zh",
+      "sentence1": "It's the expensive drink.",
+      "sentence2": "接下来,大家就一起来看一下,究竟是什么自助餐会这么贵? 刚走进门,就深深的被眼前的大龙虾给吸引力,听这个餐厅的服务员介绍说,他们店的龙虾是用美国波士顿的龙虾,别提有多新鲜了,这些龙虾都是早上到货的,一到货厨师们就会随即加工摆台,龙虾的做法也是各有花样,散麻辣龙虾,蒜蓉龙虾,芝士龙虾等等,通过不同的做法也能满足食客不同的",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_26",
+      "dataset": "t2_en2zh",
+      "sentence1": "It's the expensive drink.",
+      "sentence2": "随着现在人们生活水平的提高,人们都对吃的方面尤其的注重。现在最火爆的自助餐,很多人都喜欢去吃。因为它的种类比较齐全,而且价格比较便宜,受到了很多年轻人的喜爱。每次不用花很多钱就能吃的饱饱的。接下来将给大家介绍一下中国最贵的自助餐。 吃一顿就要花八百八十八元,而且想喝酒水的话还得另外付钱。刚走进自助餐就能看到有一坐龙虾堆",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_27",
+      "dataset": "t2_en2zh",
+      "sentence1": "And the pickles' picketts are quite well prepared.",
+      "sentence2": "小白萝卜去掉萝卜缨子,清洗干净,浸泡在清水里半小时,再次清洗几遍就彻底干净了,切成大块。 如果有腌咸菜的缸更好,如果没有,找个玻璃罐子也可以,把小萝卜放进去。 锅里加上花椒大料八角,再加上桂皮,喜欢香叶那个味道的可以加上香叶,然后多加食盐和白糖以及生抽,再倒入清水煮开,放凉。 将刚刚熬煮的大料水倒进萝卜里,要没过萝卜,",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_27",
+      "dataset": "t2_en2zh",
+      "sentence1": "And the pickles' picketts are quite well prepared.",
+      "sentence2": "联系客服  北京青青互娱网络技术有限公司 版权所有 © 2008 - 2019 好厨网(HaoChu.com) 京B2-20170461 ",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_29",
+      "dataset": "t2_en2zh",
+      "sentence1": "I'm talking five-g food packages.",
+      "sentence2": "5G畅爽冰激凌99元档月费99元,套餐包含国内语音400分钟(除港澳台地区外),国内流量20G,国内接听不收费,包含来电显示。,超出套餐后国内语音0.15元/分钟,短信彩信0.1元/条,国内流量3元/G。最多办理2张副卡,副卡月功能费10元/张。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_29",
+      "dataset": "t2_en2zh",
+      "sentence1": "I'm talking five-g food packages.",
+      "sentence2": "2019年11月份开始的携号转网服务上线以来,运营商财经网公布了一份三大运营商携号转网的最新数据,统计时间为2019年11月10日到2020年2月19日。 据统计,中国联通携入用户33.2万户,携出用户60.9万户,净携入-27.7万户,是唯一一家用户量减少的运营商。中国电信则成为携号转网的最大赢家,净携入42.5万户",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_30",
+      "dataset": "t2_en2zh",
+      "sentence1": "2021 Guangdong",
+      "sentence2": "广东人身损害赔偿标准 2021年广东人身损害赔偿标准: (一)医疗费 包括诊疗费、医药费、住院费、其他费用,根据医疗机构出具的医药费、住院费等收款凭证,结合病历和诊断证明等相关证据确定。 (二)误工费 1、按照实际减少的收入计算; 2、按照最近三年的平均收入计算; 3、参照相同或者相近行业上一年度职工的平均工资计算。 ",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_30",
+      "dataset": "t2_en2zh",
+      "sentence1": "2021 Guangdong",
+      "sentence2": "人身损害赔偿,是指自然人的生命、健康、身体受到不法侵害,造成伤害、残疾、死亡及精神损害,要求赔偿义务人以财产进行赔偿的侵权法律制度。根据《责任法》规定,侵害他人造成人身损害的,应当赔偿医疗费、护理费、交通费等为治疗和康复支出的合理费用,以及因误工减少的收入。造成残疾的,还应当赔偿残疾生活辅助具费和残疾赔偿金。造成死亡的",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_31",
+      "dataset": "t2_en2zh",
+      "sentence1": "How many have died in North Korea",
+      "sentence2": "\"被埋没了50年的朝鲜战争伤亡最权威的翔实数据 美国华盛顿的朝战纪念碑上的数字:在朝鲜,中国志愿军击毙15国联军68万美军5。4万,歼灭联军242万美军17万。美国人在开战后还做着\"\"圣诞节前回家团圆\"\"的迷梦。。。殊不知,将有68万联合国军(其中有5万4千多美国人),永远回不去了,。 。。 朝鲜战争美军和联合国军、南",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_31",
+      "dataset": "t2_en2zh",
+      "sentence1": "How many have died in North Korea",
+      "sentence2": "从宏观角度上来讲,中国是为了全世界人民战斗,是为了维持整个亚洲的和平与稳定。从中国自己的利益出发,朝鲜地区相当于中国的东大门。如果抗美援朝战败,中国这边就危险了,美军惹是生非的性质必然三天两头的发起挑衅,正处在起步阶段各方面需要建设的中国,决不能容忍美军嚣张狂妄威胁我国安全。此时水深火热的北朝鲜又急需中国的支援,中国肯",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_33",
+      "dataset": "t2_en2zh",
+      "sentence1": "High percentage of a basic medium of the Chinese meal...",
+      "sentence2": "中餐37种调料汁大全 小板凳培训部: 为什么酒店里的菜肴味道那么独特鲜美?为什么同 样的东西自己在家里就做不出那样的味道?答案就是酒 店里的菜肴里添加了他们自己调制的秘制味汁!学会调 制这些味汁,你也能做出一手色香味美的好菜! 一.麻辣味汁 【配方】(配制20份菜) 红油海椒30克(或红油100克),花椒粉20克,红酱",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_33",
+      "dataset": "t2_en2zh",
+      "sentence1": "High percentage of a basic medium of the Chinese meal...",
+      "sentence2": "这是中餐香料的简单罗列,题目中没写“我见”,事实却有“我见”的限定。我非餐饮或香料专业人员,只是以“大众博物”的态度来记录。图片也是自己的。 最常见、常用的的葱、姜、蒜、洋葱、生姜、辣椒、芝麻等省略。 1.↓香砂,来源于姜科植物,多用于火锅。 2.↓小茴香,来源于伞形科芹菜属植物,形状与孜然、葛缕子极像,味道各不相同,",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_34",
+      "dataset": "t2_en2zh",
+      "sentence1": "How about Dr Ox Science?",
+      "sentence2": "痘医生科学祛痘连锁(循礼门店) 20条评论人均:0元效果:8.6环境:8.6服务:8.5 地址: 京汉大道万科金色家园一期1号楼底商铺D7-11(友谊路站B出口往亚心医院100米) (亚洲心脏病医院旁) 电话: 18086661146 大家认为 全部图片(20)好评(20)中评差评 最新点评 消费后点评 效果:非常好 ",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_34",
+      "dataset": "t2_en2zh",
+      "sentence1": "How about Dr Ox Science?",
+      "sentence2": "美团网 美团账号登录手机验证登录",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_36",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is Kimmy Finance part of mesh lending?",
+      "sentence2": "问:缤瑞-求助,有人遇到走厂家金融,申请被拒的情况吗,我的竟然被拒绝了,平时也没逾期啊!MD,说是大数据,银行都没事,破金融公司有事!,答:贷款通不过这种事情没有什么好办法,要...吉利旗下有几个金融公司,换了另一家,...如果说要走厂家的金融的话他也是需要查...我是在深圳吉利直销店走的金融贷款,前...每个金融公司",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_36",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is Kimmy Finance part of mesh lending?",
+      "sentence2": "走的是吉利金融首付三成如果没有金融公司的回访,是不是表示不通过?再有通过率高吗 问答帖 吉利金融贷款问题 贷过的人进来看看 走是吉利金融 在4S店(吉利)金融贷款买车为什么签的是租赁合同,这样合理吗,首付 在4S店(吉利)金融贷款买车为什么签的是租赁合同,这样合理吗,首付款已付。咨询时间::34:42 天津 交通事故 ",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_37",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is there really money for the operation of the 58th City Register account?",
+      "sentence2": "提起58同城,相信很多小伙伴已经非常熟悉,作为国内领先生活分类信息网站,58同城免费为用户提供海量生活信息,对于一些找工作的朋友来说提供了很大的便利。那么,58同城线上任务是真的吗?下面一起去看看。 58同城平台 据了解,58同城的大部分线上任务都是真实的,但有一些还是需要自身来鉴别。58同城在市面上的知名度比较广,平",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_37",
+      "dataset": "t2_en2zh",
+      "sentence1": "Is there really money for the operation of the 58th City Register account?",
+      "sentence2": "虽然本来觉得很没必要,但还是在开头声明下:我不推荐做这个任务! 以下为原答案: 反正我提现到了钱 最近很想找兼职,昨天抱着试试的心态接了下那个支付宝的35块钱的任务,结果今天通过了审核,然后点提现,居然很快就真的到账了。。。 惊讶。。以前我都觉得这些东西多半不靠谱,但这次居然真的赚到了钱?! 所以我刚刚又做了俩任务,看",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_40",
+      "dataset": "t2_en2zh",
+      "sentence1": "How do you post electronic bids?",
+      "sentence2": "一、招标 招标是指招标人(买方)事先发出招标通告或招标单,品种、数量和有关的交易条件提出在规定的时间、地点,准备买进的商品名称、件,邀请投标人(卖方)参加投标的行为。 二、招标如何二次报价 招标和其他采购形式的最大区别就是投标人只进行一次报价。 比如《招标投标法》第四十三条、七部委30号令第五十九条、七部委27号令第四",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_40",
+      "dataset": "t2_en2zh",
+      "sentence1": "How do you post electronic bids?",
+      "sentence2": "如图:",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_41",
+      "dataset": "t2_en2zh",
+      "sentence1": "What does the tall pedal of footsteps do with the pavilion?",
+      "sentence2": "说到步步高,大家对它这个品牌再熟悉不过了。从一开始的步步高学习机,到后来步步高发售的音乐手机更是受到年轻人的青睐。当然,在如今信息化的时代,步步高的家教机也是不断的升级。作为一种辅助学习的工具,比较受孩子喜欢。步步高家教机的上市,便引起了人们极大的兴趣。不仅在功能方面更全面和高效,而且系统升级也趋于完善。那么,步步高家",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_41",
+      "dataset": "t2_en2zh",
+      "sentence1": "What does the tall pedal of footsteps do with the pavilion?",
+      "sentence2": "TV应用下载 / 资源分享区 综合交流 / 评测 / 活动区 新手入门 / 进阶 / 社区互助 相关帖子 版块作者回复/查看最后发表 邮箱:admin znds.com热门社区 , Processed in 0.017747 second(s), 3 queries , MemCache On. Powered byD",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_neg_42",
+      "dataset": "t2_en2zh",
+      "sentence1": "I'm gonna buy some cobalt-like to sell.",
+      "sentence2": "钴•供应 公司名称广东南储有色现货市场 联系报价人 含税价格266500元/吨交货地广东省/佛山市 报价类型(市场价)包装 产地与品牌广东南储发布时间: 属性规格钴含量≥(%): 99.8; 钴•详细信息 钴含量≥(%): 99.8; 附加说明: 钴•广东南储有色现货市场报价图 联系方式 联系电话 手机",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_43",
+      "dataset": "t2_en2zh",
+      "sentence1": "Someone confessed that I paid a bribe.",
+      "sentence2": "我现在向社区提出下列要求: 一、要求举报方出具法律生效的证据。由社区确认有司法部门的认定后,安排时间组织“对质”。我会准时到场。在做司法鉴定时,我愿意配合社区及举报人一同到司法鉴定部门提供我本人声音及笔体和影象。避免数码影象拼接和电子数码声音模仿、笔迹模仿的诬陷。 二、必须由社区(或其他主持对质的政府部门)主持公道,书",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_43",
+      "dataset": "t2_en2zh",
+      "sentence1": "Someone confessed that I paid a bribe.",
+      "sentence2": "清者自清的",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_44",
+      "dataset": "t2_en2zh",
+      "sentence1": "Scusa under the shoulder of the arcella ave",
+      "sentence2": "吃swisse护发护肤护甲片对身体会产生哪些副作用以及不良反应? swisse护发护肤护甲片对身体是不会造成副作用以及不良反应的,swisse护发护肤护甲片所含成分为生物素、维生素、矿物元素以及多种植物提取物,不含激素以及化学药物。食用后可以有助于护理毛发指甲以及皮肤,对身体是不会产生副作用以及不良影响的,可以放心服用",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_44",
+      "dataset": "t2_en2zh",
+      "sentence1": "Scusa under the shoulder of the arcella ave",
+      "sentence2": "其实头发和指甲一样的,是最能体现一个人的健康状况的,其实你后期就补充每天人体需要的维生素矿物质,蛋白质就可以了",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_47",
+      "dataset": "t2_en2zh",
+      "sentence1": "Wall, \"Alyssed professional.\"",
+      "sentence2": "现在智能手机对相机的制作越来越好,有的手机甚至真可以比的上专业的相机,今天,小编要向大家介绍一个手机相机的操作小技巧,就是手机相机怎么样打开专业相机和设置参数。 打开”相机“。 从左向右滑动,出现华为相机的专业相机等一些选择。点击”全景“。 由拍摄模式变为全景模式。 点击下方全景后面的叉,即可回到拍照模式。 从右往左滑",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_47",
+      "dataset": "t2_en2zh",
+      "sentence1": "Wall, \"Alyssed professional.\"",
+      "sentence2": "我们使用cookie来确保您的高速浏览体验。继续浏览本站,即表示您同意我们使用cookie。详情 目录 选择版本 适用产品: 华为麦芒 8(全网通版 6gb+128gb),华为畅享 9S(全网通标配版 4gb+64gb、全网通标配版 6gb+64gb、移动定制全网通高配版 4gb+128gb、全网通高配版 4gb+12",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_48",
+      "dataset": "t2_en2zh",
+      "sentence1": "What's Mars Live View Share?",
+      "sentence2": "分享码使用教程 1、首先安装好火星直播APP,打开软件进入到直播的主页面中 2、软件内已经准备了丰富的影视资源可以观看,点击相应的板块并选择频道就可以了 3、下滑至最下方,找到并点击分享码频道板块 4、在旁边的输入框中随意输入小编为大家整理的分享码,点击确定 5、软件会自动添加分享码,之后点击相应的分享码并选择想看的影",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_48",
+      "dataset": "t2_en2zh",
+      "sentence1": "What's Mars Live View Share?",
+      "sentence2": "查看: 20966 | 回复: 25 [分享] 发表于 2020-11-5 17:22 | 显示全部楼层 | 阅读模式 想找找火星直播有趣的分享码,翻看论坛一圈后,发现很多网友分享的码不是失效了,就是没标出内容。实在不方便! 花了一下午时间,整理出来 能用的火星直播分享码,并标好了名称! 特地分享给",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_49",
+      "dataset": "t2_en2zh",
+      "sentence1": "Does Heokawa have a coronary virus? - No.",
+      "sentence2": "根据江西省卫生健康委员会2月18日通报,2020年2月17日0-24时,江西省报告新型冠状病毒肺炎新增确诊病例3例, 其中吉安市新增确诊病例1例 。 截至2月17日24时,吉安市累计报告新型冠状病毒肺炎确诊病例22例,其中重症病例1例,治愈出院病例10例。 确诊病例中 ,吉水县4例、遂川县4例、泰和县3例、新干县3例、",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_49",
+      "dataset": "t2_en2zh",
+      "sentence1": "Does Heokawa have a coronary virus? - No.",
+      "sentence2": "查看:25490|回复:1 发表于 2020-2-5 17:28:39 您的设备不支持视频标签。 知吉安大小事,用麦地网APP!—— 麦地网手机客户端https://app.maidi.me 患者为遂川籍人士,据说在武汉大学任教,博导,年前返乡过年。祈盼他尽快康复,早日痊愈出院! 知吉安大小事,用麦地网APP!—— 麦",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_50",
+      "dataset": "t2_en2zh",
+      "sentence1": "What do a path with flowers and flowers is about?",
+      "sentence2": "主要内容:长颈鹿给鼹鼠先生寄了一个包裹。鼹鼠先生拿到后,去问松鼠太太这是什么。可是在路上包裹漏了一个洞,里面的东西都漏出去了。第二年春天,大家伙发现路上布满了鲜花,鼹鼠这才明白长颈鹿寄给自己的是美好的花籽。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_50",
+      "dataset": "t2_en2zh",
+      "sentence1": "What do a path with flowers and flowers is about?",
+      "sentence2": "【导语】从狭义上讲,练习题是以巩固学习效果为目的要求解答的问题;从广义上讲,练习题是指以反复学习、实践,以求熟练为目的的问题,包括生活中遇到的麻烦、难题等。以下是查字典语文网整理的小学二年级语文《开满鲜花的小路》课后练习题相关资料,希望帮助到您。 【篇一】小学二年级语文《开满鲜花的小路》课后练习题 一、看拼音写词语。 ",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_52",
+      "dataset": "t2_en2zh",
+      "sentence1": "Price at Private Hospitals for Child Births",
+      "sentence2": "到私立医院去生孩子费用大概需要三千元到八千元不等,因为在生孩子的时候选择的分娩方式不同,而且各个医院的等级不同,因此在私立医院生孩子需要的费用也是有一些差距的。如果想要在私立医院生孩子的话,最好是选择一些大型的医院,才可以减少风险。",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_52",
+      "dataset": "t2_en2zh",
+      "sentence1": "Price at Private Hospitals for Child Births",
+      "sentence2": "公立医院与私立医院各有各的好。公立的优点医生见多识广,技术经验比较好,应急能力也好。但是服务态度和护理真的气人。私立的优点你可以像个公主一样生孩。但医生相对来说,经验老到的会比较少,但问题不大。价格方面,肯定是私立会贵了,毕竟同样的流程。钱买来你的舒服呀。你开开心心地生个孩子,心里舒爽呀。公立医院是保证技术没问题,没准",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_54",
+      "dataset": "t2_en2zh",
+      "sentence1": "He says a magic riddle in which mountains aren't succulent.",
+      "sentence2": "忘记密码? 快速注册 首页 题库 题集 专题 测试 排行榜 高智商俱乐部巅峰推理智力闯关情境猜谜周边产品手机客户端 注册 查看@我 查看私信 查看评论 查看粉丝 标签夕阳西下夕阳西下事物谜语题 夕阳西下事物谜语题夕阳西下事物谜语题请发布夕阳西下事物谜语题 最新精品 谜语大全事物谜语原创 #74032 银狼米拉诺 烈士夕",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_54",
+      "dataset": "t2_en2zh",
+      "sentence1": "He says a magic riddle in which mountains aren't succulent.",
+      "sentence2": "谜底 晒 夕阳 是日 西下 是西 合起来是谜底 晒",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_55",
+      "dataset": "t2_en2zh",
+      "sentence1": "How do those Triads have geese?",
+      "sentence2": "看到论坛上有些人在求如来神掌怎么得,虽然有些大神发了获得途径,但并不详细,在这我给大家带来个详细点的攻略: (事先声明:如来神掌流真心不咋厉害,前期,中期都不是一般的苦B,只建议在低周目中娱乐用) 1.开局:大草原长大的孩子(加拳),永恒的爱情(加福源),欺软怕硬(加臂力,根骨),拳,梅超风(加臂力,拳),张无忌(加悟",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_55",
+      "dataset": "t2_en2zh",
+      "sentence1": "How do those Triads have geese?",
+      "sentence2": "查看:7058|回复:2 精华积分金钱荣誉人气评议 今天刷出如来神掌残章了,不知道怎么得,估计很腻害啊 精华积分金钱荣誉人气评议 人气评议 , Processed in 0.219501 second(s), 16 queries , Gzip On, Memcache On.",
+      "label": 0
+    },
+    {
+      "id": "t2_en2zh_pos_56",
+      "dataset": "t2_en2zh",
+      "sentence1": "What does the red educational message say?",
+      "sentence2": "红色教育 红色教育指在以红色作为时代精神内涵的象征、务实的落点在于教育。呼唤有志青年忧国忧民、挑战自我、超越自我、挑战极限、奉献社会的崇高精神。同时,革命老区也需要与时俱进,实现跨越式的大发展。当年奉献出无数红军战士以致将军和元帅的革命老区正在涌现新一代风云人物,而且还在呼唤更多各方面的紧缺人才。红色教育将以红土地教育",
+      "label": 1
+    },
+    {
+      "id": "t2_en2zh_neg_56",
+      "dataset": "t2_en2zh",
+      "sentence1": "What does the red educational message say?",
+      "sentence2": "作者:王立兵(黄冈师范学院党委书记) 习近平总书记强调,“把红色资源利用好,把红色传统发扬好,把红色基因传承好”。这为红色教育融入高校思想政治工作指明了方向。要在红色基因的传承中,全面提升立德树人质量,为实现中华民族伟大复兴的中国梦提供更为强大的人才支撑和智力支持。 把握新时代脉搏,用红色筑牢立德树人之魂 红色资源、红",
+      "label": 0
+    }
+  ]
+}

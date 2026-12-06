@@ -10,5 +10,6 @@ pub use embedder::CompositeDenseEmbedder;
 pub use oracle::{estimate_tokens, reference_qa_key, CompositeOracleAdapter, ReqwestSlmRenderer};
 pub use storage::{
     CacheEntryRecord, ClusterSyncEvent, InMemoryL2StorageBackend, PostgresPgVectorBackend,
-    RedisSyncBus, StorageBackend, StorageSearchHit, POSTGRES_PGVECTOR_SCHEMA_SQL,
+    ReconciliationOutcome, RedisHealthState, RedisSyncBus, RedisSyncStats, StorageBackend,
+    StorageSearchHit, POSTGRES_PGVECTOR_SCHEMA_SQL,
 };

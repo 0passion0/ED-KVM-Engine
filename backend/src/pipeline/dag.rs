@@ -178,8 +178,10 @@ impl Default for VoIConfig {
 fn numbered_split_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:^|\n|\s+)(?:\(\d+\)|\[\d+\]|\d+[.)、]|[Qq]\d+[:：]|问题\s*\d+[:：])\s*")
-            .expect("valid numbered question regex")
+        Regex::new(
+            r"(?:^|\n|\s+)(?:\(\d+\)|\[\d+\]|\d+[.)、]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]、|[Qq]\d+[:：]|问题\s*\d+[:：])\s*",
+        )
+        .expect("valid numbered question regex")
     })
 }
 
@@ -187,7 +189,7 @@ fn clause_conjunction_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:[;；]\s*|\s+(?:also|additionally|furthermore|secondly|and\s+also),?\s+|(?:另外|此外|顺便问一下|还有就是|同时请问|第二个问题是)[，,:：\s]*)",
+            r"(?i)(?:[;；]\s*|\s+(?:also|additionally|furthermore|secondly|and\s+also),?\s+|(?:另外|此外|顺便问一下|顺便问下|还有就是|同时请问|同时|另一方面|第二个问题是)[，,:：\s]*)",
         )
         .expect("valid conjunction splitter regex")
     })
@@ -197,7 +199,7 @@ fn synthesis_cue_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\b(?:compare|contrast|versus|\bvs\.?\b|difference\s+between|synthesize|combine\s+both|trade-?offs?\s+between|which\s+is\s+better\s+between)\b|对比|比较两|综合分析|综合上面|两者区别|哪个更好)",
+            r"(?i)(?:\b(?:compare|contrast|versus|\bvs\.?\b|difference\s+between|synthesize|combine\s+both|trade-?offs?\s+between|which\s+is\s+better\s+between)\b|对比|比较两|综合分析|综合上面|两者区别|以及.{1,16}的区别|哪个更好|一方面.{2,24}另一方面)",
         )
         .expect("valid synthesis regex")
     })
@@ -207,7 +209,7 @@ fn coref_premise_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:\b(?:based\s+on\s+(?:that|the\s+above|it)|using\s+(?:that|this|the\s+result)|from\s+(?:that|above)|its\s+[a-z]+|their\s+[a-z]+|where\s+is\s+(?:it|that)|when\s+was\s+(?:it|he|she)|who\s+founded\s+it|what\s+is\s+(?:its|their|that))\b|#[1-9]\b|据此|基于上述|基于此|根据上面|它的|其|前者|后者|上述结果)",
+            r"(?i)(?:\b(?:based\s+on\s+(?:that|the\s+above|it)|using\s+(?:that|this|the\s+result)|from\s+(?:that|above)|its\s+[a-z]+|their\s+[a-z]+|where\s+is\s+(?:it|that)|when\s+was\s+(?:it|he|she)|who\s+founded\s+it|what\s+is\s+(?:its|their|that))\b|#[1-9]\b|据此|基于上述|基于此|根据上面|它的|它|其|前者|后者|上面那个|这种情况|上述结果|这个结果|那个)",
         )
         .expect("valid coref premise regex")
     })
@@ -359,7 +361,36 @@ impl CausalDagDecomposer {
         }
         let trailing = text[start..].trim();
         if !q_segs.is_empty() && trailing.chars().count() >= 6 {
-            q_segs.push(trailing.to_string());
+            let tl = trailing.to_ascii_lowercase();
+            let trailing_is_subrequest = q_segs.len() >= 2
+                || [
+                    "and ",
+                    "also",
+                    "additionally",
+                    "explain",
+                    "describe",
+                    "list ",
+                    "tell ",
+                    "give ",
+                    "compare",
+                    "contrast",
+                    "what ",
+                    "how ",
+                    "why ",
+                    "who ",
+                    "where ",
+                    "when ",
+                    "which ",
+                    "请",
+                    "另外",
+                    "以及",
+                    "并且",
+                ]
+                .iter()
+                .any(|p| tl.starts_with(p) || trailing.starts_with(p));
+            if trailing_is_subrequest {
+                q_segs.push(trailing.to_string());
+            }
         }
         if q_segs.len() >= 2 {
             // Strip leading conjunction connectors like "And ", "Also, ", "另外，" from subsequent questions.

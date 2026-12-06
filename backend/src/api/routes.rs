@@ -23,7 +23,7 @@ use crate::api::dto::{
     InteractiveQueryResponse, InvalidateRequest, InvalidateResponse, LatestBenchmarkResponse,
     ModelDescriptor, ModelListResponse, PersistAction, PersistRequest, PersistResponse,
     PrecisionPresetResponse, QaEvalPresetResponse, QaEvalRequest, QaPresetQuestionItem,
-    QaPresetSeedItem, TracesQueryParams, TracesResponse,
+    QaPresetSeedItem, ShadowAuditRequest, ShadowAuditResponse, TracesQueryParams, TracesResponse,
 };
 use crate::api::state::AppState;
 use crate::benchmarks::{
@@ -142,6 +142,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/admin/stats", get(get_admin_stats))
         .route("/v1/admin/invalidate", post(admin_invalidate))
         .route("/v1/admin/eval-oracle", post(admin_register_eval_oracle))
+        .route("/v1/admin/shadow-audit", post(admin_shadow_audit))
         .route("/v1/edkvm/metrics", get(get_metrics))
         .route("/v1/edkvm/traces", get(get_traces))
         .route("/v1/edkvm/query", post(run_query))
@@ -474,6 +475,11 @@ async fn chat_completions(
                     output_tokens_saved: Some(outcome.output_tokens_saved_est),
                     dag_cached_nodes: Some(outcome.dag_cached_nodes),
                     dag_total_nodes: Some(outcome.dag_node_count),
+                    decision_stage: Some(outcome.decision_stage.to_string()),
+                    reranker_triggered: Some(outcome.reranker_triggered),
+                    reranker_score: outcome.reranker_score,
+                    path_b_anchor_tokens: Some(outcome.path_b_anchor_tokens),
+                    roi_gate_bypassed: Some(outcome.roi_gate_bypassed),
                 },
             };
             (StatusCode::OK, Json(payload)).into_response()
@@ -586,6 +592,11 @@ async fn chat_completions(
             output_tokens_saved: None,
             dag_cached_nodes: None,
             dag_total_nodes: None,
+            decision_stage: None,
+            reranker_triggered: None,
+            reranker_score: None,
+            path_b_anchor_tokens: None,
+            roi_gate_bypassed: None,
         },
     };
 
@@ -604,7 +615,9 @@ async fn chat_completions(
 }
 
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
-    let body = state.shared_gateway.render_prometheus_metrics();
+    let body = state
+        .shared_gateway
+        .render_prometheus_metrics_with_namespaces();
     (
         StatusCode::OK,
         [(
@@ -667,6 +680,41 @@ async fn admin_register_eval_oracle(
     Json(EvalOracleRegisterResponse {
         ok: true,
         registered_keys: count,
+    })
+    .into_response()
+}
+
+async fn admin_shadow_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ShadowAuditRequest>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    let path = match req
+        .hit_path
+        .as_deref()
+        .unwrap_or("ce_reranked")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fast" | "fast_no_ce" | "hit_fast_high_sim" | "hit_fast_roi_bypass" => {
+            crate::core::crc::HitRoutePath::FastNoCe
+        }
+        _ => crate::core::crc::HitRoutePath::CeReranked,
+    };
+    let (updated_lambda, conditional_crc) = state.shared_gateway.record_namespace_hit_shadow_loss(
+        &req.namespace,
+        path,
+        req.risk_score,
+        req.loss,
+    );
+    Json(ShadowAuditResponse {
+        ok: true,
+        namespace: req.namespace,
+        updated_lambda,
+        conditional_crc,
     })
     .into_response()
 }
@@ -857,10 +905,26 @@ async fn update_config(
     State(state): State<AppState>,
     Json(partial): Json<PartialEdkvmConfig>,
 ) -> Json<ConfigUpdateResponse> {
-    let mut engine = state.engine.write().await;
-    let config = engine.update_config(partial);
+    let (config, metrics) = {
+        let mut engine = state.engine.write().await;
+        let config = engine.update_config(partial);
+        let metrics = engine.metrics();
+        (config, metrics)
+    };
     state.shared_gateway.sync_config(&config);
-    let metrics = engine.metrics();
+    if !config.openai_model.trim().is_empty()
+        && state
+            .shared_gateway
+            .admin_stats()
+            .lifecycle
+            .active_model_version
+            != config.openai_model
+    {
+        state
+            .shared_gateway
+            .invalidate_epoch(Some(config.openai_model.clone()))
+            .await;
+    }
     Json(ConfigUpdateResponse { config, metrics })
 }
 

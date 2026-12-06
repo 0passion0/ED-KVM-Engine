@@ -198,6 +198,22 @@ impl WTinyLfuPolicy {
         self.knowledge_epoch
     }
 
+    /// Deterministically advance local epoch to match a higher cluster-wide remote epoch lease.
+    /// Returns `true` if local state was behind and invalidated.
+    pub fn sync_to_epoch(&mut self, remote_epoch: u64, new_model_version: Option<String>) -> bool {
+        if remote_epoch <= self.knowledge_epoch {
+            return false;
+        }
+        self.knowledge_epoch = remote_epoch;
+        if let Some(m) = new_model_version {
+            if !m.trim().is_empty() {
+                self.active_model_version = m.trim().to_string();
+            }
+        }
+        self.total_epoch_invalidations = self.total_epoch_invalidations.saturating_add(1);
+        true
+    }
+
     /// Record a cache hit: update Count-Min Sketch and promote Probation -> Protected.
     pub fn record_access(&mut self, key: &str) {
         self.sketch.increment(key);

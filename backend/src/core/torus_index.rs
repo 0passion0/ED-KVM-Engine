@@ -90,6 +90,8 @@ pub struct TorusLshHnswIndex {
     /// Deterministic sparse Rademacher hyperplanes: `[table][bit] -> Vec<(coord_idx, sign)>`.
     hyperplanes: Vec<Vec<Vec<(usize, f32)>>>,
     plane_dim: usize,
+    embed_model_id: String,
+    vector_dim: usize,
     entry_point: Option<usize>,
     max_level: usize,
 }
@@ -113,8 +115,21 @@ impl TorusLshHnswIndex {
             lsh_tables,
             hyperplanes: Vec::new(),
             plane_dim: 0,
+            embed_model_id: String::new(),
+            vector_dim: 0,
             entry_point: None,
             max_level: 0,
+        }
+    }
+
+    /// Bind this index to a specific `embed_model_id` and `vector_dim`; resets index cleanly on switch.
+    pub fn bind_embed_model(&mut self, embed_model_id: &str, vector_dim: usize) {
+        if self.embed_model_id != embed_model_id
+            || (vector_dim > 0 && self.vector_dim > 0 && self.vector_dim != vector_dim)
+        {
+            self.clear();
+            self.embed_model_id = embed_model_id.to_string();
+            self.vector_dim = vector_dim;
         }
     }
 
@@ -235,6 +250,12 @@ impl TorusLshHnswIndex {
     pub fn upsert(&mut self, scoped_key: &str, partition_key: &str, phase: &[f32]) {
         let dim = phase.len();
         if dim == 0 {
+            return;
+        }
+        if self.vector_dim == 0 {
+            self.vector_dim = dim;
+        } else if self.vector_dim != dim {
+            // Strict dimension isolation: never mix mismatched vector dimensions in HNSW.
             return;
         }
         let unit_xy = Self::phase_to_unit_xy(phase);
@@ -438,7 +459,10 @@ impl TorusLshHnswIndex {
         ef_search: usize,
     ) -> TorusSearchResult {
         let total_indexed = self.nodes.len();
-        if total_indexed == 0 || query_phase.is_empty() {
+        if total_indexed == 0
+            || query_phase.is_empty()
+            || (self.vector_dim > 0 && query_phase.len() != self.vector_dim)
+        {
             return TorusSearchResult {
                 hits: Vec::new(),
                 candidates_visited: 0,

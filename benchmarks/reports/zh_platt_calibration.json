@@ -1,0 +1,12 @@
+{
+  "model": "BAAI/bge-reranker-v2-m3",
+  "dev_pair_count": 90,
+  "dev_pos_count": 52,
+  "dev_neg_count": 38,
+  "mean_pos_raw_logit": 5.3723,
+  "mean_neg_raw_logit": -2.3585,
+  "platt_bias": 0.95166,
+  "platt_temp": 2.06557,
+  "dev_nll_uncalibrated": 0.4654,
+  "dev_nll_calibrated": 0.35566
+}

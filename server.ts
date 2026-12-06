@@ -109,10 +109,48 @@ function proxyToRustBackend(req: Request, res: Response): void {
 }
 
 async function startGateway(): Promise<void> {
-  const rustChild = spawnRustBackend();
+  let rustChild: ChildProcess | null = null;
+  let backendReady = false;
+  let backendError: string | null = null;
+
+  const launchBackend = () => {
+    try {
+      const child = spawnRustBackend();
+      rustChild = child;
+
+      child.on('error', (err) => {
+        backendError = `Failed to spawn Rust backend: ${err.message}`;
+        console.error(`[ED-KVM Gateway] ${backendError}`);
+      });
+
+      child.on('exit', (code, signal) => {
+        backendReady = false;
+        if (signal !== 'SIGINT' && signal !== 'SIGTERM') {
+          backendError = `Rust backend exited (code=${code}, signal=${signal})`;
+          console.error(`[ED-KVM Gateway] ${backendError}`);
+        }
+      });
+
+      waitForBackendReady()
+        .then(() => {
+          backendReady = true;
+          backendError = null;
+          console.log(`[ED-KVM Gateway] Rust backend ready on http://${BACKEND_ADDR}`);
+        })
+        .catch((err) => {
+          backendError = err instanceof Error ? err.message : String(err);
+          console.error(`[ED-KVM Gateway] ${backendError}`);
+        });
+    } catch (err) {
+      backendError = err instanceof Error ? err.message : String(err);
+      console.error(`[ED-KVM Gateway] ${backendError}`);
+    }
+  };
+
+  launchBackend();
 
   const shutdown = (signal: NodeJS.Signals) => {
-    if (!rustChild.killed) {
+    if (rustChild && !rustChild.killed) {
       rustChild.kill(signal);
     }
     process.exit(0);
@@ -120,17 +158,19 @@ async function startGateway(): Promise<void> {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  rustChild.on('exit', (code, signal) => {
-    if (signal !== 'SIGINT' && signal !== 'SIGTERM') {
-      console.error(`[ED-KVM Gateway] Rust backend exited unexpectedly (code=${code}, signal=${signal})`);
-      process.exit(code ?? 1);
+  const app = express();
+  app.get('/healthz', (req, res) => {
+    if (backendReady) {
+      proxyToRustBackend(req, res);
+    } else {
+      res.status(200).json({
+        status: backendError ? 'degraded' : 'starting',
+        gateway: 'ok',
+        backendReady,
+        backendError,
+      });
     }
   });
-
-  await waitForBackendReady();
-
-  const app = express();
-  app.get('/healthz', proxyToRustBackend);
   app.get('/metrics', proxyToRustBackend);
   app.use('/v1', proxyToRustBackend);
 

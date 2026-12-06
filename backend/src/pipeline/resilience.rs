@@ -259,6 +259,16 @@ pub struct CircuitBreakerSnapshot {
     pub fail_open_bypasses: u64,
 }
 
+impl Default for CircuitBreakerSnapshot {
+    fn default() -> Self {
+        Self {
+            state: BreakerState::Closed,
+            trips_total: 0,
+            fail_open_bypasses: 0,
+        }
+    }
+}
+
 /// Execute an async upstream operation with bounded exponential backoff retries.
 pub async fn retry_with_backoff<T, E, F, Fut>(
     max_attempts: usize,

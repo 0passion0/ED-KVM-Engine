@@ -8,7 +8,11 @@ pub mod torus_index;
 pub mod ttt_memory;
 pub mod wtinylfu;
 
-pub use crc::{CalibrationPoint, ConformalRiskController, SerializedCrc};
+pub use crc::{
+    calibrate_conditional_hit_threshold, evaluate_conditional_hit_bound, CalibrationPoint,
+    ConditionalCrcStatus, ConditionalHitCrcBound, ConditionalHitCrcController,
+    ConformalRiskController, HitRoutePath, SerializedCrc,
+};
 pub use dense_embedder::{
     dense_cosine_similarity, lift_dense_to_torus, project_external_embedding,
     update_dense_centroid, LightweightDenseEmbedder, DENSE_EMBED_DIM,

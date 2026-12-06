@@ -155,6 +155,16 @@ pub struct EdkvmResponseMeta {
     pub dag_cached_nodes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dag_total_nodes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reranker_triggered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reranker_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_b_anchor_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roi_gate_bypassed: Option<bool>,
 }
 
 /// Non-streaming `POST /v1/chat/completions` JSON response.
@@ -375,6 +385,27 @@ pub struct EvalOracleRegisterRequest {
 pub struct EvalOracleRegisterResponse {
     pub ok: bool,
     pub registered_keys: usize,
+}
+
+/// Request payload for `POST /v1/admin/shadow-audit` (Phase 4 Per-Namespace Hit-Only OCRC feedback).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowAuditRequest {
+    pub namespace: String,
+    #[serde(default)]
+    pub hit_path: Option<String>,
+    pub risk_score: f64,
+    pub loss: f64,
+}
+
+/// Response payload for `POST /v1/admin/shadow-audit`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowAuditResponse {
+    pub ok: bool,
+    pub namespace: String,
+    pub updated_lambda: f64,
+    pub conditional_crc: crate::core::crc::ConditionalCrcStatus,
 }
 
 /// Re-export for route type signatures.

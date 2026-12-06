@@ -492,6 +492,12 @@ pub struct EdkvmConfig {
     #[serde(default = "default_embedding_model")]
     pub embedding_model: String,
     #[serde(default)]
+    pub embed_model_id: String,
+    #[serde(default)]
+    pub embed_vector_dim: usize,
+    #[serde(default = "default_true")]
+    pub hnsw_storage_fp16: bool,
+    #[serde(default)]
     pub enable_l2_global_sharing: bool,
     #[serde(default = "default_true")]
     pub enable_dag_partial_hit: bool,
@@ -507,10 +513,64 @@ pub struct EdkvmConfig {
     pub redis_url: String,
     #[serde(default = "default_rate_limit_rps")]
     pub rate_limit_rps: u32,
+    #[serde(default)]
+    pub reranker_base_url: String,
+    #[serde(default)]
+    pub onnx_model_path: String,
+    #[serde(default)]
+    pub onnx_tokenizer_path: String,
+    #[serde(default = "default_reranker_model")]
+    pub reranker_model: String,
+    #[serde(default = "default_reranker_grey_low")]
+    pub reranker_grey_low: f64,
+    #[serde(default = "default_reranker_grey_high")]
+    pub reranker_grey_high: f64,
+    #[serde(default = "default_reranker_top_k")]
+    pub reranker_top_k: usize,
+    #[serde(default = "default_reranker_timeout_ms")]
+    pub reranker_timeout_ms: u64,
+    #[serde(default = "default_reranker_max_length")]
+    pub reranker_max_length: usize,
+    #[serde(default)]
+    pub reranker_platt_bias: Option<f64>,
+    #[serde(default)]
+    pub reranker_platt_temp: Option<f64>,
+    #[serde(default = "default_crc_risk_threshold")]
+    pub crc_risk_threshold: f64,
+    #[serde(default = "default_crc_alpha_hit")]
+    pub crc_alpha_hit: f64,
+    #[serde(default = "default_crc_fast_risk_threshold")]
+    pub crc_fast_risk_threshold: f64,
+    #[serde(default = "default_true")]
+    pub enable_cost_aware_roi_gate: bool,
+    #[serde(default = "default_input_price_per_1m")]
+    pub input_price_per_1m: f64,
+    #[serde(default = "default_output_price_per_1m")]
+    pub output_price_per_1m: f64,
+    #[serde(default = "default_rerank_cost_per_1m")]
+    pub rerank_cost_per_1m: f64,
+    #[serde(default = "default_roi_safety_multiplier")]
+    pub roi_safety_multiplier: f64,
+    #[serde(default = "default_roi_default_output_tokens")]
+    pub roi_default_output_tokens: f64,
+    #[serde(default = "default_fusion_w_ce")]
+    pub fusion_w_ce: f64,
+    #[serde(default = "default_fusion_w_cosine")]
+    pub fusion_w_cosine: f64,
+    #[serde(default = "default_fusion_w_entity")]
+    pub fusion_w_entity: f64,
+    #[serde(default = "default_fusion_w_clifford")]
+    pub fusion_w_clifford: f64,
+    #[serde(default = "default_fusion_w_interrogative")]
+    pub fusion_w_interrogative: f64,
+    #[serde(default = "default_fusion_w_decay")]
+    pub fusion_w_decay: f64,
+    #[serde(default = "default_fusion_w_sparse")]
+    pub fusion_w_sparse: f64,
 }
 
 fn default_embedding_model() -> String {
-    "bge-small-zh-v1.5".to_string()
+    "BAAI/bge-m3".to_string()
 }
 
 fn default_l2_capacity() -> usize {
@@ -525,6 +585,90 @@ fn default_rate_limit_rps() -> u32 {
     200
 }
 
+fn default_reranker_model() -> String {
+    "Xenova/bge-reranker-base".to_string()
+}
+
+fn default_reranker_grey_low() -> f64 {
+    0.78
+}
+
+fn default_reranker_grey_high() -> f64 {
+    0.95
+}
+
+fn default_reranker_top_k() -> usize {
+    2
+}
+
+fn default_reranker_timeout_ms() -> u64 {
+    60
+}
+
+fn default_reranker_max_length() -> usize {
+    256
+}
+
+fn default_crc_risk_threshold() -> f64 {
+    0.16
+}
+
+fn default_crc_alpha_hit() -> f64 {
+    0.05
+}
+
+fn default_crc_fast_risk_threshold() -> f64 {
+    0.16
+}
+
+fn default_input_price_per_1m() -> f64 {
+    2.50
+}
+
+fn default_output_price_per_1m() -> f64 {
+    10.00
+}
+
+fn default_rerank_cost_per_1m() -> f64 {
+    45.0
+}
+
+fn default_roi_safety_multiplier() -> f64 {
+    1.5
+}
+
+fn default_roi_default_output_tokens() -> f64 {
+    180.0
+}
+
+fn default_fusion_w_ce() -> f64 {
+    0.48
+}
+
+fn default_fusion_w_cosine() -> f64 {
+    0.12
+}
+
+fn default_fusion_w_entity() -> f64 {
+    0.14
+}
+
+fn default_fusion_w_clifford() -> f64 {
+    0.18
+}
+
+fn default_fusion_w_interrogative() -> f64 {
+    0.05
+}
+
+fn default_fusion_w_decay() -> f64 {
+    0.03
+}
+
+fn default_fusion_w_sparse() -> f64 {
+    0.06
+}
+
 impl Default for EdkvmConfig {
     fn default() -> Self {
         let enable_l2_global_sharing = std::env::var("EDKVM_ENABLE_L2_SHARING")
@@ -535,19 +679,45 @@ impl Default for EdkvmConfig {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or_else(default_rate_limit_rps);
+        let reranker_timeout_ms = std::env::var("EDKVM_RERANKER_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(default_reranker_timeout_ms);
+        let reranker_top_k = std::env::var("EDKVM_RERANKER_TOP_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(default_reranker_top_k);
+        let hnsw_storage_fp16 = std::env::var("EDKVM_HNSW_STORAGE_FP16")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let reranker_max_length = std::env::var("EDKVM_RERANKER_MAX_LENGTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(default_reranker_max_length);
+        let embedding_model =
+            std::env::var("EMBEDDING_MODEL").unwrap_or_else(|_| default_embedding_model());
+        let embed_model_id = std::env::var("EDKVM_EMBED_MODEL_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| embedding_model.clone());
+        let embed_vector_dim = std::env::var("EDKVM_EMBED_VECTOR_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         Self {
             fhrr_dim: 256,
             stalk_dim: 48,
             edge_dim: 12,
             hidden_dim: 96,
-            alpha: 0.06,
+            alpha: 0.05,
             lambda_max: 4.0,
             surg_ratio: 2.35,
             crc_step_size: 0.08,
             w1: 1.0,
             w2: 0.65,
             edge_thresh: 0.14,
-            audit_prob: 0.06,
+            audit_prob: 0.04,
             oracle_provider: OracleProvider::Mock,
             openai_base_url: std::env::var("OPENAI_BASE_URL")
                 .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
@@ -566,8 +736,10 @@ impl Default for EdkvmConfig {
             enable_wal: false,
             encoding_mode: EncodingMode::HybridDenseSymbolic,
             embedding_base_url: std::env::var("EMBEDDING_BASE_URL").unwrap_or_default(),
-            embedding_model: std::env::var("EMBEDDING_MODEL")
-                .unwrap_or_else(|_| default_embedding_model()),
+            embedding_model,
+            embed_model_id,
+            embed_vector_dim,
+            hnsw_storage_fp16,
             enable_l2_global_sharing,
             enable_dag_partial_hit: true,
             enable_semantic_singleflight: true,
@@ -576,11 +748,62 @@ impl Default for EdkvmConfig {
             postgres_url: std::env::var("DATABASE_URL").unwrap_or_default(),
             redis_url: std::env::var("REDIS_URL").unwrap_or_default(),
             rate_limit_rps,
+            reranker_base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
+            onnx_model_path: std::env::var("EDKVM_ONNX_MODEL_PATH").unwrap_or_default(),
+            onnx_tokenizer_path: std::env::var("EDKVM_ONNX_TOKENIZER_PATH").unwrap_or_default(),
+            reranker_model: std::env::var("RERANKER_MODEL")
+                .unwrap_or_else(|_| default_reranker_model()),
+            reranker_grey_low: default_reranker_grey_low(),
+            reranker_grey_high: default_reranker_grey_high(),
+            reranker_top_k,
+            reranker_timeout_ms,
+            reranker_max_length,
+            reranker_platt_bias: None,
+            reranker_platt_temp: None,
+            crc_risk_threshold: default_crc_risk_threshold(),
+            crc_alpha_hit: default_crc_alpha_hit(),
+            crc_fast_risk_threshold: default_crc_fast_risk_threshold(),
+            enable_cost_aware_roi_gate: true,
+            input_price_per_1m: std::env::var("EDKVM_INPUT_PRICE_PER_1M")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_input_price_per_1m),
+            output_price_per_1m: std::env::var("EDKVM_OUTPUT_PRICE_PER_1M")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_output_price_per_1m),
+            rerank_cost_per_1m: std::env::var("EDKVM_RERANK_COST_PER_1M")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_rerank_cost_per_1m),
+            roi_safety_multiplier: std::env::var("EDKVM_ROI_SAFETY_MULTIPLIER")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_roi_safety_multiplier),
+            roi_default_output_tokens: default_roi_default_output_tokens(),
+            fusion_w_ce: default_fusion_w_ce(),
+            fusion_w_cosine: default_fusion_w_cosine(),
+            fusion_w_entity: default_fusion_w_entity(),
+            fusion_w_clifford: default_fusion_w_clifford(),
+            fusion_w_interrogative: default_fusion_w_interrogative(),
+            fusion_w_decay: default_fusion_w_decay(),
+            fusion_w_sparse: default_fusion_w_sparse(),
         }
     }
 }
 
 impl EdkvmConfig {
+    /// Canonical active embedding model identifier used to isolate L1/WAL/pgvector spaces.
+    pub fn effective_embed_model_id(&self) -> String {
+        if !self.embed_model_id.trim().is_empty() {
+            self.embed_model_id.trim().to_string()
+        } else if !self.embedding_model.trim().is_empty() {
+            self.embedding_model.trim().to_string()
+        } else {
+            "local-dense-128d".to_string()
+        }
+    }
+
     /// Clamp tunable conformal and threshold hyperparameters into mathematically safe bounds.
     pub fn clamp_invariants(&mut self) {
         self.alpha = self.alpha.clamp(0.01, 0.49);
@@ -592,6 +815,31 @@ impl EdkvmConfig {
         self.l2_capacity = self.l2_capacity.clamp(16, 1_000_000);
         self.l2_similarity_threshold = self.l2_similarity_threshold.clamp(0.50, 0.995);
         self.rate_limit_rps = self.rate_limit_rps.clamp(1, 100_000);
+        self.reranker_grey_low = self.reranker_grey_low.clamp(0.55, 0.96);
+        self.reranker_grey_high = self
+            .reranker_grey_high
+            .clamp(self.reranker_grey_low + 0.02, 0.995);
+        self.reranker_top_k = self.reranker_top_k.clamp(1, 10);
+        self.reranker_timeout_ms = self.reranker_timeout_ms.clamp(5, 5_000);
+        self.reranker_max_length = self.reranker_max_length.clamp(64, 512);
+        if let Some(t) = self.reranker_platt_temp {
+            self.reranker_platt_temp = Some(t.clamp(0.05, 50.0));
+        }
+        self.crc_risk_threshold = self.crc_risk_threshold.clamp(0.03, 0.85);
+        self.crc_alpha_hit = self.crc_alpha_hit.clamp(0.01, 0.25);
+        self.crc_fast_risk_threshold = self.crc_fast_risk_threshold.clamp(0.03, 0.85);
+        self.input_price_per_1m = self.input_price_per_1m.clamp(0.0, 500.0);
+        self.output_price_per_1m = self.output_price_per_1m.clamp(0.0, 1_000.0);
+        self.rerank_cost_per_1m = self.rerank_cost_per_1m.clamp(0.0, 500.0);
+        self.roi_safety_multiplier = self.roi_safety_multiplier.clamp(1.0, 10.0);
+        self.roi_default_output_tokens = self.roi_default_output_tokens.clamp(8.0, 8_192.0);
+        self.fusion_w_ce = self.fusion_w_ce.clamp(0.0, 1.0);
+        self.fusion_w_cosine = self.fusion_w_cosine.clamp(0.0, 1.0);
+        self.fusion_w_entity = self.fusion_w_entity.clamp(0.0, 1.0);
+        self.fusion_w_clifford = self.fusion_w_clifford.clamp(0.0, 1.0);
+        self.fusion_w_interrogative = self.fusion_w_interrogative.clamp(0.0, 1.0);
+        self.fusion_w_decay = self.fusion_w_decay.clamp(0.0, 1.0);
+        self.fusion_w_sparse = self.fusion_w_sparse.clamp(0.0, 1.0);
     }
 }
 
@@ -621,6 +869,9 @@ pub struct PartialEdkvmConfig {
     pub encoding_mode: Option<EncodingMode>,
     pub embedding_base_url: Option<String>,
     pub embedding_model: Option<String>,
+    pub embed_model_id: Option<String>,
+    pub embed_vector_dim: Option<usize>,
+    pub hnsw_storage_fp16: Option<bool>,
     pub enable_l2_global_sharing: Option<bool>,
     pub enable_dag_partial_hit: Option<bool>,
     pub enable_semantic_singleflight: Option<bool>,
@@ -629,6 +880,33 @@ pub struct PartialEdkvmConfig {
     pub postgres_url: Option<String>,
     pub redis_url: Option<String>,
     pub rate_limit_rps: Option<u32>,
+    pub reranker_base_url: Option<String>,
+    pub onnx_model_path: Option<String>,
+    pub onnx_tokenizer_path: Option<String>,
+    pub reranker_model: Option<String>,
+    pub reranker_grey_low: Option<f64>,
+    pub reranker_grey_high: Option<f64>,
+    pub reranker_top_k: Option<usize>,
+    pub reranker_timeout_ms: Option<u64>,
+    pub reranker_max_length: Option<usize>,
+    pub reranker_platt_bias: Option<f64>,
+    pub reranker_platt_temp: Option<f64>,
+    pub crc_risk_threshold: Option<f64>,
+    pub crc_alpha_hit: Option<f64>,
+    pub crc_fast_risk_threshold: Option<f64>,
+    pub enable_cost_aware_roi_gate: Option<bool>,
+    pub input_price_per_1m: Option<f64>,
+    pub output_price_per_1m: Option<f64>,
+    pub rerank_cost_per_1m: Option<f64>,
+    pub roi_safety_multiplier: Option<f64>,
+    pub roi_default_output_tokens: Option<f64>,
+    pub fusion_w_ce: Option<f64>,
+    pub fusion_w_cosine: Option<f64>,
+    pub fusion_w_entity: Option<f64>,
+    pub fusion_w_clifford: Option<f64>,
+    pub fusion_w_interrogative: Option<f64>,
+    pub fusion_w_decay: Option<f64>,
+    pub fusion_w_sparse: Option<f64>,
 }
 
 /// Adversarial benchmark dimension label.

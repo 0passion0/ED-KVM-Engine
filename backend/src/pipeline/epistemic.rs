@@ -307,6 +307,22 @@ pub fn assess_epistemic_scope(
         };
     }
 
+    // Dimension 1b: Trivial < 4-char opaque tokens (e.g., "NS", "ok", "yes", "1") carry no
+    // self-contained semantic intent and must never pollute cross-user shared KV cache.
+    if query.trim().chars().count() < 4 {
+        return EpistemicAssessment {
+            tier: CacheTier::Bypass,
+            half_life: TemporalHalfLife::ZeroVolatile,
+            half_life_secs: 0.0,
+            effective_namespace: scope.namespace_key(config.strict_tenant_isolation),
+            decontextualized_query: query.trim().to_string(),
+            content_key_query: query.trim().to_string(),
+            was_decontextualized: false,
+            style_directive: None,
+            taint_reason: Some("TRIVIAL_OPAQUE_QUERY".to_string()),
+        };
+    }
+
     // Dimension 3: Decontextualization promotion for general multi-turn follow-ups.
     let (decontextualized_query, was_decontextualized) =
         decontextualize_followup(query, scope.multi_turn_context.as_deref());
@@ -382,11 +398,13 @@ pub fn assess_epistemic_scope(
             Some("TENANT_ISOLATION_POLICY".to_string()),
         )
     } else {
-        (
-            CacheTier::L2GlobalShared,
-            "global::l2_shared".to_string(),
-            None,
-        )
+        let l2_ns = if scope.system_fingerprint != "default" && !scope.system_fingerprint.is_empty()
+        {
+            format!("global::l2_shared::{}", scope.system_fingerprint)
+        } else {
+            "global::l2_shared".to_string()
+        };
+        (CacheTier::L2GlobalShared, l2_ns, None)
     };
 
     EpistemicAssessment {

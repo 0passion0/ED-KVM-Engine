@@ -172,6 +172,10 @@ struct WalRecord {
     lsn: u64,
     timestamp: u64,
     checksum: u32,
+    #[serde(default)]
+    embed_model_id: String,
+    #[serde(default)]
+    vector_dim: usize,
     payload: WalOp,
 }
 
@@ -181,12 +185,14 @@ impl WalRecord {
         crate::core::fhrr::fnv1a32(&format!("{lsn}:{encoded}"))
     }
 
-    fn new(lsn: u64, payload: WalOp) -> Self {
+    fn new(lsn: u64, embed_model_id: String, vector_dim: usize, payload: WalOp) -> Self {
         let checksum = Self::compute_checksum(lsn, &payload);
         Self {
             lsn,
             timestamp: current_epoch_ms(),
             checksum,
+            embed_model_id,
+            vector_dim,
             payload,
         }
     }
@@ -203,6 +209,10 @@ struct FullCheckpointPayload {
     saved_at: u64,
     #[serde(default)]
     base_lsn: u64,
+    #[serde(default)]
+    embed_model_id: String,
+    #[serde(default)]
+    vector_dim: usize,
     config: EdkvmConfig,
     fhrr: FhrrSerializedState,
     ttt: SerializedDomainShardedTtt,
@@ -524,7 +534,12 @@ impl EdkvmEngine {
             return;
         }
         self.wal_lsn = self.wal_lsn.saturating_add(1);
-        let record = WalRecord::new(self.wal_lsn, op);
+        let record = WalRecord::new(
+            self.wal_lsn,
+            self.config.effective_embed_model_id(),
+            self.config.embed_vector_dim,
+            op,
+        );
         if let Ok(val) = serde_json::to_value(&record) {
             if let Ok(bytes) = self
                 .store
@@ -607,7 +622,21 @@ impl EdkvmEngine {
             self.config.embedding_base_url = url;
         }
         if let Some(model) = partial.embedding_model {
-            self.config.embedding_model = model;
+            let sync_id = self.config.embed_model_id.is_empty()
+                || self.config.embed_model_id == self.config.embedding_model;
+            self.config.embedding_model = model.clone();
+            if sync_id && partial.embed_model_id.is_none() {
+                self.config.embed_model_id = model;
+            }
+        }
+        if let Some(id) = partial.embed_model_id {
+            self.config.embed_model_id = id;
+        }
+        if let Some(dim) = partial.embed_vector_dim {
+            self.config.embed_vector_dim = dim;
+        }
+        if let Some(fp16) = partial.hnsw_storage_fp16 {
+            self.config.hnsw_storage_fp16 = fp16;
         }
         if let Some(v) = partial.enable_l2_global_sharing {
             self.config.enable_l2_global_sharing = v;
@@ -632,6 +661,87 @@ impl EdkvmEngine {
         }
         if let Some(rps) = partial.rate_limit_rps {
             self.config.rate_limit_rps = rps;
+        }
+        if let Some(v) = partial.reranker_base_url {
+            self.config.reranker_base_url = v;
+        }
+        if let Some(v) = partial.onnx_model_path {
+            self.config.onnx_model_path = v;
+        }
+        if let Some(v) = partial.onnx_tokenizer_path {
+            self.config.onnx_tokenizer_path = v;
+        }
+        if let Some(v) = partial.reranker_model {
+            self.config.reranker_model = v;
+        }
+        if let Some(v) = partial.reranker_grey_low {
+            self.config.reranker_grey_low = v;
+        }
+        if let Some(v) = partial.reranker_grey_high {
+            self.config.reranker_grey_high = v;
+        }
+        if let Some(v) = partial.reranker_top_k {
+            self.config.reranker_top_k = v;
+        }
+        if let Some(v) = partial.reranker_timeout_ms {
+            self.config.reranker_timeout_ms = v;
+        }
+        if let Some(v) = partial.reranker_max_length {
+            self.config.reranker_max_length = v;
+        }
+        if let Some(v) = partial.reranker_platt_bias {
+            self.config.reranker_platt_bias = Some(v);
+        }
+        if let Some(v) = partial.reranker_platt_temp {
+            self.config.reranker_platt_temp = Some(v);
+        }
+        if let Some(v) = partial.crc_risk_threshold {
+            self.config.crc_risk_threshold = v;
+        }
+        if let Some(v) = partial.crc_alpha_hit {
+            self.config.crc_alpha_hit = v;
+        }
+        if let Some(v) = partial.crc_fast_risk_threshold {
+            self.config.crc_fast_risk_threshold = v;
+        }
+        if let Some(v) = partial.enable_cost_aware_roi_gate {
+            self.config.enable_cost_aware_roi_gate = v;
+        }
+        if let Some(v) = partial.input_price_per_1m {
+            self.config.input_price_per_1m = v;
+        }
+        if let Some(v) = partial.output_price_per_1m {
+            self.config.output_price_per_1m = v;
+        }
+        if let Some(v) = partial.rerank_cost_per_1m {
+            self.config.rerank_cost_per_1m = v;
+        }
+        if let Some(v) = partial.roi_safety_multiplier {
+            self.config.roi_safety_multiplier = v;
+        }
+        if let Some(v) = partial.roi_default_output_tokens {
+            self.config.roi_default_output_tokens = v;
+        }
+        if let Some(v) = partial.fusion_w_ce {
+            self.config.fusion_w_ce = v;
+        }
+        if let Some(v) = partial.fusion_w_cosine {
+            self.config.fusion_w_cosine = v;
+        }
+        if let Some(v) = partial.fusion_w_entity {
+            self.config.fusion_w_entity = v;
+        }
+        if let Some(v) = partial.fusion_w_clifford {
+            self.config.fusion_w_clifford = v;
+        }
+        if let Some(v) = partial.fusion_w_interrogative {
+            self.config.fusion_w_interrogative = v;
+        }
+        if let Some(v) = partial.fusion_w_decay {
+            self.config.fusion_w_decay = v;
+        }
+        if let Some(v) = partial.fusion_w_sparse {
+            self.config.fusion_w_sparse = v;
         }
 
         self.config.clamp_invariants();
@@ -1956,6 +2066,8 @@ impl EdkvmEngine {
             version: 1,
             saved_at,
             base_lsn: self.wal_lsn,
+            embed_model_id: self.config.effective_embed_model_id(),
+            vector_dim: self.config.embed_vector_dim,
             config: self.config.clone(),
             fhrr: self.encoder.serialize(),
             ttt: self.ttt_mem.serialize(),
@@ -2001,6 +2113,8 @@ impl EdkvmEngine {
     pub fn load_checkpoint(&mut self) -> EdkvmResult<bool> {
         let mut loaded_base = false;
         let mut base_lsn = 0_u64;
+        let active_embed_id = self.config.effective_embed_model_id();
+        let active_dim = self.config.embed_vector_dim;
 
         if let Some(raw) = self
             .store
@@ -2011,7 +2125,10 @@ impl EdkvmEngine {
                     "corrupted checkpoint structure: {err}"
                 ))
             })?;
-            if payload.version == 1 {
+            let embed_compatible = (payload.embed_model_id.is_empty()
+                || payload.embed_model_id == active_embed_id)
+                && (payload.vector_dim == 0 || active_dim == 0 || payload.vector_dim == active_dim);
+            if payload.version == 1 && embed_compatible {
                 base_lsn = payload.base_lsn;
                 self.wal_lsn = base_lsn;
                 self.encoder = FhrrEncoder::deserialize(payload.fhrr);
@@ -2054,6 +2171,14 @@ impl EdkvmEngine {
                 continue;
             };
             if !rec.is_checksum_valid() {
+                skipped += 1;
+                continue;
+            }
+            if !rec.embed_model_id.is_empty() && rec.embed_model_id != active_embed_id {
+                skipped += 1;
+                continue;
+            }
+            if rec.vector_dim > 0 && active_dim > 0 && rec.vector_dim != active_dim {
                 skipped += 1;
                 continue;
             }

@@ -9,10 +9,13 @@ pub mod guard;
 pub mod judge;
 pub mod neuro_symbolic;
 pub mod parser;
+pub mod reranker;
 pub mod resilience;
+pub mod roi_gate;
 pub mod shared_cache;
 pub mod singleflight;
 pub mod tech_qa;
+pub mod zh_nlp;
 
 pub use dag::{
     atomize_full_response, CausalDagDecomposer, CausalDagEdge, CausalDagNode, CausalQueryDag,
@@ -28,19 +31,26 @@ pub use epistemic::{
     temporal_decay_weight, CacheTier, EpistemicAssessment, TemporalHalfLife,
 };
 pub use fusion::{DualTrackFusionEngine, FusedAnswer};
-pub use guard::{RequestScope, SecurityGuard};
+pub use guard::{
+    compute_soft_risk_vector, evaluate_hard_vetoes, extract_symbolic_fingerprint,
+    verify_symbolic_equivalence, HardVetoReason, InterrogativeType, RequestScope,
+    RiskFusionWeights, SecurityGuard, SoftRiskVector, SymbolicFingerprint, SymbolicGuardVerdict,
+};
 pub use judge::IntelligenceJudge;
 pub use parser::{ParsedSemantics, QueryParser};
+pub use reranker::{CrossEncoderScore, GreyZoneReranker, RerankerConfig, RerankerStats};
 pub use resilience::{
     retry_with_backoff, ApiKeyAuthenticator, BreakerState, CircuitBreaker, CircuitBreakerSnapshot,
     TokenBucketLimiter,
 };
+pub use roi_gate::{
+    estimate_grey_zone_hit_prob, infer_model_pricing_usd_per_1m, CostAwareRoiGate, RoiGateConfig,
+    RoiGateDecision, RoiGateStats,
+};
 pub use shared_cache::{
-    canonical_cache_key, extract_symbolic_fingerprint, verify_symbolic_equivalence,
-    AdminStatsSnapshot, InterrogativeType, SharedGatewayOutcome, SharedKvGateway,
-    SymbolicFingerprint, SymbolicGuardVerdict,
+    canonical_cache_key, AdminStatsSnapshot, RejectionBreakdown, SharedGatewayOutcome,
+    SharedKvGateway,
 };
 pub use singleflight::{
-    FlightTicket, InFlightSignature, LeaderGuard, SemanticSingleflight, SingleflightPayload,
-    SingleflightStats,
+    FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightPayload, SingleflightStats,
 };

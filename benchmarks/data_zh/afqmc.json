@@ -1,0 +1,1412 @@
+{
+  "name": "afqmc",
+  "source": {
+    "dataset": "C-MTEB/AFQMC",
+    "config": "default",
+    "split": "validation",
+    "lodo_blind_only": true
+  },
+  "dev": [],
+  "blind_test": [
+    {
+      "id": "afqmc_0",
+      "dataset": "afqmc",
+      "sentence1": "双十一花呗提额在哪",
+      "sentence2": "里可以提花呗额度",
+      "label": 0
+    },
+    {
+      "id": "afqmc_1",
+      "dataset": "afqmc",
+      "sentence1": "花呗支持高铁票支付吗",
+      "sentence2": "为什么友付宝不支持花呗付款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_2",
+      "dataset": "afqmc",
+      "sentence1": "我的蚂蚁花呗支付金额怎么会有限制",
+      "sentence2": "我到支付宝实体店消费用花呗支付受金额限制",
+      "label": 1
+    },
+    {
+      "id": "afqmc_3",
+      "dataset": "afqmc",
+      "sentence1": "为什么有花呗额度不能分期付款",
+      "sentence2": "花呗分期额度不足",
+      "label": 0
+    },
+    {
+      "id": "afqmc_4",
+      "dataset": "afqmc",
+      "sentence1": "赠品不能设置用花呗付款",
+      "sentence2": "怎么不能花呗分期付款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_5",
+      "dataset": "afqmc",
+      "sentence1": "为什么这个订单不可以花呗支付",
+      "sentence2": "为什么支付时没有出现用花呗支付",
+      "label": 1
+    },
+    {
+      "id": "afqmc_6",
+      "dataset": "afqmc",
+      "sentence1": "使用了花呗没有记录",
+      "sentence2": "银行扣了，还款，花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_7",
+      "dataset": "afqmc",
+      "sentence1": "一个身份证能办几个花呗",
+      "sentence2": "花呗身份验证为何不亮",
+      "label": 0
+    },
+    {
+      "id": "afqmc_8",
+      "dataset": "afqmc",
+      "sentence1": "花呗咋扫不上",
+      "sentence2": "花呗扫一扫不能付钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_9",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗额度为什么还没有增长",
+      "sentence2": "为什么花呗额度才有***块",
+      "label": 0
+    },
+    {
+      "id": "afqmc_10",
+      "dataset": "afqmc",
+      "sentence1": "花呗收款额度限制",
+      "sentence2": "收钱码，对花呗支付的金额有限制吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_11",
+      "dataset": "afqmc",
+      "sentence1": "为什么我的借呗跟花呗不见了",
+      "sentence2": "我现在登陆后以前的花呗，借呗，余额宝里的钱都不见了怎么办",
+      "label": 0
+    },
+    {
+      "id": "afqmc_12",
+      "dataset": "afqmc",
+      "sentence1": "我的账号是新号，为什么花呗是以前的号码",
+      "sentence2": "花呗号吗是以前的号码",
+      "label": 1
+    },
+    {
+      "id": "afqmc_13",
+      "dataset": "afqmc",
+      "sentence1": "花呗提前分期利息怎么算",
+      "sentence2": "花呗分期提前结清会有手续费吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_14",
+      "dataset": "afqmc",
+      "sentence1": "记错借呗的还款日期 这几天没去注意 怎么办",
+      "sentence2": "支付借呗怎么修改还款日期",
+      "label": 0
+    },
+    {
+      "id": "afqmc_15",
+      "dataset": "afqmc",
+      "sentence1": "***月份的花呗为什么出现在***月份的账单里",
+      "sentence2": "花呗的往期账单怎么查",
+      "label": 0
+    },
+    {
+      "id": "afqmc_16",
+      "dataset": "afqmc",
+      "sentence1": "为什么借呗开通了又自动关闭了",
+      "sentence2": "还了钱关闭借呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_17",
+      "dataset": "afqmc",
+      "sentence1": "为什么借呗会收回去",
+      "sentence2": "为什么我这次借呗利益这么高",
+      "label": 0
+    },
+    {
+      "id": "afqmc_18",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗能自己还钱吗",
+      "sentence2": "借呗还钱设置卡",
+      "label": 0
+    },
+    {
+      "id": "afqmc_19",
+      "dataset": "afqmc",
+      "sentence1": "之前有逾期账单，，什么时候才能用花呗",
+      "sentence2": "花呗逾期后多久能用",
+      "label": 1
+    },
+    {
+      "id": "afqmc_20",
+      "dataset": "afqmc",
+      "sentence1": "花呗遇期了我以都还清了怎么还不能使用",
+      "sentence2": "花呗已还清，还是不能使用",
+      "label": 1
+    },
+    {
+      "id": "afqmc_21",
+      "dataset": "afqmc",
+      "sentence1": "可是我不喜欢这个网商贷款",
+      "sentence2": "不想要网贷商，给我关闭吧",
+      "label": 0
+    },
+    {
+      "id": "afqmc_22",
+      "dataset": "afqmc",
+      "sentence1": "我开通花呗的手机号坏了，现在换了手机号怎么找回原来的号",
+      "sentence2": "我以前的号码开通的支付宝，然后号码不用了，现在我开花呗要用不用的号码，能解决么",
+      "label": 1
+    },
+    {
+      "id": "afqmc_23",
+      "dataset": "afqmc",
+      "sentence1": "借呗开下呗",
+      "sentence2": "开通借呗年龄",
+      "label": 0
+    },
+    {
+      "id": "afqmc_24",
+      "dataset": "afqmc",
+      "sentence1": "可以关闭花呗",
+      "sentence2": "来关闭花呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_25",
+      "dataset": "afqmc",
+      "sentence1": "我的商家花呗收钱码为什么不能开通",
+      "sentence2": "花呗还清了，为啥还是不能开通",
+      "label": 0
+    },
+    {
+      "id": "afqmc_26",
+      "dataset": "afqmc",
+      "sentence1": "支付宝里找不到花呗",
+      "sentence2": "怎么找不到花呗页面",
+      "label": 0
+    },
+    {
+      "id": "afqmc_27",
+      "dataset": "afqmc",
+      "sentence1": "花呗显示另一个号码已开通花呗怎么办",
+      "sentence2": "我的蚂蚁花呗在另一个号，号我忘了怎么办",
+      "label": 0
+    },
+    {
+      "id": "afqmc_28",
+      "dataset": "afqmc",
+      "sentence1": "借呗授权取消了还能再次授权借呗吗",
+      "sentence2": "借呗授权不小心关闭还能在授权吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_29",
+      "dataset": "afqmc",
+      "sentence1": "怎么用蚂蚁借呗",
+      "sentence2": "怎么样才可以用借呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_30",
+      "dataset": "afqmc",
+      "sentence1": "借呗升级网商贷要多少时间",
+      "sentence2": "网商贷跳至借呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_31",
+      "dataset": "afqmc",
+      "sentence1": "我为什么还没发使用花呗",
+      "sentence2": "我怎么没有蚂蚁花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_32",
+      "dataset": "afqmc",
+      "sentence1": "帮我把借呗提额吧！不够用",
+      "sentence2": "借呗用了一年了。一点额度不给提",
+      "label": 1
+    },
+    {
+      "id": "afqmc_33",
+      "dataset": "afqmc",
+      "sentence1": "我在国外才回国钱己还完可以开通花呗吗",
+      "sentence2": "能把我花呗开通吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_34",
+      "dataset": "afqmc",
+      "sentence1": "为什么我的花呗还清了还在让我还",
+      "sentence2": "退款成功了为什么还要扣我花呗的钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_35",
+      "dataset": "afqmc",
+      "sentence1": "花呗提示未出账，还款是什么时候还",
+      "sentence2": "今天用花呗买了 什么时候还款",
+      "label": 1
+    },
+    {
+      "id": "afqmc_36",
+      "dataset": "afqmc",
+      "sentence1": "订单退款成功了，为什么仍然要还花呗",
+      "sentence2": "退款到了花呗，为什么还要还款",
+      "label": 1
+    },
+    {
+      "id": "afqmc_37",
+      "dataset": "afqmc",
+      "sentence1": "怎么解除借呗的详细信息",
+      "sentence2": "怎么把借呗记录删除",
+      "label": 0
+    },
+    {
+      "id": "afqmc_38",
+      "dataset": "afqmc",
+      "sentence1": "我用花呗交了电费，咋办",
+      "sentence2": "交电费用花呗不给积分",
+      "label": 0
+    },
+    {
+      "id": "afqmc_39",
+      "dataset": "afqmc",
+      "sentence1": "为什么用花呗付款了，显示没付款",
+      "sentence2": "花呗支付，显示未付款",
+      "label": 1
+    },
+    {
+      "id": "afqmc_40",
+      "dataset": "afqmc",
+      "sentence1": "我的蚂蚁花呗自动还款失败，可是银行卡的钱被扣了，那我是还还了吗",
+      "sentence2": "花呗自动还款失败，但款没退回",
+      "label": 1
+    },
+    {
+      "id": "afqmc_41",
+      "dataset": "afqmc",
+      "sentence1": "我是买家扫码了，显示不支持花呗支付",
+      "sentence2": "使用花呗支付为什么都是显示不支持花呗付款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_42",
+      "dataset": "afqmc",
+      "sentence1": "开通了花呗可以取消吗",
+      "sentence2": "我可以取消蚂蚁花呗吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_43",
+      "dataset": "afqmc",
+      "sentence1": "花呗分期中，下月可以再次分期吗",
+      "sentence2": "花呗账单分期了，下个月还可以分期么",
+      "label": 1
+    },
+    {
+      "id": "afqmc_44",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗自动还款怎么会有手续费",
+      "sentence2": "花呗自动还款收取手续费",
+      "label": 1
+    },
+    {
+      "id": "afqmc_45",
+      "dataset": "afqmc",
+      "sentence1": "借呗分期为什么没有***期选项",
+      "sentence2": "借呗为什么不能分***期可",
+      "label": 1
+    },
+    {
+      "id": "afqmc_46",
+      "dataset": "afqmc",
+      "sentence1": "我的收钱码，花呗支付扣点太多了",
+      "sentence2": "收钱码花呗收款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_47",
+      "dataset": "afqmc",
+      "sentence1": "用蚂蚁花呗怎支付",
+      "sentence2": "淘宝付款想用花呗怎么弄",
+      "label": 0
+    },
+    {
+      "id": "afqmc_48",
+      "dataset": "afqmc",
+      "sentence1": "使用花呗有风险吗",
+      "sentence2": "花呗安全吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_49",
+      "dataset": "afqmc",
+      "sentence1": "怎么查看花呗的消费明细",
+      "sentence2": "已自动还款的花呗明细怎么查看",
+      "label": 0
+    },
+    {
+      "id": "afqmc_50",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗分期中还能在分期吗",
+      "sentence2": "我要还花呗的分期",
+      "label": 0
+    },
+    {
+      "id": "afqmc_51",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗为啥不能提前还",
+      "sentence2": "花呗额度用完了，提前还款不能再用",
+      "label": 0
+    },
+    {
+      "id": "afqmc_52",
+      "dataset": "afqmc",
+      "sentence1": "花呗还款可以原路返回吗",
+      "sentence2": "如果还款完的话，可以取消花呗吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_53",
+      "dataset": "afqmc",
+      "sentence1": "打开花呗提示邮箱登陆",
+      "sentence2": "花呗为什么要我用邮箱登陆",
+      "label": 1
+    },
+    {
+      "id": "afqmc_54",
+      "dataset": "afqmc",
+      "sentence1": "花呗额度用完 还可以欠吗",
+      "sentence2": "花呗额度下个月还有吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_55",
+      "dataset": "afqmc",
+      "sentence1": "网商贷转换借呗",
+      "sentence2": "如何将网商贷换成气借呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_56",
+      "dataset": "afqmc",
+      "sentence1": "花呗单笔限制额度",
+      "sentence2": "蚂蚁花呗单笔交易限制额度",
+      "label": 1
+    },
+    {
+      "id": "afqmc_57",
+      "dataset": "afqmc",
+      "sentence1": "花呗临时额度有效期到会怎么样",
+      "sentence2": "花呗不是有临时额度吗,如果想用临时额度是不是在有效期限内还上还是",
+      "label": 0
+    },
+    {
+      "id": "afqmc_58",
+      "dataset": "afqmc",
+      "sentence1": "开通蚂蚁花呗需要多少额度",
+      "sentence2": "花呗体验额度能多少钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_59",
+      "dataset": "afqmc",
+      "sentence1": "怎么花呗不能使用刷脸",
+      "sentence2": "花呗耍不了脸",
+      "label": 1
+    },
+    {
+      "id": "afqmc_60",
+      "dataset": "afqmc",
+      "sentence1": "*** 花呗返现",
+      "sentence2": "***月份，花呗返现",
+      "label": 0
+    },
+    {
+      "id": "afqmc_61",
+      "dataset": "afqmc",
+      "sentence1": "分期购买商品花呗额度必须和额度一样吗",
+      "sentence2": "花花呗分期购买商品额度不够怎么办",
+      "label": 0
+    },
+    {
+      "id": "afqmc_62",
+      "dataset": "afqmc",
+      "sentence1": "为什么我的花呗额度是五千五，我还了两千九百多，现在为什么还要还四千多",
+      "sentence2": "为什么花呗的钱还款了还有那么多",
+      "label": 1
+    },
+    {
+      "id": "afqmc_63",
+      "dataset": "afqmc",
+      "sentence1": "马蚁借呗怎么借",
+      "sentence2": "用蚂蚁借呗怎么借钱",
+      "label": 1
+    },
+    {
+      "id": "afqmc_64",
+      "dataset": "afqmc",
+      "sentence1": "花呗收钱还在审核中要多久才能开通",
+      "sentence2": "我现在怎么才能快点开通花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_65",
+      "dataset": "afqmc",
+      "sentence1": "怎样查询蚂蚁花呗还款款项",
+      "sentence2": "花呗 利息怎么查询",
+      "label": 0
+    },
+    {
+      "id": "afqmc_66",
+      "dataset": "afqmc",
+      "sentence1": "借呗多久到f帐",
+      "sentence2": "蚂蚁借呗要等多久才能到卡上",
+      "label": 1
+    },
+    {
+      "id": "afqmc_67",
+      "dataset": "afqmc",
+      "sentence1": "花呗里面的钱是不是自己的",
+      "sentence2": "花呗是不是先花后还",
+      "label": 0
+    },
+    {
+      "id": "afqmc_68",
+      "dataset": "afqmc",
+      "sentence1": "花呗能不能扫码支付",
+      "sentence2": "使用花呗付款可以扫码吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_69",
+      "dataset": "afqmc",
+      "sentence1": "为什么蚂蚁花呗绑定银行卡绑定不了",
+      "sentence2": "申请花呗已经绑定银行卡、显示不了银行卡",
+      "label": 0
+    },
+    {
+      "id": "afqmc_70",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗的借款记录",
+      "sentence2": "蚂蚁借呗账单明细",
+      "label": 1
+    },
+    {
+      "id": "afqmc_71",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗还一期还能借出来吗",
+      "sentence2": "可以一个月还清吗？借蚂蚁借呗的钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_72",
+      "dataset": "afqmc",
+      "sentence1": "我这月花了六百多 花呗上显示这个月我只需还四百多",
+      "sentence2": "我刚刚用了花呗两百多，是这个月***号还？还是下个月***号",
+      "label": 0
+    },
+    {
+      "id": "afqmc_73",
+      "dataset": "afqmc",
+      "sentence1": "借呗会不会恢复***期借款",
+      "sentence2": "借呗什么时候恢复期***个月还款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_74",
+      "dataset": "afqmc",
+      "sentence1": "支付宝还花呗可以自动吗",
+      "sentence2": "花呗逾期不自动还款吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_75",
+      "dataset": "afqmc",
+      "sentence1": "几号以后用花呗，是次月还",
+      "sentence2": "***月***号用花呗 几号还",
+      "label": 0
+    },
+    {
+      "id": "afqmc_76",
+      "dataset": "afqmc",
+      "sentence1": "花呗已经付完钱 淘宝订单还显示没付款",
+      "sentence2": "这边订单显示没有付款，但是钱花呗扣了",
+      "label": 1
+    },
+    {
+      "id": "afqmc_77",
+      "dataset": "afqmc",
+      "sentence1": "借呗怎么用额度提高",
+      "sentence2": "花呗消费额度怎么提升",
+      "label": 0
+    },
+    {
+      "id": "afqmc_78",
+      "dataset": "afqmc",
+      "sentence1": "小蓝车还支持花呗付押金吗",
+      "sentence2": "花呗付款的小蓝押金什么时候退",
+      "label": 0
+    },
+    {
+      "id": "afqmc_79",
+      "dataset": "afqmc",
+      "sentence1": "花呗最低还款一个月还几次",
+      "sentence2": "花呗有没有最低还款的限制",
+      "label": 0
+    },
+    {
+      "id": "afqmc_80",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗显示无信用记录",
+      "sentence2": "一直在使用支付宝，为啥借呗上面显示无记录",
+      "label": 0
+    },
+    {
+      "id": "afqmc_81",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗，额度较低，如何提升",
+      "sentence2": "怎么提升借呗和发呗的额度",
+      "label": 0
+    },
+    {
+      "id": "afqmc_82",
+      "dataset": "afqmc",
+      "sentence1": "借呗负面记录怎么办",
+      "sentence2": "忘记换借呗，预期怎么办",
+      "label": 0
+    },
+    {
+      "id": "afqmc_83",
+      "dataset": "afqmc",
+      "sentence1": "花呗 在那款",
+      "sentence2": "我的花呗在那里找呀",
+      "label": 1
+    },
+    {
+      "id": "afqmc_84",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗还款后还有额度吗",
+      "sentence2": "蚂蚁借呗还了钱为什么没有恢复额度",
+      "label": 0
+    },
+    {
+      "id": "afqmc_85",
+      "dataset": "afqmc",
+      "sentence1": "我己经买了，假如我钱还给花呗了，我在退票钱会退在那里去",
+      "sentence2": "我用花呗付钱，但是我用自己的钱还了，额度就满了，但是我退货退款之后钱去了哪里",
+      "label": 1
+    },
+    {
+      "id": "afqmc_86",
+      "dataset": "afqmc",
+      "sentence1": "花呗分期可以提前还清一半吗",
+      "sentence2": "花呗分期了怎样提前还完",
+      "label": 0
+    },
+    {
+      "id": "afqmc_87",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗到期了没钱还款会受到什么影响没有",
+      "sentence2": "花呗逾期一两有什么影响",
+      "label": 1
+    },
+    {
+      "id": "afqmc_88",
+      "dataset": "afqmc",
+      "sentence1": "退款成功，花呗没有收到钱怎么回事",
+      "sentence2": "退给花呗的钱怎么能看到，为什么还不到账",
+      "label": 1
+    },
+    {
+      "id": "afqmc_89",
+      "dataset": "afqmc",
+      "sentence1": "借呗还款怎么成***个月了",
+      "sentence2": "蚂蚁借呗只能用***个月还",
+      "label": 0
+    },
+    {
+      "id": "afqmc_90",
+      "dataset": "afqmc",
+      "sentence1": "借呗分期还了可以在提出来吗",
+      "sentence2": "借呗借的时候没分期 还能分期吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_91",
+      "dataset": "afqmc",
+      "sentence1": "我都花呗为什么不能用",
+      "sentence2": "为什么我的花呗没办法使用",
+      "label": 1
+    },
+    {
+      "id": "afqmc_92",
+      "dataset": "afqmc",
+      "sentence1": "借呗。借完钱了。 没有分期。 还的时候有分期吗",
+      "sentence2": "借呗借了钱能不能分期还",
+      "label": 0
+    },
+    {
+      "id": "afqmc_93",
+      "dataset": "afqmc",
+      "sentence1": "借呗能延一期还吗",
+      "sentence2": "借呗我这边到期了。能不能延期",
+      "label": 1
+    },
+    {
+      "id": "afqmc_94",
+      "dataset": "afqmc",
+      "sentence1": "我要开通收款花呗怎么开通",
+      "sentence2": "个体经营开通花呗收款店面照片",
+      "label": 0
+    },
+    {
+      "id": "afqmc_95",
+      "dataset": "afqmc",
+      "sentence1": "花呗借呗怎么都不提额了",
+      "sentence2": "满意花呗怎么提升额度",
+      "label": 0
+    },
+    {
+      "id": "afqmc_96",
+      "dataset": "afqmc",
+      "sentence1": "花呗可以转移到我本人另一个支付宝吗",
+      "sentence2": "能不能把花呗转到另外个支付宝账号",
+      "label": 1
+    },
+    {
+      "id": "afqmc_97",
+      "dataset": "afqmc",
+      "sentence1": "两个支付宝账号 花呗不能通用吗",
+      "sentence2": "花呗能不能多个账户使用",
+      "label": 1
+    },
+    {
+      "id": "afqmc_98",
+      "dataset": "afqmc",
+      "sentence1": "我这个咋没借呗",
+      "sentence2": "借呗还提醒我没还款成功",
+      "label": 0
+    },
+    {
+      "id": "afqmc_99",
+      "dataset": "afqmc",
+      "sentence1": "花呗逾期什么时候消除",
+      "sentence2": "花呗负面消息怎么消除",
+      "label": 0
+    },
+    {
+      "id": "afqmc_100",
+      "dataset": "afqmc",
+      "sentence1": "在？问花呗还款事情",
+      "sentence2": "请我花呗还款有宽限期吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_101",
+      "dataset": "afqmc",
+      "sentence1": "怎么删除借呗聊天记录",
+      "sentence2": "借呗已关闭，借款记录能删除吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_102",
+      "dataset": "afqmc",
+      "sentence1": "花呗分期之后不能提前两个月还钱吗",
+      "sentence2": "我的蚂蚁花呗分期为什么不能提前还款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_103",
+      "dataset": "afqmc",
+      "sentence1": "借呗分期可以提前还款吗",
+      "sentence2": "借呗，我提前还款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_104",
+      "dataset": "afqmc",
+      "sentence1": "借呗申请没有通过",
+      "sentence2": "我的蚂蚁借呗没通过什么时候在申请",
+      "label": 0
+    },
+    {
+      "id": "afqmc_105",
+      "dataset": "afqmc",
+      "sentence1": "花呗还清多余的钱怎么不退回余额",
+      "sentence2": "什么用这么多？我的支付宝有钱什么还用花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_106",
+      "dataset": "afqmc",
+      "sentence1": "为什么我的花呗一个月了还在评估，还不能使用",
+      "sentence2": "怎么不能用花呗了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_107",
+      "dataset": "afqmc",
+      "sentence1": "花呗哪里可以充值电话费",
+      "sentence2": "话费在花呗哪里冲",
+      "label": 1
+    },
+    {
+      "id": "afqmc_108",
+      "dataset": "afqmc",
+      "sentence1": "借呗怎么不能解借了",
+      "sentence2": "为什么我借呗也过不了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_109",
+      "dataset": "afqmc",
+      "sentence1": "花呗能不能在别的账号开通",
+      "sentence2": "以前号没用了，现在的号可以开花呗嘛",
+      "label": 0
+    },
+    {
+      "id": "afqmc_110",
+      "dataset": "afqmc",
+      "sentence1": "多少信用分可以用蚂蚁借呗",
+      "sentence2": "借呗多少信用分才能开通呀",
+      "label": 1
+    },
+    {
+      "id": "afqmc_111",
+      "dataset": "afqmc",
+      "sentence1": "我想咨询一下我的蚂蚁花呗什么时候可以用",
+      "sentence2": "我什么时候还可以使用花呗购物",
+      "label": 0
+    },
+    {
+      "id": "afqmc_112",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗，提前还款有手续费吗",
+      "sentence2": "借呗选择***个月，但如果提前还款，分期的几个月还会手续手续费吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_113",
+      "dataset": "afqmc",
+      "sentence1": "我以前用另一个号码绑定了花呗 现在这个号码登不了 能改吗",
+      "sentence2": "我之前用的账号登录使用的花呗如何绑定现在的支付宝账号呀",
+      "label": 0
+    },
+    {
+      "id": "afqmc_114",
+      "dataset": "afqmc",
+      "sentence1": "借呗和网商贷的额度",
+      "sentence2": "借呗与网商贷一样吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_115",
+      "dataset": "afqmc",
+      "sentence1": "我还款到花呗的钱，钱打到支付宝还是我的银行卡里",
+      "sentence2": "我用银行卡支付，却显示花呗。既扣我银行卡钱也扣我花呗钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_116",
+      "dataset": "afqmc",
+      "sentence1": "不用花呗上面的钱，会不会扣利息",
+      "sentence2": "比如一年多没有用花呗，会不会扣年费",
+      "label": 1
+    },
+    {
+      "id": "afqmc_117",
+      "dataset": "afqmc",
+      "sentence1": "花呗能多次分期吗",
+      "sentence2": "蚂蚁花呗分期后能再分期吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_118",
+      "dataset": "afqmc",
+      "sentence1": "花呗红包和优惠券，购物津贴能一起用吗",
+      "sentence2": "使用购物津贴不能用花呗支付嘛",
+      "label": 0
+    },
+    {
+      "id": "afqmc_119",
+      "dataset": "afqmc",
+      "sentence1": "用花呗买的，退款是怎样",
+      "sentence2": "花呗帐单怎么退款",
+      "label": 1
+    },
+    {
+      "id": "afqmc_120",
+      "dataset": "afqmc",
+      "sentence1": "我淘宝退钱退到花呗上了，会不会下月少还",
+      "sentence2": "我有个花呗的钱退我了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_121",
+      "dataset": "afqmc",
+      "sentence1": "借呗的钱可以干什么",
+      "sentence2": "我可以直接用支付宝余额还借呗的钱吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_122",
+      "dataset": "afqmc",
+      "sentence1": "花呗分期对信用有影响嘛",
+      "sentence2": "花呗分期对信誉有影响吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_123",
+      "dataset": "afqmc",
+      "sentence1": "花呗的计算周期是什么",
+      "sentence2": "计算花呗总花费",
+      "label": 0
+    },
+    {
+      "id": "afqmc_124",
+      "dataset": "afqmc",
+      "sentence1": "花呗还款后还可以分期吗",
+      "sentence2": "蚂蚁花呗最低还款后还能不能分期",
+      "label": 0
+    },
+    {
+      "id": "afqmc_125",
+      "dataset": "afqmc",
+      "sentence1": "花呗绑定另外支付宝账号",
+      "sentence2": "花呗能绑定到另一个手机号么",
+      "label": 0
+    },
+    {
+      "id": "afqmc_126",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗分十二期还款怎么弄",
+      "sentence2": "现在蚂蚁借呗怎么贷款为***个月了期限了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_127",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗没了出现了个网商贷",
+      "sentence2": "借呗变成了商网贷",
+      "label": 1
+    },
+    {
+      "id": "afqmc_128",
+      "dataset": "afqmc",
+      "sentence1": "花呗还款要利息嘛",
+      "sentence2": "花呗扣利息吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_129",
+      "dataset": "afqmc",
+      "sentence1": "借呗自动还款顺序怎么调整",
+      "sentence2": "花呗借呗的还款顺序是",
+      "label": 0
+    },
+    {
+      "id": "afqmc_130",
+      "dataset": "afqmc",
+      "sentence1": "怎么我用了花呗分期购买，怎么还是一下扣钱了",
+      "sentence2": "花呗分期怎么扣款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_131",
+      "dataset": "afqmc",
+      "sentence1": "为什么我下月应还已经变成零了但我想关闭花呗时提示还有***没有还",
+      "sentence2": "花呗已经还了为什么显示没有还",
+      "label": 0
+    },
+    {
+      "id": "afqmc_132",
+      "dataset": "afqmc",
+      "sentence1": "花呗怎么还欠费",
+      "sentence2": "钱我交了！花呗怎么还显示缴费中",
+      "label": 0
+    },
+    {
+      "id": "afqmc_133",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗超期一天还有影响吗",
+      "sentence2": "改名字对蚂蚁花呗和借呗有影响吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_134",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗逾期以后多久才能正常使用",
+      "sentence2": "上次花呗逾期了，要多久才能允许使用",
+      "label": 1
+    },
+    {
+      "id": "afqmc_135",
+      "dataset": "afqmc",
+      "sentence1": "为什么提前还款会关闭借呗",
+      "sentence2": "借呗提前还款还要利息吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_136",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗还款日最迟几点还款",
+      "sentence2": "蚂蚁借呗的钱今天到了还款日，但是钱不够，能晚点还吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_137",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗借半年什么时候还款",
+      "sentence2": "我的借呗还款时间",
+      "label": 1
+    },
+    {
+      "id": "afqmc_138",
+      "dataset": "afqmc",
+      "sentence1": "花呗在台湾可以用吗",
+      "sentence2": "蚂蚁花呗可以在店里使用吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_139",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗可以免费提现额度",
+      "sentence2": "花呗有***的免费提现额度",
+      "label": 1
+    },
+    {
+      "id": "afqmc_140",
+      "dataset": "afqmc",
+      "sentence1": "点开花呗提示我登入以前的账号 账号忘记了怎么办",
+      "sentence2": "之前的花呗账号忘记了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_141",
+      "dataset": "afqmc",
+      "sentence1": "我的借呗只能用***个月",
+      "sentence2": "蚂蚁借呗为什么最多只能借六个月",
+      "label": 1
+    },
+    {
+      "id": "afqmc_142",
+      "dataset": "afqmc",
+      "sentence1": "花呗还款，只要在最后还款日前还了就可以是么",
+      "sentence2": "花呗***日还款是指***日的***时之前都可以吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_143",
+      "dataset": "afqmc",
+      "sentence1": "使用花呗人脸识别不了怎么办",
+      "sentence2": "花呗要人脸识别 识别不了怎么回事",
+      "label": 0
+    },
+    {
+      "id": "afqmc_144",
+      "dataset": "afqmc",
+      "sentence1": "我的蚂蚁花呗号码怎么改",
+      "sentence2": "蚂蚁花呗怎么修改学历信息",
+      "label": 0
+    },
+    {
+      "id": "afqmc_145",
+      "dataset": "afqmc",
+      "sentence1": "付了款的订单，退款到了花呗",
+      "sentence2": "花呗还完了，退款退到了花呗怎么看不到",
+      "label": 0
+    },
+    {
+      "id": "afqmc_146",
+      "dataset": "afqmc",
+      "sentence1": "手机号更换，蚂蚁借呗信用怎么换过来",
+      "sentence2": "借了借呗，想换绑定手机号码",
+      "label": 0
+    },
+    {
+      "id": "afqmc_147",
+      "dataset": "afqmc",
+      "sentence1": "花呗自动还钱会影响额度信誉吗",
+      "sentence2": "花呗还款逾期两天有影响吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_148",
+      "dataset": "afqmc",
+      "sentence1": "我开通信用卡花呗收款了吗",
+      "sentence2": "已经开通花呗收款但是没法用",
+      "label": 0
+    },
+    {
+      "id": "afqmc_149",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗跟支付宝怎么老是提示账号存在风险",
+      "sentence2": "为什么我的淘宝里面登陆花呗提示支付宝有安全隐患",
+      "label": 1
+    },
+    {
+      "id": "afqmc_150",
+      "dataset": "afqmc",
+      "sentence1": "花呗钥匙怎么玩",
+      "sentence2": "花呗分期怎么才能用",
+      "label": 0
+    },
+    {
+      "id": "afqmc_151",
+      "dataset": "afqmc",
+      "sentence1": "现在还可以吗蚂蚁花呗",
+      "sentence2": "加汽油可以用花呗吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_152",
+      "dataset": "afqmc",
+      "sentence1": "我是问没开通花呗能不能使用购物津贴",
+      "sentence2": "花呗分期付尾款如何使用购物津贴",
+      "label": 0
+    },
+    {
+      "id": "afqmc_153",
+      "dataset": "afqmc",
+      "sentence1": "我十一月一号用的花呗 什么时候还款",
+      "sentence2": "我这个月八号用了花呗，下个月什么时候还",
+      "label": 1
+    },
+    {
+      "id": "afqmc_154",
+      "dataset": "afqmc",
+      "sentence1": "我现在没钱还花呗怎么办",
+      "sentence2": "花呗钱越还越多",
+      "label": 0
+    },
+    {
+      "id": "afqmc_155",
+      "dataset": "afqmc",
+      "sentence1": "我可以使用花呗吗",
+      "sentence2": "花呗能在支付宝使用吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_156",
+      "dataset": "afqmc",
+      "sentence1": "可以用自己的支付宝为别人的花呗还款吗",
+      "sentence2": "花呗的钱可以让其他人代还吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_157",
+      "dataset": "afqmc",
+      "sentence1": "明明是余额支付的，为什么花呗也要还钱",
+      "sentence2": "为什么我这单消费是余额宝支付，花呗账单里还要还款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_158",
+      "dataset": "afqmc",
+      "sentence1": "我不想开通花呗？支付宝不能支付款",
+      "sentence2": "我怎么不可以开通花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_159",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗提醒我积分过期",
+      "sentence2": "怎样查看到期花呗积分",
+      "label": 0
+    },
+    {
+      "id": "afqmc_160",
+      "dataset": "afqmc",
+      "sentence1": "怎么接触冻结花呗",
+      "sentence2": "花呗冻结了还能解冻吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_161",
+      "dataset": "afqmc",
+      "sentence1": "就想提升蚂蚁借呗额度",
+      "sentence2": "我想提升我的蚂蚁借呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_162",
+      "dataset": "afqmc",
+      "sentence1": "我觉得我附和条件，还是开不了花呗，什么情况",
+      "sentence2": "为什么我现在还不能开通蚂蚁花呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_163",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁借呗具体时间怎么算",
+      "sentence2": "借呗的利息是怎么算的",
+      "label": 0
+    },
+    {
+      "id": "afqmc_164",
+      "dataset": "afqmc",
+      "sentence1": "借呗还款能分几期还",
+      "sentence2": "借呗，只能分几期来还款",
+      "label": 0
+    },
+    {
+      "id": "afqmc_165",
+      "dataset": "afqmc",
+      "sentence1": "花呗临时额度账单能不能分期",
+      "sentence2": "我花呗临时提升的额度可以分期还款吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_166",
+      "dataset": "afqmc",
+      "sentence1": "花呗每个月什么时候确定账单",
+      "sentence2": "花呗是每个月几号结账",
+      "label": 1
+    },
+    {
+      "id": "afqmc_167",
+      "dataset": "afqmc",
+      "sentence1": "优先使用花贝怎么取消",
+      "sentence2": "怎么能取消花贝",
+      "label": 0
+    },
+    {
+      "id": "afqmc_168",
+      "dataset": "afqmc",
+      "sentence1": "我想用借呗借点钱",
+      "sentence2": "想使用蚂蚁借呗 我现在在医院急用钱",
+      "label": 1
+    },
+    {
+      "id": "afqmc_169",
+      "dataset": "afqmc",
+      "sentence1": "付尾款可用花呗吗",
+      "sentence2": "花呗没有钱了可以透支付款吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_170",
+      "dataset": "afqmc",
+      "sentence1": "花呗支持充加油卡不",
+      "sentence2": "加油卡充值可以使用蚂蚁花呗吗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_171",
+      "dataset": "afqmc",
+      "sentence1": "花呗支付为什么稍微大一点金额就不能用了",
+      "sentence2": "我要用蚂蚁花呗支付怎么支付不了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_172",
+      "dataset": "afqmc",
+      "sentence1": "借呗提额后还会降吗",
+      "sentence2": "长时间不用蚂蚁借呗额度会下降吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_173",
+      "dataset": "afqmc",
+      "sentence1": "付款方式上面就没有写着花呗，两个字",
+      "sentence2": "上面没有这个花，被和戒备，这两个功能",
+      "label": 0
+    },
+    {
+      "id": "afqmc_174",
+      "dataset": "afqmc",
+      "sentence1": "我再用不了花呗了呀",
+      "sentence2": "不知道花呗怎么用 关于花呗的一点都不知道",
+      "label": 0
+    },
+    {
+      "id": "afqmc_175",
+      "dataset": "afqmc",
+      "sentence1": "淘宝网花呗提示支付宝账存在安全风险",
+      "sentence2": "我的花呗存在安全风险",
+      "label": 1
+    },
+    {
+      "id": "afqmc_176",
+      "dataset": "afqmc",
+      "sentence1": "花呗分期商品付款后出现该交易不支持花呗",
+      "sentence2": "花呗交易分期退款规则",
+      "label": 0
+    },
+    {
+      "id": "afqmc_177",
+      "dataset": "afqmc",
+      "sentence1": "在手机淘宝上扫码，支付宝花呗能付款吗",
+      "sentence2": "这收钱码，能用花呗付款嘛",
+      "label": 0
+    },
+    {
+      "id": "afqmc_178",
+      "dataset": "afqmc",
+      "sentence1": "为什么我蚂蚁借呗没法身份验证",
+      "sentence2": "蚂蚁借呗二代身份证怎么不能完善信息",
+      "label": 0
+    },
+    {
+      "id": "afqmc_179",
+      "dataset": "afqmc",
+      "sentence1": "花呗恢复进度",
+      "sentence2": "马上恢复花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_180",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗收款二维码",
+      "sentence2": "商家花呗的二维码",
+      "label": 1
+    },
+    {
+      "id": "afqmc_181",
+      "dataset": "afqmc",
+      "sentence1": "怎么查看花呗能负多少额度",
+      "sentence2": "我的花呗额度怎么刚得***",
+      "label": 0
+    },
+    {
+      "id": "afqmc_182",
+      "dataset": "afqmc",
+      "sentence1": "借呗的每月等额怎么提前还款",
+      "sentence2": "蚂蚁借呗借的钱，可以提前还款吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_183",
+      "dataset": "afqmc",
+      "sentence1": "本月花呗还不上怎么办",
+      "sentence2": "花呗超时怎么办",
+      "label": 0
+    },
+    {
+      "id": "afqmc_184",
+      "dataset": "afqmc",
+      "sentence1": "用花呗付款次月还要手续费吗",
+      "sentence2": "我使用花呗付款会收费用吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_185",
+      "dataset": "afqmc",
+      "sentence1": "换手机号没法登录花呗了",
+      "sentence2": "换手机号登陆花呗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_186",
+      "dataset": "afqmc",
+      "sentence1": "我要取消花呗功能",
+      "sentence2": "怎么把花呗取消",
+      "label": 1
+    },
+    {
+      "id": "afqmc_187",
+      "dataset": "afqmc",
+      "sentence1": "不想要那么多花呗额度",
+      "sentence2": "我不想要那么多额度的花呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_188",
+      "dataset": "afqmc",
+      "sentence1": "花呗付账有限制",
+      "sentence2": "花呗付款额限制",
+      "label": 1
+    },
+    {
+      "id": "afqmc_189",
+      "dataset": "afqmc",
+      "sentence1": "为什么花呗还是旧号码",
+      "sentence2": "我是用新手机号登录的，可是花呗的号码为什么还是老号码",
+      "label": 1
+    },
+    {
+      "id": "afqmc_190",
+      "dataset": "afqmc",
+      "sentence1": "蚂蚁花呗不长利息最晚还钱日期是什么时候",
+      "sentence2": "蚂蚁花呗这个月用钱下个月还有利息么",
+      "label": 0
+    },
+    {
+      "id": "afqmc_191",
+      "dataset": "afqmc",
+      "sentence1": "我怎么开通不起借呗",
+      "sentence2": "怎么无法开通蚂蚁借呗",
+      "label": 1
+    },
+    {
+      "id": "afqmc_192",
+      "dataset": "afqmc",
+      "sentence1": "花呗还款可以从余额宝里扣吗",
+      "sentence2": "余额宝的钱可以自动还花呗的钱吗",
+      "label": 0
+    },
+    {
+      "id": "afqmc_193",
+      "dataset": "afqmc",
+      "sentence1": "借呗是怎么弄的",
+      "sentence2": "怎么在蚂蚁借呗借钱",
+      "label": 0
+    },
+    {
+      "id": "afqmc_194",
+      "dataset": "afqmc",
+      "sentence1": "我换号了，要怎么才可以用花呗",
+      "sentence2": "用了花呗怎么返钱给你",
+      "label": 0
+    },
+    {
+      "id": "afqmc_195",
+      "dataset": "afqmc",
+      "sentence1": "永和大王花呗权益怎么退款",
+      "sentence2": "蚂蚁花呗。 怎么退款都到蚂蚁花呗了",
+      "label": 0
+    },
+    {
+      "id": "afqmc_196",
+      "dataset": "afqmc",
+      "sentence1": "我的蚂蚁花呗账户怎么被冻结",
+      "sentence2": "怎样把开通的花呗冻结",
+      "label": 0
+    },
+    {
+      "id": "afqmc_197",
+      "dataset": "afqmc",
+      "sentence1": "我的花呗人脸识别不出",
+      "sentence2": "花呗人脸识别为什么一直失败 是本人",
+      "label": 1
+    },
+    {
+      "id": "afqmc_198",
+      "dataset": "afqmc",
+      "sentence1": "退款退到花呗里面了，怎么没有钱款显示",
+      "sentence2": "支付宝显示消息退款已到花呗，但是花呗里没有退款消息，钱也没多",
+      "label": 0
+    },
+    {
+      "id": "afqmc_199",
+      "dataset": "afqmc",
+      "sentence1": "借呗贷款期限为什么现在是***个月了",
+      "sentence2": "为什么蚂蚁借呗不能借***个月",
+      "label": 1
+    }
+  ]
+}
