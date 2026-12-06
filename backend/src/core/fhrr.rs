@@ -237,11 +237,6 @@ impl FhrrEncoder {
             .collect()
     }
 
-    /// Apply polarity negation operator `N o theta`.
-    pub fn apply_negation(&self, theta: &[f32]) -> Vec<f32> {
-        Self::bind(theta, &self.neg_phase)
-    }
-
     /// Torus holographic similarity: `(1/D) * sum cos(theta1_j - theta2_j)`.
     pub fn torus_similarity(phase_a: &[f32], phase_b: &[f32]) -> f64 {
         let dim = phase_a.len().min(phase_b.len());
@@ -455,11 +450,6 @@ impl FhrrEncoder {
             key,
             bivector,
         }
-    }
-
-    /// Number of allocated role basis vectors.
-    pub fn role_count(&self) -> usize {
-        self.role_bank.read().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Serialize encoder state including deterministic operator & cached symbol banks.

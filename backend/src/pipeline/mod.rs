@@ -50,8 +50,9 @@ pub use roi_gate::{
     RoiGateDecision, RoiGateStats,
 };
 pub use shared_cache::{
-    canonical_cache_key, AdminStatsSnapshot, EvalOracleEntry, RejectionBreakdown,
-    SharedGatewayOutcome, SharedKvGateway, SharedStreamPlan, SharedStreamSubscription,
+    canonical_cache_key, AdminStatsSnapshot, DagNodeDiagnostic, DagPreviewDiagnostics,
+    EvalOracleEntry, RejectionBreakdown, SharedGatewayOutcome, SharedKvGateway, SharedStreamPlan,
+    SharedStreamSubscription,
 };
 pub use singleflight::{
     FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightEvent, SingleflightPayload,

@@ -7,6 +7,9 @@
 //!   (compatible with OpenAI SSE chunk streaming), with optional 1-pass SLM prose stitching.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use crate::pipeline::dag::CausalQueryDag;
 use crate::ports::SlmRendererPort;
@@ -158,6 +161,38 @@ impl DualTrackFusionEngine {
         out
     }
 
+    /// Strip redundant conversational filler openers ("好的，下面为你解释…", "Sure, here is...")
+    /// when assembling multiple independent answers so the merged output reads naturally.
+    fn strip_redundant_opener(ans: &str) -> String {
+        static OPENER_RE: OnceLock<Regex> = OnceLock::new();
+        let re = OPENER_RE.get_or_init(|| {
+            Regex::new(
+                r"(?i)^(?:(?:好的|当然|没问题|明白了|您好|你好)[，,！!。:\s]*(?:(?:下面|以下|接下来|现在)?(?:为您|为你|帮你|我来)?(?:简要|简单)?(?:解释|解答|回答|介绍|说明)(?:一下)?[：:。\n]+)?|^(?:sure|certainly|of\s+course|happy\s+to\s+help)[,!.\s]*(?:here\s+(?:is|are)\s+(?:a\s+)?(?:brief\s+)?(?:explanation|answer|overview)[^:\n]*[:.\n]+)?)",
+            )
+            .expect("valid opener strip regex")
+        });
+        let trimmed = ans.trim();
+        let replaced = re.replace(trimmed, "");
+        let stripped = replaced.trim();
+        if stripped.chars().count() >= 10 {
+            stripped.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn clean_topic_heading(raw_query: &str) -> String {
+        let mut s = raw_query
+            .trim()
+            .trim_end_matches(['?', '？', '.', '。', ':', '：'])
+            .trim()
+            .to_string();
+        if s.chars().count() > 54 {
+            s = s.chars().take(54).collect::<String>() + "...";
+        }
+        s
+    }
+
     /// Deterministically stitch resolved answers in original DAG node order (zero extra LLM cost).
     pub fn fuse_deterministic(
         dag: &CausalQueryDag,
@@ -175,17 +210,52 @@ impl DualTrackFusionEngine {
             };
         }
 
-        let mut parts = Vec::with_capacity(dag.nodes.len());
-        for node in &dag.nodes {
-            if let Some(ans) = resolved_answers.get(&node.id) {
-                let clean = ans.trim();
-                if !clean.is_empty() {
-                    parts.push(format!("{}. {}", node.id + 1, clean));
-                }
-            }
+        let cleaned_entries: Vec<(&crate::pipeline::dag::CausalDagNode, String)> = dag
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                resolved_answers.get(&node.id).and_then(|ans| {
+                    let clean = Self::strip_redundant_opener(ans);
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some((node, clean))
+                    }
+                })
+            })
+            .collect();
+
+        let all_compact_single_line = cleaned_entries.iter().all(|(_, text)| {
+            !text.contains('\n') && text.chars().count() <= 100 && !text.starts_with('#')
+        });
+
+        if all_compact_single_line {
+            let parts: Vec<String> = cleaned_entries
+                .into_iter()
+                .map(|(node, clean)| format!("{}. {}", node.id + 1, clean))
+                .collect();
+            return FusedAnswer {
+                text: parts.join("\n"),
+                used_slm_stitch: false,
+                cached_node_count,
+                delta_node_count,
+            };
         }
+
+        let mut sections = Vec::with_capacity(cleaned_entries.len());
+        for (node, clean) in cleaned_entries {
+            let heading = Self::clean_topic_heading(&node.normalized_query);
+            // Avoid duplicating a top-level heading if the cached answer already begins with one.
+            let body = if clean.starts_with('#') {
+                clean
+            } else {
+                format!("### {}. {}\n\n{}", node.id + 1, heading, clean)
+            };
+            sections.push(body);
+        }
+
         FusedAnswer {
-            text: parts.join("\n"),
+            text: sections.join("\n\n---\n\n"),
             used_slm_stitch: false,
             cached_node_count,
             delta_node_count,

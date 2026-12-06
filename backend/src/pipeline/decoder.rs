@@ -219,11 +219,6 @@ impl LocalDualTrackDecoder {
         self.entries.len()
     }
 
-    /// Number of active exact partition buckets maintained by the Ring-LSH + HNSW index.
-    pub fn index_partition_count(&self) -> usize {
-        self.torus_index.partition_count()
-    }
-
     fn build_constraint_signature(sem: &ParsedSemantics) -> String {
         let guards = sem
             .param_guards

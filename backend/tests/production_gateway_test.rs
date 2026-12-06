@@ -878,6 +878,12 @@ async fn phase5_detached_singleflight_leader_drop_mid_stream_does_not_kill_follo
         .await
         .expect("post check");
     assert_eq!(verify_resp.status(), reqwest::StatusCode::OK);
+    let verify_ns = verify_resp
+        .headers()
+        .get("x-edkvm-namespace")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     assert_eq!(
         verify_resp
             .headers()
@@ -891,6 +897,33 @@ async fn phase5_detached_singleflight_leader_drop_mid_stream_does_not_kill_follo
         verify_json["choices"][0]["message"]["content"],
         expected_answer
     );
+
+    // 7. Distinct `model` parameters MUST isolate into separate cache partitions.
+    let model_resp = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .header("x-edkvm-tenant", "sf-post-check")
+        .json(&json!({
+            "model": "model-alpha",
+            "messages": [{ "role": "user", "content": "How does detached singleflight protect streaming followers?" }]
+        }))
+        .send()
+        .await
+        .expect("distinct model request");
+    assert_eq!(model_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        model_resp
+            .headers()
+            .get("x-edkvm-route")
+            .and_then(|v| v.to_str().ok()),
+        Some("FULL_ORACLE")
+    );
+    let model_ns = model_resp
+        .headers()
+        .get("x-edkvm-namespace")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert_ne!(model_ns, verify_ns);
 
     server_handle.abort();
     worker.abort();

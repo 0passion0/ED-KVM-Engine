@@ -90,7 +90,6 @@ pub struct TorusLshHnswIndex {
     /// Deterministic sparse Rademacher hyperplanes: `[table][bit] -> Vec<(coord_idx, sign)>`.
     hyperplanes: Vec<Vec<Vec<(usize, f32)>>>,
     plane_dim: usize,
-    embed_model_id: String,
     vector_dim: usize,
     entry_point: Option<usize>,
     max_level: usize,
@@ -115,21 +114,9 @@ impl TorusLshHnswIndex {
             lsh_tables,
             hyperplanes: Vec::new(),
             plane_dim: 0,
-            embed_model_id: String::new(),
             vector_dim: 0,
             entry_point: None,
             max_level: 0,
-        }
-    }
-
-    /// Bind this index to a specific `embed_model_id` and `vector_dim`; resets index cleanly on switch.
-    pub fn bind_embed_model(&mut self, embed_model_id: &str, vector_dim: usize) {
-        if self.embed_model_id != embed_model_id
-            || (vector_dim > 0 && self.vector_dim > 0 && self.vector_dim != vector_dim)
-        {
-            self.clear();
-            self.embed_model_id = embed_model_id.to_string();
-            self.vector_dim = vector_dim;
         }
     }
 

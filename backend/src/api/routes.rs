@@ -42,7 +42,7 @@ use crate::domain::{
 use std::collections::VecDeque;
 
 use crate::pipeline::{
-    process_query_decoupled, AdminStatsSnapshot, CausalQueryDag, EvalOracleEntry,
+    process_query_decoupled, AdminStatsSnapshot, DagPreviewDiagnostics, EvalOracleEntry,
     ProcessQueryOptions, RequestScope, SharedStreamPlan, SharedStreamSubscription,
     SingleflightEvent,
 };
@@ -59,6 +59,7 @@ const HEADER_CACHE_TIER: HeaderName = HeaderName::from_static("x-edkvm-cache-tie
 const HEADER_PARTIAL_HIT: HeaderName = HeaderName::from_static("x-edkvm-partial-hit");
 const HEADER_COALESCED: HeaderName = HeaderName::from_static("x-edkvm-coalesced");
 const HEADER_OUTPUT_SAVED: HeaderName = HeaderName::from_static("x-edkvm-output-tokens-saved");
+const HEADER_DAG_DECISION: HeaderName = HeaderName::from_static("x-edkvm-dag-decision");
 const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
 const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
 const HEADER_MODE_REQ: HeaderName = HeaderName::from_static("x-edkvm-mode");
@@ -111,6 +112,51 @@ fn attach_edkvm_headers(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attach_shared_gateway_headers(
+    headers: &mut HeaderMap,
+    route: RouteTier,
+    risk_score: f64,
+    lambda_t: f64,
+    tokens_saved_est: usize,
+    namespace: &str,
+    guard_reason: BypassReason,
+    writeback_skipped: bool,
+    cache_tier: &str,
+    was_partial_hit: bool,
+    was_coalesced: bool,
+    output_tokens_saved_est: usize,
+    dag_decision: Option<&str>,
+) {
+    attach_edkvm_headers(
+        headers,
+        route,
+        risk_score,
+        lambda_t,
+        tokens_saved_est,
+        namespace,
+        guard_reason,
+        writeback_skipped,
+    );
+    if let Ok(v) = HeaderValue::from_str(cache_tier) {
+        headers.insert(HEADER_CACHE_TIER, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(if was_partial_hit { "true" } else { "false" }) {
+        headers.insert(HEADER_PARTIAL_HIT, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(if was_coalesced { "true" } else { "false" }) {
+        headers.insert(HEADER_COALESCED, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&output_tokens_saved_est.to_string()) {
+        headers.insert(HEADER_OUTPUT_SAVED, v);
+    }
+    if let Some(dd) = dag_decision {
+        if let Ok(v) = HeaderValue::from_str(dd) {
+            headers.insert(HEADER_DAG_DECISION, v);
+        }
+    }
+}
+
 /// Build the complete Axum router with CORS and trace middleware.
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
@@ -136,6 +182,7 @@ pub fn build_router(state: AppState) -> Router {
             HEADER_PARTIAL_HIT,
             HEADER_COALESCED,
             HEADER_OUTPUT_SAVED,
+            HEADER_DAG_DECISION,
         ]);
 
     Router::new()
@@ -554,6 +601,23 @@ async fn chat_completions(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("shared"));
 
+    let (cfg_snapshot, ref_qa) = {
+        let engine = state.engine.read().await;
+        (engine.config.clone(), engine.reference_qa_arc())
+    };
+    let requested_upstream_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
+        .map(str::to_string);
+    let effective_upstream_model = requested_upstream_model
+        .clone()
+        .unwrap_or_else(|| cfg_snapshot.openai_model.clone());
+    let model_id = requested_upstream_model
+        .clone()
+        .unwrap_or_else(|| "edkvm-manifold-proxy".to_string());
+
     let tenant = req.tenant_id.as_deref().or(header_tenant.as_deref());
     let user = req.user.as_deref().or(header_user.as_deref());
     let mut scope = RequestScope::from_metadata(
@@ -575,6 +639,10 @@ async fn chat_completions(
         req.n,
         has_multimodal,
     );
+    let partition_model = requested_upstream_model
+        .as_deref()
+        .filter(|m| *m != cfg_snapshot.openai_model.trim());
+    scope.set_requested_model(partition_model);
     if !prior_turns.is_empty() {
         scope.multi_turn_context = Some(prior_turns.join(" | "));
     }
@@ -585,11 +653,20 @@ async fn chat_completions(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
     let upstream_context = Some(UpstreamChatContext {
+        model: Some(effective_upstream_model),
         messages: raw_messages,
         tools: req.tools.clone(),
         tool_choice: req.tool_choice.clone(),
         response_format: req.response_format.clone(),
         temperature: req.temperature,
+        max_tokens: req.max_tokens,
+        max_completion_tokens: req.max_completion_tokens,
+        top_p: req.top_p,
+        stop: req.stop.clone(),
+        seed: req.seed,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        reasoning_effort: req.reasoning_effort.clone(),
         n: req.n,
         stream_options: req.stream_options.clone(),
         user: user.map(str::to_string),
@@ -603,16 +680,6 @@ async fn chat_completions(
         }
     } else {
         query_text.trim()
-    };
-
-    let model_id = req
-        .model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| "edkvm-manifold-proxy".to_string());
-
-    let (cfg_snapshot, ref_qa) = {
-        let engine = state.engine.read().await;
-        (engine.config.clone(), engine.reference_qa_arc())
     };
 
     // Route through Enterprise SharedKvGateway (L1/L2 + Causal DAG + Semantic Singleflight)
@@ -661,7 +728,7 @@ async fn chat_completions(
                         &finish_reason,
                         usage_opt,
                     );
-                    attach_edkvm_headers(
+                    attach_shared_gateway_headers(
                         response.headers_mut(),
                         outcome.route,
                         outcome.risk_score,
@@ -670,29 +737,12 @@ async fn chat_completions(
                         &outcome.namespace,
                         outcome.guard_reason,
                         outcome.writeback_skipped,
+                        outcome.cache_tier.as_str(),
+                        outcome.was_partial_hit,
+                        outcome.was_coalesced,
+                        outcome.output_tokens_saved_est,
+                        outcome.dag_decision,
                     );
-                    if let Ok(v) = HeaderValue::from_str(outcome.cache_tier.as_str()) {
-                        response.headers_mut().insert(HEADER_CACHE_TIER, v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str(if outcome.was_partial_hit {
-                        "true"
-                    } else {
-                        "false"
-                    }) {
-                        response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str(if outcome.was_coalesced {
-                        "true"
-                    } else {
-                        "false"
-                    }) {
-                        response.headers_mut().insert(HEADER_COALESCED, v);
-                    }
-                    if let Ok(v) =
-                        HeaderValue::from_str(&outcome.output_tokens_saved_est.to_string())
-                    {
-                        response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
-                    }
                     return Ok(response);
                 }
                 SharedStreamPlan::LiveSingleflight(sub) => {
@@ -705,7 +755,7 @@ async fn chat_completions(
                     let was_coalesced = sub.was_coalesced;
                     let mut response =
                         build_live_singleflight_sse_response(completion_id, created, model_id, sub);
-                    attach_edkvm_headers(
+                    attach_shared_gateway_headers(
                         response.headers_mut(),
                         route,
                         risk_score,
@@ -714,21 +764,12 @@ async fn chat_completions(
                         &namespace,
                         guard_reason,
                         false,
+                        cache_tier.as_str(),
+                        false,
+                        was_coalesced,
+                        0,
+                        None,
                     );
-                    if let Ok(v) = HeaderValue::from_str(cache_tier.as_str()) {
-                        response.headers_mut().insert(HEADER_CACHE_TIER, v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str("false") {
-                        response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
-                    }
-                    if let Ok(v) =
-                        HeaderValue::from_str(if was_coalesced { "true" } else { "false" })
-                    {
-                        response.headers_mut().insert(HEADER_COALESCED, v);
-                    }
-                    if let Ok(v) = HeaderValue::from_str("0") {
-                        response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
-                    }
                     return Ok(response);
                 }
             }
@@ -793,11 +834,12 @@ async fn chat_completions(
                 reranker_score: outcome.reranker_score,
                 path_b_anchor_tokens: Some(outcome.path_b_anchor_tokens),
                 roi_gate_bypassed: Some(outcome.roi_gate_bypassed),
+                dag_decision: outcome.dag_decision.map(str::to_string),
             },
         };
         let mut response = (StatusCode::OK, Json(payload)).into_response();
 
-        attach_edkvm_headers(
+        attach_shared_gateway_headers(
             response.headers_mut(),
             outcome.route,
             outcome.risk_score,
@@ -806,27 +848,12 @@ async fn chat_completions(
             &outcome.namespace,
             outcome.guard_reason,
             outcome.writeback_skipped,
+            outcome.cache_tier.as_str(),
+            outcome.was_partial_hit,
+            outcome.was_coalesced,
+            outcome.output_tokens_saved_est,
+            outcome.dag_decision,
         );
-        if let Ok(v) = HeaderValue::from_str(outcome.cache_tier.as_str()) {
-            response.headers_mut().insert(HEADER_CACHE_TIER, v);
-        }
-        if let Ok(v) = HeaderValue::from_str(if outcome.was_partial_hit {
-            "true"
-        } else {
-            "false"
-        }) {
-            response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
-        }
-        if let Ok(v) = HeaderValue::from_str(if outcome.was_coalesced {
-            "true"
-        } else {
-            "false"
-        }) {
-            response.headers_mut().insert(HEADER_COALESCED, v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&outcome.output_tokens_saved_est.to_string()) {
-            response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
-        }
         return Ok(response);
     }
 
@@ -845,6 +872,7 @@ async fn chat_completions(
 
     let completion_id = format!("chatcmpl-{}", trace.trace_id);
     let created = trace.timestamp / 1000;
+    let completion_tokens = crate::adapters::estimate_tokens(&trace.response_text);
 
     if req.stream.unwrap_or(false) {
         let finish_reason = if trace.tool_calls.is_some() {
@@ -852,11 +880,9 @@ async fn chat_completions(
         } else {
             "stop"
         };
-        let completion_tokens =
-            ((trace.response_text.chars().count() as f64) * 1.1).round() as usize;
         let usage_opt = include_usage.then_some(ChatUsage {
             prompt_tokens: trace.tokens_prompt_est,
-            completion_tokens: completion_tokens.max(12),
+            completion_tokens: completion_tokens.max(4),
             total_tokens: trace.tokens_oracle_used,
         });
         let mut response = build_sse_response(
@@ -880,7 +906,6 @@ async fn chat_completions(
         return Ok(response);
     }
 
-    let completion_tokens = ((trace.response_text.chars().count() as f64) * 1.1).round() as usize;
     let finish_reason = if trace.tool_calls.is_some() {
         "tool_calls".to_string()
     } else {
@@ -902,7 +927,7 @@ async fn chat_completions(
         }],
         usage: ChatUsage {
             prompt_tokens: trace.tokens_prompt_est,
-            completion_tokens: completion_tokens.max(12),
+            completion_tokens: completion_tokens.max(4),
             total_tokens: trace.tokens_oracle_used,
         },
         edkvm: EdkvmResponseMeta {
@@ -927,6 +952,7 @@ async fn chat_completions(
             reranker_score: None,
             path_b_anchor_tokens: None,
             roi_gate_bypassed: None,
+            dag_decision: None,
         },
     };
 
@@ -1060,13 +1086,48 @@ async fn admin_shadow_audit(
 
 async fn preview_dag(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<DagPreviewRequest>,
-) -> EdkvmResult<Json<CausalQueryDag>> {
+) -> EdkvmResult<Json<DagPreviewDiagnostics>> {
     let trimmed = req.query.trim();
     if trimmed.is_empty() {
         return Err(EdkvmError::InvalidInput("query is required".into()));
     }
-    Ok(Json(state.shared_gateway.preview_dag(trimmed)))
+    let header_tenant = headers
+        .get(&HEADER_TENANT_REQ)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let header_user = headers
+        .get(&HEADER_USER_REQ)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut scope = RequestScope::from_metadata(
+        req.tenant_id.as_deref().or(header_tenant.as_deref()),
+        req.user_id.as_deref().or(header_user.as_deref()),
+        req.system_prompt.as_deref(),
+    );
+    let mut cfg = state.engine.read().await.config.clone();
+    if headers
+        .get(&HEADER_MODE_REQ)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("shared"))
+    {
+        cfg.enable_l2_global_sharing = true;
+    }
+    let partition_model =
+        req.model.as_deref().map(str::trim).filter(|m| {
+            !m.is_empty() && *m != "edkvm-manifold-proxy" && *m != cfg.openai_model.trim()
+        });
+    scope.set_requested_model(partition_model);
+    if req.system_prompt.is_some() {
+        scope.apply_protocol_contract(None, None, None, None, None, false);
+    }
+    Ok(Json(
+        state
+            .shared_gateway
+            .diagnose_dag(trimmed, &scope, &cfg)
+            .await,
+    ))
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Json<EdkvmMetrics> {

@@ -35,8 +35,47 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+/// Load `.env` and `.env.local` prior to spawning worker threads, without overriding existing env vars.
+fn load_dotenv_if_present() {
+    for rel in [".env", ".env.local"] {
+        let Ok(content) = std::fs::read_to_string(rel) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((raw_k, raw_v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_k.trim().trim_start_matches("export ").trim();
+            if key.is_empty() || std::env::var_os(key).is_some() {
+                continue;
+            }
+            let val = raw_v.trim();
+            let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                &val[1..val.len() - 1]
+            } else {
+                val
+            };
+            std::env::set_var(key, unquoted);
+        }
+    }
+}
+
+fn main() {
+    load_dotenv_if_present();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
@@ -54,8 +93,16 @@ async fn main() {
 
     let config = EdkvmConfig {
         enable_wal: true,
-        ..EdkvmConfig::default()
+        ..EdkvmConfig::from_env_production()
     };
+    info!(
+        oracle_provider = ?config.oracle_provider,
+        openai_model = %config.openai_model,
+        enable_l2_sharing = config.enable_l2_global_sharing,
+        embedder_configured = !config.embedding_base_url.trim().is_empty(),
+        reranker_configured = !config.reranker_base_url.trim().is_empty(),
+        "initializing ED-KVM Rust backend"
+    );
     let (state, _worker) = AppState::new(config, true);
     let app = build_router(state);
 

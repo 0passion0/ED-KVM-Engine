@@ -194,21 +194,6 @@ impl CompositeDenseEmbedder {
             .map(|(dense, _)| dense)
     }
 
-    /// Return the full-resolution L2-normalized remote embedding (e.g. 1024-d `bge-m3` / 384-d BGE)
-    /// without JL projection distortion, falling back seamlessly to local 128-d dense embedding.
-    pub async fn embed_raw_normalized(
-        &self,
-        text: &str,
-        config: &EmbedderRuntimeConfig,
-    ) -> (Vec<f32>, bool) {
-        if !config.embedding_base_url.trim().is_empty() {
-            if let Some(remote) = self.fetch_remote_raw_embedding(text, config).await {
-                return (remote, true);
-            }
-        }
-        (self.local.embed(text), false)
-    }
-
     /// Phase 4 Dense + Sparse hybrid embedding retrieval.
     /// Automatically falls back to `jieba-rs` local lexical sparse weights whenever the remote
     /// endpoint only returns Dense vectors or is offline.

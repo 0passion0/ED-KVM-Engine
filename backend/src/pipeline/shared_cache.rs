@@ -34,11 +34,13 @@ use crate::core::wtinylfu::LifecycleStats;
 use crate::domain::{
     current_epoch_ms, round_n, BypassReason, CrcStatus, EdkvmConfig, EdkvmResult, RouteTier,
 };
-use crate::pipeline::dag::{
-    atomize_full_response, CausalDagDecomposer, CausalQueryDag, VoIConfig, VoIDecision,
-    VoIDeltaRouter,
+pub use crate::pipeline::dag::{
+    atomize_full_response, CausalDagDecomposer, CausalQueryDag, DependencyEdgeKind, VoIConfig,
+    VoIDecision, VoIDeltaRouter,
 };
-use crate::pipeline::epistemic::{assess_epistemic_scope, CacheTier, EpistemicAssessment};
+use crate::pipeline::epistemic::{
+    assess_epistemic_scope, contains_anaphora, CacheTier, EpistemicAssessment,
+};
 use crate::pipeline::fusion::DualTrackFusionEngine;
 use crate::pipeline::guard::{
     compute_soft_risk_vector, evaluate_hard_vetoes, extract_symbolic_fingerprint, HardVetoReason,
@@ -104,6 +106,20 @@ pub struct SharedGatewayOutcome {
     pub reranker_triggered: bool,
     pub reranker_score: Option<f64>,
     pub roi_gate_bypassed: bool,
+    pub dag_decision: Option<&'static str>,
+}
+
+fn shared_atomic_namespace(scope: &RequestScope) -> String {
+    format!("global::l2_shared{}", scope.protocol_partition_suffix())
+}
+
+fn normalize_dag_fallback_reason(raw: &str) -> &'static str {
+    match raw {
+        "SYNTHESIS_COHERENCE_OBSTRUCTION" => "synthesis_blocked",
+        "NEGATIVE_VOI_NET_GAIN" => "voi_negative",
+        "ZERO_ATOMIC_HITS" => "zero_atomic_hits",
+        _ => "subquery_miss",
+    }
 }
 
 /// Live SSE subscription backed by a detached `SemanticSingleflight` Leader broadcast stream.
@@ -152,8 +168,12 @@ pub struct AdminStatsSnapshot {
     pub l2_global_hits: u64,
     pub full_cache_hit_rate: f64,
     pub dag_partial_hits: u64,
+    pub dag_full_assembly_hits: u64,
+    pub dag_partial_delta_hits: u64,
+    pub dag_composed_hits: u64,
     pub dag_partial_hit_rate: f64,
     pub dag_atomized_entries: u64,
+    pub dag_fallback_breakdown: BTreeMap<String, u64>,
     pub decontextualized_promotions: u64,
     pub symbolic_guard_rejections: u64,
     pub rejection_breakdown: RejectionBreakdown,
@@ -194,6 +214,41 @@ struct NearMissCandidate {
     hit_path: HitRoutePath,
 }
 
+/// Per-node diagnostic trace emitted by `POST /v1/edkvm/dag-preview` and gateway debug logs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagNodeDiagnostic {
+    pub id: usize,
+    pub raw_clause: String,
+    pub cleaned_atom_query: String,
+    pub edge_kind: String,
+    pub dependency_predecessors: Vec<usize>,
+    pub lookup_namespace: String,
+    pub top1_sim: f64,
+    pub top1_candidate_query: Option<String>,
+    pub risk_score: f64,
+    pub active_lambda: f64,
+    pub reranker_triggered: bool,
+    pub reranker_score: Option<f64>,
+    pub hit_status: String,
+    pub reject_reason: Option<String>,
+    pub global_l2_top1_sim: Option<f64>,
+    pub global_l2_top1_query: Option<String>,
+}
+
+/// Diagnostic payload returned by `POST /v1/edkvm/dag-preview` (backward-compatible with `CausalQueryDag`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagPreviewDiagnostics {
+    #[serde(flatten)]
+    pub dag: CausalQueryDag,
+    pub effective_namespace: String,
+    pub cache_tier: String,
+    pub node_diagnostics: Vec<DagNodeDiagnostic>,
+    pub dag_decision: String,
+    pub dag_fallback_reason: Option<String>,
+}
+
 /// Internal result of probing L1/L2 storage for an atomic query.
 struct AtomicLookupOutcome {
     hit: Option<(CacheEntryRecord, f64, f64)>, // (record, raw_cosine, fused_risk)
@@ -204,6 +259,8 @@ struct AtomicLookupOutcome {
     roi_gate_bypassed: bool,
     best_fused_risk: f64,
     active_lambda: f64,
+    top1_sim: f64,
+    top1_candidate_query: Option<String>,
     near_miss: Option<NearMissCandidate>,
 }
 
@@ -221,12 +278,75 @@ struct UpstreamCallResult {
 /// near-miss auditing complete safely even if the triggering HTTP client disconnects mid-stream.
 struct DetachedWritebackContext {
     assessment: EpistemicAssessment,
+    shared_atomic_ns: Option<String>,
     effective_query: String,
     embedding: Vec<f32>,
     sparse_weights: BTreeMap<String, f32>,
     fp: SymbolicFingerprint,
     expects_json: bool,
+    model_version: String,
     near_miss: Option<NearMissCandidate>,
+}
+
+fn resolve_active_model(
+    scope: &RequestScope,
+    upstream_context: Option<&UpstreamChatContext>,
+    config: &EdkvmConfig,
+) -> String {
+    upstream_context
+        .and_then(|c| c.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
+        .map(str::to_string)
+        .or_else(|| scope.active_model_label().map(str::to_string))
+        .unwrap_or_else(|| config.openai_model.clone())
+}
+
+fn build_delta_upstream_context(
+    outer: Option<&UpstreamChatContext>,
+    delta_prompt: &str,
+    active_model: &str,
+) -> Option<UpstreamChatContext> {
+    let ctx = outer?;
+    let mut messages: Vec<serde_json::Value> = ctx
+        .messages
+        .iter()
+        .filter(|m| {
+            matches!(
+                m.get("role").and_then(|r| r.as_str()),
+                Some("system" | "developer")
+            )
+        })
+        .cloned()
+        .collect();
+    messages.push(serde_json::json!({
+        "role": "user",
+        "content": delta_prompt
+    }));
+    Some(UpstreamChatContext {
+        model: Some(
+            ctx.model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| active_model.to_string()),
+        ),
+        messages,
+        tools: None,
+        tool_choice: None,
+        response_format: None,
+        temperature: ctx.temperature,
+        max_tokens: ctx.max_tokens,
+        max_completion_tokens: ctx.max_completion_tokens,
+        top_p: ctx.top_p,
+        stop: ctx.stop.clone(),
+        seed: ctx.seed,
+        presence_penalty: ctx.presence_penalty,
+        frequency_penalty: ctx.frequency_penalty,
+        reasoning_effort: ctx.reasoning_effort.clone(),
+        n: None,
+        stream_options: None,
+        user: ctx.user.clone(),
+    })
 }
 
 /// Normalize a query into a canonical exact-match lookup key.
@@ -261,6 +381,7 @@ fn reranker_config_from(cfg: &EdkvmConfig) -> RerankerConfig {
         max_length: cfg.reranker_max_length,
         platt_bias: cfg.reranker_platt_bias,
         platt_temp: cfg.reranker_platt_temp,
+        bidirectional: cfg.reranker_bidirectional,
     }
 }
 
@@ -292,7 +413,10 @@ struct SharedTelemetryCounters {
     l1_private_hits: AtomicU64,
     l2_global_hits: AtomicU64,
     dag_partial_hits: AtomicU64,
+    dag_full_assembly_hits: AtomicU64,
+    dag_partial_delta_hits: AtomicU64,
     dag_atomized_entries: AtomicU64,
+    dag_fallback_counts: DashMap<String, u64>,
     decontextualized_promotions: AtomicU64,
     symbolic_guard_rejections: AtomicU64,
     hard_veto_numeric: AtomicU64,
@@ -322,7 +446,10 @@ impl Default for SharedTelemetryCounters {
             l1_private_hits: AtomicU64::new(0),
             l2_global_hits: AtomicU64::new(0),
             dag_partial_hits: AtomicU64::new(0),
+            dag_full_assembly_hits: AtomicU64::new(0),
+            dag_partial_delta_hits: AtomicU64::new(0),
             dag_atomized_entries: AtomicU64::new(0),
+            dag_fallback_counts: DashMap::new(),
             decontextualized_promotions: AtomicU64::new(0),
             symbolic_guard_rejections: AtomicU64::new(0),
             hard_veto_numeric: AtomicU64::new(0),
@@ -579,8 +706,15 @@ impl SharedKvGateway {
         self.counters.l2_global_hits.store(0, Ordering::Relaxed);
         self.counters.dag_partial_hits.store(0, Ordering::Relaxed);
         self.counters
+            .dag_full_assembly_hits
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .dag_partial_delta_hits
+            .store(0, Ordering::Relaxed);
+        self.counters
             .dag_atomized_entries
             .store(0, Ordering::Relaxed);
+        self.counters.dag_fallback_counts.clear();
         self.counters
             .decontextualized_promotions
             .store(0, Ordering::Relaxed);
@@ -663,7 +797,7 @@ impl SharedKvGateway {
     ///   Stage 3: Cost-Aware VoI ROI Gate + Grey-Zone ONNX Cross-Encoder (`bge-reranker-v2-m3`, Fail-Open)
     ///   Stage 4: Per-Namespace Conditional-on-Hit Selective Risk Control (`lambda_ce` vs `lambda_fast`)
     #[allow(clippy::too_many_arguments)]
-    async fn lookup_atomic(
+    async fn lookup_atomic_with_options(
         &self,
         namespace: &str,
         query: &str,
@@ -671,7 +805,10 @@ impl SharedKvGateway {
         query_sparse: &BTreeMap<String, f32>,
         fp: &SymbolicFingerprint,
         input_tokens: usize,
+        active_model: &str,
         config: &EdkvmConfig,
+        record_metrics: bool,
+        diag_zero_floor: bool,
     ) -> AtomicLookupOutcome {
         if !self.storage_breaker.allow_call() {
             return AtomicLookupOutcome {
@@ -683,6 +820,8 @@ impl SharedKvGateway {
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
+                top1_sim: 0.0,
+                top1_candidate_query: None,
                 near_miss: None,
             };
         }
@@ -691,6 +830,7 @@ impl SharedKvGateway {
         let key = canonical_cache_key(query);
         if let Some(exact) = self.storage.get_exact(namespace, &key).await {
             self.storage_breaker.record_success();
+            let exact_q = exact.normalized_query.clone();
             return AtomicLookupOutcome {
                 hit: Some((exact, 1.0, 0.0)),
                 hit_path: HitRoutePath::FastNoCe,
@@ -700,13 +840,17 @@ impl SharedKvGateway {
                 roi_gate_bypassed: false,
                 best_fused_risk: 0.0,
                 active_lambda: config.crc_fast_risk_threshold,
+                top1_sim: 1.0,
+                top1_candidate_query: Some(exact_q),
                 near_miss: None,
             };
         }
 
         let rerank_cfg = reranker_config_from(config);
         let ce_enabled = GreyZoneReranker::is_configured(&rerank_cfg);
-        let search_floor = if ce_enabled {
+        let search_floor = if diag_zero_floor {
+            0.0
+        } else if ce_enabled {
             rerank_cfg.grey_low
         } else {
             config.l2_similarity_threshold
@@ -718,10 +862,17 @@ impl SharedKvGateway {
             .await;
         self.storage_breaker.record_success();
 
+        let top1_raw_sim = candidates.first().map(|c| c.raw_cosine).unwrap_or(0.0);
+        let top1_raw_query = candidates
+            .first()
+            .map(|c| c.record.normalized_query.clone());
+
         if candidates.is_empty() {
-            self.counters
-                .below_similarity_floor
-                .fetch_add(1, Ordering::Relaxed);
+            if record_metrics {
+                self.counters
+                    .below_similarity_floor
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return AtomicLookupOutcome {
                 hit: None,
                 hit_path: HitRoutePath::FastNoCe,
@@ -731,6 +882,8 @@ impl SharedKvGateway {
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
+                top1_sim: 0.0,
+                top1_candidate_query: None,
                 near_miss: None,
             };
         }
@@ -755,9 +908,11 @@ impl SharedKvGateway {
                 if !first_veto.is_vetoed() {
                     first_veto = veto;
                 }
-                self.counters
-                    .symbolic_guard_rejections
-                    .fetch_add(1, Ordering::Relaxed);
+                if record_metrics {
+                    self.counters
+                        .symbolic_guard_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
 
@@ -790,21 +945,27 @@ impl SharedKvGateway {
         if survivors.is_empty() {
             let stage = match first_veto {
                 HardVetoReason::NumericMismatch => {
-                    self.counters
-                        .hard_veto_numeric
-                        .fetch_add(1, Ordering::Relaxed);
+                    if record_metrics {
+                        self.counters
+                            .hard_veto_numeric
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     "MISS_HARD_VETO_NUMERIC"
                 }
                 HardVetoReason::PolarityFlip => {
-                    self.counters
-                        .hard_veto_polarity
-                        .fetch_add(1, Ordering::Relaxed);
+                    if record_metrics {
+                        self.counters
+                            .hard_veto_polarity
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     "MISS_HARD_VETO_POLARITY"
                 }
                 HardVetoReason::None => {
-                    self.counters
-                        .below_similarity_floor
-                        .fetch_add(1, Ordering::Relaxed);
+                    if record_metrics {
+                        self.counters
+                            .below_similarity_floor
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     "MISS_BELOW_SIM_FLOOR"
                 }
             };
@@ -817,6 +978,8 @@ impl SharedKvGateway {
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
+                top1_sim: top1_raw_sim,
+                top1_candidate_query: top1_raw_query,
                 near_miss: None,
             };
         }
@@ -861,6 +1024,8 @@ impl SharedKvGateway {
                         roi_gate_bypassed: false,
                         best_fused_risk: risk,
                         active_lambda: lambda_fast,
+                        top1_sim: top.raw_cosine,
+                        top1_candidate_query: Some(top.record.normalized_query.clone()),
                         near_miss: None,
                     };
                 }
@@ -873,14 +1038,6 @@ impl SharedKvGateway {
         let mut best_ce_score: Option<f64> = None;
 
         if ce_enabled {
-            // When OCRC has tightened `lambda_ce` into the near-dead-recall regime (< 0.12) and
-            // counterfactual near-miss auditing is enabled, allow clean structural candidates within
-            // the near-miss band to obtain CE logits so counterfactual recovery can observe true risk!
-            // Phase 5: when zero-extra-cost Counterfactual Near-Miss Auditing is active, allow
-            // candidates whose `min_possible_ce_risk` falls within the near-miss audit band
-            // `(lambda_ce, lambda_ce + near_miss_audit_delta]` to receive CE scoring so the
-            // counterfactual auditor can observe `(risk, d_intel, raw_logit)` on already-paid misses
-            // and safely break OCRC dead-recall traps without any redundant hard pre-filter.
             let ce_min_risk_gate = if config.enable_counterfactual_near_miss_audit {
                 (lambda_ce + config.near_miss_audit_delta).min(0.40)
             } else {
@@ -890,9 +1047,9 @@ impl SharedKvGateway {
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    // Decision monotonicity: any candidate above `grey_high` that did not already
-                    // clear Stage 2.5 `lambda_fast` (e.g., due to mild sparse/short-query risk)
-                    // escalates cleanly to Stage 3 Cross-Encoder instead of being silently dropped.
+                    if c.raw_cosine < rerank_cfg.grey_low {
+                        return false;
+                    }
                     let wants_ce = c.needs_ce
                         || (c.raw_cosine >= rerank_cfg.grey_high
                             && c.soft_risk.fused_risk(&weights) > lambda_fast);
@@ -910,15 +1067,25 @@ impl SharedKvGateway {
             if !ce_indices.is_empty() {
                 let top_ce_sim = survivors[ce_indices[0]].raw_cosine;
                 let roi_cfg = roi_gate_config_from(config);
-                let roi_decision = self.roi_gate.evaluate(
-                    namespace,
-                    &config.openai_model,
-                    top_ce_sim,
-                    rerank_cfg.grey_low,
-                    rerank_cfg.grey_high,
-                    input_tokens,
-                    &roi_cfg,
-                );
+                let roi_decision = if record_metrics {
+                    self.roi_gate.evaluate(
+                        namespace,
+                        active_model,
+                        top_ce_sim,
+                        rerank_cfg.grey_low,
+                        rerank_cfg.grey_high,
+                        input_tokens,
+                        &roi_cfg,
+                    )
+                } else {
+                    crate::pipeline::roi_gate::RoiGateDecision {
+                        allow_rerank: true,
+                        p_hit_est: 1.0,
+                        expected_api_savings_usd: 1.0,
+                        required_threshold_usd: 0.0,
+                        output_tokens_ema: 180.0,
+                    }
+                };
 
                 if !roi_decision.allow_rerank {
                     roi_gate_bypassed = true;
@@ -929,12 +1096,7 @@ impl SharedKvGateway {
                         .map(|&idx| survivors[idx].record.normalized_query.as_str())
                         .collect();
 
-                    let m_lower = rerank_cfg.model_name.to_ascii_lowercase();
-                    let is_fast_1pass_en = (m_lower.contains("bge-reranker-base")
-                        || m_lower.contains("quora")
-                        || m_lower.contains("ms-marco"))
-                        && !m_lower.contains("v2-m3");
-                    let use_bidirectional = !is_fast_1pass_en;
+                    let use_bidirectional = GreyZoneReranker::should_use_bidirectional(&rerank_cfg);
 
                     if let Some(scores) = self
                         .reranker
@@ -970,7 +1132,7 @@ impl SharedKvGateway {
                                     .unwrap_or(eff_score),
                             );
                         }
-                    } else {
+                    } else if record_metrics {
                         self.counters
                             .fail_open_fallbacks
                             .fetch_add(1, Ordering::Relaxed);
@@ -1052,8 +1214,10 @@ impl SharedKvGateway {
                 "HIT_FAST_HIGH_SIM"
             };
             let chosen_ce = chosen.soft_risk.cross_encoder_risk.map(|r| 1.0 - r);
+            let chosen_q = chosen.record.normalized_query.clone();
+            let chosen_sim = chosen.raw_cosine;
             return AtomicLookupOutcome {
-                hit: Some((chosen.record.clone(), chosen.raw_cosine, best_risk)),
+                hit: Some((chosen.record.clone(), chosen_sim, best_risk)),
                 hit_path,
                 decision_stage: stage,
                 reranker_triggered,
@@ -1061,13 +1225,12 @@ impl SharedKvGateway {
                 roi_gate_bypassed,
                 best_fused_risk: best_risk,
                 active_lambda: effective_threshold,
+                top1_sim: chosen_sim,
+                top1_candidate_query: Some(chosen_q),
                 near_miss: None,
             };
         }
 
-        // Capture near-miss candidate for zero-extra-cost Counterfactual Near-Miss Auditing:
-        // when a hard-veto-passing survivor fell in `(lambda_ns, lambda_ns + delta_near]`,
-        // we will compare `chosen.record.answer` against the already-returned Oracle response `y*`!
         let active_lambda = if ce_ran_on_chosen {
             lambda_ce
         } else {
@@ -1099,31 +1262,54 @@ impl SharedKvGateway {
             None
         };
 
-        // Precise rejection attribution for anti-overfitting audit.
-        self.counters
-            .symbolic_guard_rejections
-            .fetch_add(1, Ordering::Relaxed);
-        let stage = if roi_gate_bypassed {
+        if record_metrics {
             self.counters
-                .crc_risk_reject
+                .symbolic_guard_rejections
                 .fetch_add(1, Ordering::Relaxed);
-            "MISS_ROI_GATE_BYPASS"
-        } else if let Some(ce_r) = chosen.soft_risk.cross_encoder_risk {
-            if ce_r >= 0.30 {
+        }
+        let stage = if chosen.raw_cosine < search_floor
+            || (diag_zero_floor
+                && chosen.raw_cosine
+                    < if ce_enabled {
+                        rerank_cfg.grey_low
+                    } else {
+                        config.l2_similarity_threshold
+                    }) {
+            if record_metrics {
                 self.counters
-                    .grey_zone_ce_reject
+                    .below_similarity_floor
                     .fetch_add(1, Ordering::Relaxed);
-                "MISS_GREY_ZONE_CE_REJECT"
-            } else {
+            }
+            "MISS_BELOW_SIM_FLOOR"
+        } else if roi_gate_bypassed {
+            if record_metrics {
                 self.counters
                     .crc_risk_reject
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            "MISS_ROI_GATE_BYPASS"
+        } else if let Some(ce_r) = chosen.soft_risk.cross_encoder_risk {
+            if ce_r >= 0.30 {
+                if record_metrics {
+                    self.counters
+                        .grey_zone_ce_reject
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                "MISS_GREY_ZONE_CE_REJECT"
+            } else {
+                if record_metrics {
+                    self.counters
+                        .crc_risk_reject
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 "MISS_CRC_RISK_REJECT"
             }
         } else {
-            self.counters
-                .crc_risk_reject
-                .fetch_add(1, Ordering::Relaxed);
+            if record_metrics {
+                self.counters
+                    .crc_risk_reject
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             "MISS_CRC_RISK_REJECT"
         };
 
@@ -1136,6 +1322,8 @@ impl SharedKvGateway {
             roi_gate_bypassed,
             best_fused_risk: best_risk.min(1.0),
             active_lambda,
+            top1_sim: top1_raw_sim.max(chosen.raw_cosine),
+            top1_candidate_query: Some(chosen.record.normalized_query.clone()),
             near_miss,
         }
     }
@@ -1159,7 +1347,115 @@ impl SharedKvGateway {
         output_tokens: usize,
         config: &EdkvmConfig,
     ) -> bool {
-        if assessment.tier == CacheTier::Bypass {
+        self.store_atomic_in_namespace(
+            &assessment.effective_namespace,
+            assessment.tier,
+            assessment.half_life,
+            assessment.half_life_secs,
+            query,
+            answer,
+            finish_reason,
+            has_tool_calls,
+            expects_json,
+            embedding,
+            sparse_weights,
+            fp,
+            model_version,
+            prompt_tokens,
+            output_tokens,
+            config,
+        )
+        .await
+    }
+
+    /// Persist into the request's primary namespace and mirror into `shared_atomic_ns` when distinct.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_atomic_with_shared_mirror(
+        &self,
+        assessment: &EpistemicAssessment,
+        shared_atomic_ns: Option<&str>,
+        mirror_only_if_primary_ok: bool,
+        query: &str,
+        answer: &str,
+        finish_reason: Option<&str>,
+        has_tool_calls: bool,
+        expects_json: bool,
+        embedding: Vec<f32>,
+        sparse_weights: BTreeMap<String, f32>,
+        fp: &SymbolicFingerprint,
+        model_version: &str,
+        prompt_tokens: usize,
+        output_tokens: usize,
+        config: &EdkvmConfig,
+    ) -> (bool, bool) {
+        let primary_ok = self
+            .store_atomic(
+                assessment,
+                query,
+                answer,
+                finish_reason,
+                has_tool_calls,
+                expects_json,
+                embedding.clone(),
+                sparse_weights.clone(),
+                fp,
+                model_version,
+                prompt_tokens,
+                output_tokens,
+                config,
+            )
+            .await;
+
+        let should_mirror = shared_atomic_ns
+            .filter(|ns| *ns != assessment.effective_namespace.as_str())
+            .filter(|_| !mirror_only_if_primary_ok || primary_ok);
+        let shared_ok = if let Some(shared_ns) = should_mirror {
+            self.store_atomic_in_namespace(
+                shared_ns,
+                CacheTier::L2GlobalShared,
+                assessment.half_life,
+                assessment.half_life_secs,
+                query,
+                answer,
+                finish_reason,
+                has_tool_calls,
+                expects_json,
+                embedding,
+                sparse_weights,
+                fp,
+                model_version,
+                prompt_tokens,
+                output_tokens,
+                config,
+            )
+            .await
+        } else {
+            false
+        };
+        (primary_ok, shared_ok)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_atomic_in_namespace(
+        &self,
+        target_namespace: &str,
+        tier: CacheTier,
+        half_life: crate::pipeline::epistemic::TemporalHalfLife,
+        half_life_secs: f64,
+        query: &str,
+        answer: &str,
+        finish_reason: Option<&str>,
+        has_tool_calls: bool,
+        expects_json: bool,
+        embedding: Vec<f32>,
+        sparse_weights: BTreeMap<String, f32>,
+        fp: &SymbolicFingerprint,
+        model_version: &str,
+        prompt_tokens: usize,
+        output_tokens: usize,
+        config: &EdkvmConfig,
+    ) -> bool {
+        if tier == CacheTier::Bypass {
             return false;
         }
         // Phase 5 WriteAdmissionGuard: block non-stop, empty, refusal/error, invalid JSON, tool_calls, and PII.
@@ -1188,16 +1484,16 @@ impl SharedKvGateway {
         let vector_dim = embedding.len();
         let rec = CacheEntryRecord {
             key: key.clone(),
-            namespace: assessment.effective_namespace.clone(),
-            tier: assessment.tier,
+            namespace: target_namespace.to_string(),
+            tier,
             normalized_query: query.trim().to_string(),
             answer: answer.to_string(),
             embedding,
             embed_model_id: config.effective_embed_model_id(),
             vector_dim,
             sparse_weights,
-            half_life: assessment.half_life,
-            half_life_secs: assessment.half_life_secs,
+            half_life,
+            half_life_secs,
             created_at_ms: current_epoch_ms(),
             knowledge_epoch: self.storage.lifecycle_stats().knowledge_epoch.max(1),
             model_version: model_version.to_string(),
@@ -1208,7 +1504,7 @@ impl SharedKvGateway {
         let epoch = rec.knowledge_epoch;
         let ns = rec.namespace.clone();
         let admitted = self.storage.put(rec).await;
-        if admitted && assessment.tier == CacheTier::L2GlobalShared {
+        if admitted && tier == CacheTier::L2GlobalShared {
             self.redis_bus
                 .publish(&ClusterSyncEvent::Upsert {
                     key,
@@ -1303,10 +1599,15 @@ impl SharedKvGateway {
             }
         }
 
+        let active_model = upstream_context
+            .and_then(|c| c.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
+            .unwrap_or(&config.openai_model);
         let oracle_cfg = OracleRuntimeConfig {
             provider: config.oracle_provider,
             openai_base_url: config.openai_base_url.clone(),
-            openai_model: config.openai_model.clone(),
+            openai_model: active_model.to_string(),
         };
         let res = retry_with_backoff(2, Duration::from_millis(80), |_| {
             self.oracle
@@ -1466,10 +1767,14 @@ impl SharedKvGateway {
                     }
                     let out_est = estimate_tokens(&res.answer).max(res.output_tokens).max(4);
                     let has_tools = res.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
-                    let wb_admitted = if let Some(wb) = writeback_ctx {
-                        let ok = gw
-                            .store_atomic(
+                    let fallback_model = config.openai_model.clone();
+                    let (wb_admitted, sf_model) = if let Some(wb) = writeback_ctx {
+                        let mv = wb.model_version.clone();
+                        let (ok, _) = gw
+                            .store_atomic_with_shared_mirror(
                                 &wb.assessment,
+                                wb.shared_atomic_ns.as_deref(),
+                                true,
                                 &wb.effective_query,
                                 &res.answer,
                                 res.finish_reason.as_deref(),
@@ -1478,7 +1783,7 @@ impl SharedKvGateway {
                                 wb.embedding,
                                 wb.sparse_weights,
                                 &wb.fp,
-                                &config.openai_model,
+                                &mv,
                                 res.prompt_tokens,
                                 out_est,
                                 &config,
@@ -1494,15 +1799,15 @@ impl SharedKvGateway {
                         }
                         gw.roi_gate
                             .observe_output_tokens(&wb.assessment.effective_namespace, out_est);
-                        ok
+                        (ok, mv)
                     } else {
-                        false
+                        (false, fallback_model)
                     };
                     guard.complete_ok(SingleflightPayload {
                         answer: res.answer,
                         prompt_tokens: res.prompt_tokens,
                         output_tokens: res.output_tokens,
-                        model: config.openai_model.clone(),
+                        model: sf_model,
                         finish_reason: res.finish_reason,
                         tool_calls: res.tool_calls,
                         writeback_admitted: wb_admitted,
@@ -1537,9 +1842,11 @@ impl SharedKvGateway {
                 .await?;
             let has_tools = res.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
             let wb_ok = if let Some(wb) = writeback_ctx {
-                let ok = self
-                    .store_atomic(
+                let (ok, _) = self
+                    .store_atomic_with_shared_mirror(
                         &wb.assessment,
+                        wb.shared_atomic_ns.as_deref(),
+                        true,
                         &wb.effective_query,
                         &res.answer,
                         res.finish_reason.as_deref(),
@@ -1548,7 +1855,7 @@ impl SharedKvGateway {
                         wb.embedding,
                         wb.sparse_weights,
                         &wb.fp,
-                        &config.openai_model,
+                        &wb.model_version,
                         res.prompt_tokens,
                         res.output_tokens,
                         config,
@@ -1650,9 +1957,239 @@ impl SharedKvGateway {
         }
     }
 
+    fn can_probe_shared_atomic(
+        assessment: &EpistemicAssessment,
+        has_predecessors: bool,
+        resolved_q: &str,
+        config: &EdkvmConfig,
+    ) -> bool {
+        if !config.enable_l2_global_sharing {
+            return false;
+        }
+        match assessment.tier {
+            CacheTier::L2GlobalShared => true,
+            CacheTier::L1Private => {
+                assessment.taint_reason.as_deref() == Some("UNRESOLVED_MULTITURN_CONTEXT")
+                    && !has_predecessors
+                    && !contains_anaphora(resolved_q)
+            }
+            CacheTier::Bypass => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_atomic_with_shared_fallback(
+        &self,
+        assessment: &EpistemicAssessment,
+        scope: &RequestScope,
+        query: &str,
+        embedding: &[f32],
+        query_sparse: &BTreeMap<String, f32>,
+        fp: &SymbolicFingerprint,
+        input_tokens: usize,
+        has_predecessors: bool,
+        config: &EdkvmConfig,
+        record_metrics: bool,
+        diag_zero_floor: bool,
+    ) -> (AtomicLookupOutcome, String) {
+        let primary_ns = &assessment.effective_namespace;
+        let atomic_ns = shared_atomic_namespace(scope);
+        let active_model = scope.active_model_label().unwrap_or(&config.openai_model);
+        let allow_shared =
+            Self::can_probe_shared_atomic(assessment, has_predecessors, query, config)
+                && atomic_ns != *primary_ns;
+
+        let primary_out = self
+            .lookup_atomic_with_options(
+                primary_ns,
+                query,
+                embedding,
+                query_sparse,
+                fp,
+                input_tokens,
+                active_model,
+                config,
+                record_metrics && !allow_shared,
+                diag_zero_floor,
+            )
+            .await;
+
+        if primary_out.hit.is_some() || !allow_shared {
+            return (primary_out, primary_ns.clone());
+        }
+
+        let shared_out = self
+            .lookup_atomic_with_options(
+                &atomic_ns,
+                query,
+                embedding,
+                query_sparse,
+                fp,
+                input_tokens,
+                active_model,
+                config,
+                record_metrics,
+                diag_zero_floor,
+            )
+            .await;
+
+        if shared_out.hit.is_some() || shared_out.top1_sim >= primary_out.top1_sim {
+            (shared_out, atomic_ns)
+        } else {
+            (primary_out, primary_ns.clone())
+        }
+    }
+
     /// Preview the Causal Semantic DAG decomposition & VoI routing plan for diagnostics.
     pub fn preview_dag(&self, query: &str) -> CausalQueryDag {
         CausalDagDecomposer::decompose(query)
+    }
+
+    /// Run full read-only per-node DAG lookup diagnostics for `POST /v1/edkvm/dag-preview`.
+    pub async fn diagnose_dag(
+        &self,
+        query: &str,
+        scope: &RequestScope,
+        config: &EdkvmConfig,
+    ) -> DagPreviewDiagnostics {
+        let assessment = assess_epistemic_scope(query, scope, config);
+        let effective_query = assessment.content_key_query.as_str();
+        let dag = CausalDagDecomposer::decompose(effective_query);
+        let atomic_ns = shared_atomic_namespace(scope);
+        let waves = dag.topological_wavefronts();
+        let mut hit_mask = vec![false; dag.nodes.len()];
+        let mut cached_answers: BTreeMap<usize, String> = BTreeMap::new();
+        let mut diagnostics: Vec<Option<DagNodeDiagnostic>> = vec![None; dag.nodes.len()];
+
+        for wave in waves {
+            for node_id in wave {
+                let node = &dag.nodes[node_id];
+                let preds = dag.premise_predecessors(node_id);
+                let edge_kind = dag
+                    .edges
+                    .iter()
+                    .find(|e| e.to == node_id)
+                    .map(|e| match e.kind {
+                        DependencyEdgeKind::Independent => "independent",
+                        DependencyEdgeKind::CorefPremise => "coref_premise",
+                        DependencyEdgeKind::Synthesis => "synthesis",
+                    })
+                    .unwrap_or("root")
+                    .to_string();
+
+                let mut resolved_q = node.normalized_query.clone();
+                for &pred in &preds {
+                    if let Some(pred_ans) = cached_answers.get(&pred) {
+                        let marker = format!("#{}", pred + 1);
+                        if resolved_q.contains(&marker) {
+                            resolved_q = resolved_q.replace(&marker, pred_ans.trim());
+                        }
+                    }
+                }
+
+                let (hybrid, _) = self.embed_hybrid_fail_open(&resolved_q, config).await;
+                let fp = extract_symbolic_fingerprint(&resolved_q);
+                let (sub_probe, used_ns) = self
+                    .lookup_atomic_with_shared_fallback(
+                        &assessment,
+                        scope,
+                        &resolved_q,
+                        &hybrid.dense,
+                        &hybrid.sparse,
+                        &fp,
+                        node.estimated_prompt_tokens.max(6),
+                        !preds.is_empty(),
+                        config,
+                        false,
+                        true,
+                    )
+                    .await;
+
+                let (global_l2_top1_sim, global_l2_top1_query) = if used_ns != atomic_ns {
+                    let global_cands = self
+                        .storage
+                        .search_candidates(&atomic_ns, &hybrid.dense, 1, 0.0)
+                        .await;
+                    (
+                        global_cands.first().map(|c| round_n(c.raw_cosine, 4)),
+                        global_cands
+                            .first()
+                            .map(|c| c.record.normalized_query.clone()),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                let hit_status = if let Some((rec, _, _)) = &sub_probe.hit {
+                    hit_mask[node_id] = true;
+                    cached_answers.insert(node_id, rec.answer.clone());
+                    sub_probe.decision_stage.to_string()
+                } else {
+                    "MISS".to_string()
+                };
+                let reject_reason = if sub_probe.hit.is_none() {
+                    Some(sub_probe.decision_stage.to_string())
+                } else {
+                    None
+                };
+
+                diagnostics[node_id] = Some(DagNodeDiagnostic {
+                    id: node_id,
+                    raw_clause: node.raw_text.clone(),
+                    cleaned_atom_query: resolved_q,
+                    edge_kind,
+                    dependency_predecessors: preds,
+                    lookup_namespace: used_ns,
+                    top1_sim: round_n(sub_probe.top1_sim, 4),
+                    top1_candidate_query: sub_probe.top1_candidate_query,
+                    risk_score: round_n(sub_probe.best_fused_risk, 4),
+                    active_lambda: round_n(sub_probe.active_lambda, 4),
+                    reranker_triggered: sub_probe.reranker_triggered,
+                    reranker_score: sub_probe.reranker_score.map(|s| round_n(s, 4)),
+                    hit_status,
+                    reject_reason,
+                    global_l2_top1_sim,
+                    global_l2_top1_query,
+                });
+            }
+        }
+
+        let (dag_decision, dag_fallback_reason) = if !dag.is_compound {
+            (
+                "FALLBACK_FULL_ORACLE".to_string(),
+                Some("not_compound".to_string()),
+            )
+        } else {
+            let decision = VoIDeltaRouter::evaluate(&dag, &hit_mask, VoIConfig::default());
+            match &decision {
+                VoIDecision::AllCached { .. } => ("DAG_FULL_ASSEMBLY".to_string(), None),
+                VoIDecision::DeltaPartialHit { .. } => ("DAG_PARTIAL_DELTA".to_string(), None),
+                VoIDecision::FullBypassWithAtomization { reason, .. } => (
+                    "FALLBACK_FULL_ORACLE".to_string(),
+                    Some(normalize_dag_fallback_reason(reason).to_string()),
+                ),
+            }
+        };
+
+        let node_diagnostics: Vec<DagNodeDiagnostic> = diagnostics.into_iter().flatten().collect();
+
+        tracing::info!(
+            target: "edkvm::dag_diag",
+            namespace = %assessment.effective_namespace,
+            dag_decision = %dag_decision,
+            dag_fallback_reason = ?dag_fallback_reason,
+            nodes = ?node_diagnostics,
+            "DAG preview diagnostic trace"
+        );
+
+        DagPreviewDiagnostics {
+            dag,
+            effective_namespace: assessment.effective_namespace,
+            cache_tier: assessment.tier.as_str().to_string(),
+            node_diagnostics,
+            dag_decision,
+            dag_fallback_reason,
+        }
     }
 
     /// Main production request pipeline for `POST /v1/chat/completions`.
@@ -1740,6 +2277,7 @@ impl SharedKvGateway {
                 reranker_triggered: false,
                 reranker_score: None,
                 roi_gate_bypassed: false,
+                dag_decision: None,
             });
         }
 
@@ -1753,20 +2291,61 @@ impl SharedKvGateway {
                 .fail_open_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let full_emb = full_hybrid.dense;
-        let full_sparse = full_hybrid.sparse;
         let full_fp = extract_symbolic_fingerprint(effective_query);
-        let full_probe = self
-            .lookup_atomic(
-                &assessment.effective_namespace,
+        let (full_probe, _) = self
+            .lookup_atomic_with_shared_fallback(
+                &assessment,
+                scope,
                 effective_query,
-                &full_emb,
-                &full_sparse,
+                &full_hybrid.dense,
+                &full_hybrid.sparse,
                 &full_fp,
                 prompt_tokens_est,
+                false,
                 config,
+                true,
+                false,
             )
             .await;
+
+        self.handle_chat_query_prepared(
+            t0,
+            raw_query,
+            scope,
+            upstream_context,
+            config,
+            reference_qa,
+            assessment,
+            prompt_tokens_est,
+            full_hybrid,
+            emb_fail_open,
+            full_fp,
+            full_probe,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_chat_query_prepared(
+        self: &Arc<Self>,
+        t0: Instant,
+        raw_query: &str,
+        scope: &RequestScope,
+        upstream_context: Option<&UpstreamChatContext>,
+        config: &EdkvmConfig,
+        reference_qa: &Arc<BTreeMap<String, String>>,
+        assessment: EpistemicAssessment,
+        prompt_tokens_est: usize,
+        full_hybrid: crate::adapters::embedder::HybridEmbeddingResult,
+        emb_fail_open: bool,
+        full_fp: SymbolicFingerprint,
+        full_probe: AtomicLookupOutcome,
+    ) -> EdkvmResult<SharedGatewayOutcome> {
+        let effective_query = assessment.content_key_query.as_str();
+        let atomic_ns = shared_atomic_namespace(scope);
+        let active_model = resolve_active_model(scope, upstream_context, config);
+        let full_emb = full_hybrid.dense;
+        let full_sparse = full_hybrid.sparse;
 
         if let Some((hit_rec, raw_cos, fused_risk)) = full_probe.hit {
             match assessment.tier {
@@ -1827,6 +2406,7 @@ impl SharedKvGateway {
                 reranker_triggered: full_probe.reranker_triggered,
                 reranker_score: full_probe.reranker_score,
                 roi_gate_bypassed: full_probe.roi_gate_bypassed,
+                dag_decision: None,
             });
         }
 
@@ -1848,8 +2428,9 @@ impl SharedKvGateway {
                 for wave in waves {
                     for node_id in wave {
                         let node = &dag.nodes[node_id];
+                        let preds = dag.premise_predecessors(node_id);
                         let mut resolved_q = node.normalized_query.clone();
-                        for pred in dag.premise_predecessors(node_id) {
+                        for &pred in &preds {
                             if let Some(pred_ans) = cached_answers.get(&pred) {
                                 let marker = format!("#{}", pred + 1);
                                 if resolved_q.contains(&marker) {
@@ -1859,19 +2440,38 @@ impl SharedKvGateway {
                         }
                         let (hybrid, _) = self.embed_hybrid_fail_open(&resolved_q, config).await;
                         let fp = extract_symbolic_fingerprint(&resolved_q);
-                        let sub_probe = self
-                            .lookup_atomic(
-                                &assessment.effective_namespace,
+                        let (sub_probe, probe_ns) = self
+                            .lookup_atomic_with_shared_fallback(
+                                &assessment,
+                                scope,
                                 &resolved_q,
                                 &hybrid.dense,
                                 &hybrid.sparse,
                                 &fp,
                                 node.estimated_prompt_tokens.max(6),
+                                !preds.is_empty(),
                                 config,
+                                true,
+                                false,
                             )
                             .await;
                         any_ce_triggered |= sub_probe.reranker_triggered;
                         any_roi_bypassed |= sub_probe.roi_gate_bypassed;
+                        let hit_flag = sub_probe.hit.is_some();
+                        tracing::info!(
+                            target: "edkvm::dag_diag",
+                            node_id = node_id,
+                            raw_clause = %node.raw_text,
+                            cleaned_atom_query = %resolved_q,
+                            namespace = %probe_ns,
+                            top1_sim = round_n(sub_probe.top1_sim, 4),
+                            top1_cand = ?sub_probe.top1_candidate_query,
+                            risk_score = round_n(sub_probe.best_fused_risk, 4),
+                            active_lambda = round_n(sub_probe.active_lambda, 4),
+                            hit_status = if hit_flag { sub_probe.decision_stage } else { "MISS" },
+                            reject_reason = if hit_flag { "NONE" } else { sub_probe.decision_stage },
+                            "DAG node probe"
+                        );
                         if let Some((rec, score, _)) = sub_probe.hit {
                             hit_mask[node_id] = true;
                             min_hit_score = min_hit_score.min(score);
@@ -1886,6 +2486,52 @@ impl SharedKvGateway {
                 }
 
                 let decision = VoIDeltaRouter::evaluate(&dag, &hit_mask, VoIConfig::default());
+                match &decision {
+                    VoIDecision::AllCached {
+                        hit_nodes,
+                        net_gain_tokens,
+                    } => {
+                        tracing::info!(
+                            target: "edkvm::dag_diag",
+                            dag_decision = "DAG_FULL_ASSEMBLY",
+                            dag_fallback_reason = "NONE",
+                            hit_nodes = ?hit_nodes,
+                            net_gain_tokens = round_n(*net_gain_tokens, 2),
+                            "DAG VoI decision"
+                        );
+                    }
+                    VoIDecision::DeltaPartialHit {
+                        hit_nodes,
+                        miss_nodes,
+                        net_gain_tokens,
+                        coherence_energy,
+                    } => {
+                        tracing::info!(
+                            target: "edkvm::dag_diag",
+                            dag_decision = "DAG_PARTIAL_DELTA",
+                            dag_fallback_reason = "NONE",
+                            hit_nodes = ?hit_nodes,
+                            miss_nodes = ?miss_nodes,
+                            net_gain_tokens = round_n(*net_gain_tokens, 2),
+                            coherence_energy = round_n(*coherence_energy, 4),
+                            "DAG VoI decision"
+                        );
+                    }
+                    VoIDecision::FullBypassWithAtomization {
+                        reason,
+                        net_gain_tokens,
+                        coherence_energy,
+                    } => {
+                        tracing::info!(
+                            target: "edkvm::dag_diag",
+                            dag_decision = "FALLBACK_FULL_ORACLE",
+                            dag_fallback_reason = %normalize_dag_fallback_reason(reason),
+                            net_gain_tokens = round_n(*net_gain_tokens, 2),
+                            coherence_energy = round_n(*coherence_energy, 4),
+                            "DAG VoI decision"
+                        );
+                    }
+                }
                 match decision {
                     VoIDecision::AllCached { hit_nodes, .. } => {
                         let fused = DualTrackFusionEngine::fuse_with_optional_slm(
@@ -1910,6 +2556,9 @@ impl SharedKvGateway {
                             CacheTier::Bypass => {}
                         }
                         self.counters
+                            .dag_full_assembly_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.counters
                             .dag_partial_hits
                             .fetch_add(1, Ordering::Relaxed);
                         let out_est = estimate_tokens(&fused.text).max(cached_output_tokens);
@@ -1924,7 +2573,7 @@ impl SharedKvGateway {
                                 full_emb,
                                 full_sparse,
                                 &full_fp,
-                                &config.openai_model,
+                                &active_model,
                                 prompt_tokens_est,
                                 out_est,
                                 config,
@@ -1961,10 +2610,11 @@ impl SharedKvGateway {
                             tool_calls: None,
                             finish_reason: Some("stop".to_string()),
                             fail_open_triggered: emb_fail_open,
-                            decision_stage: "HIT_DAG_ALL_CACHED",
+                            decision_stage: "DAG_FULL_ASSEMBLY",
                             reranker_triggered: any_ce_triggered,
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
+                            dag_decision: Some("DAG_FULL_ASSEMBLY"),
                         });
                     }
                     VoIDecision::DeltaPartialHit {
@@ -1989,6 +2639,11 @@ impl SharedKvGateway {
                             self.embed_hybrid_fail_open(&delta_prompt, config).await;
                         let delta_emb = delta_hybrid.dense;
                         let delta_fp = extract_symbolic_fingerprint(&delta_prompt);
+                        let delta_ctx = build_delta_upstream_context(
+                            upstream_context,
+                            &delta_prompt,
+                            &active_model,
+                        );
                         let (delta_res, was_coalesced, _) = self
                             .resolve_with_singleflight(
                                 &assessment,
@@ -1996,7 +2651,7 @@ impl SharedKvGateway {
                                 &delta_prompt,
                                 &delta_emb,
                                 &delta_fp,
-                                None,
+                                delta_ctx.as_ref(),
                                 config,
                                 reference_qa,
                                 None,
@@ -2027,9 +2682,19 @@ impl SharedKvGateway {
                                 let fp = node_fps.remove(&mid).unwrap_or_else(|| {
                                     extract_symbolic_fingerprint(&node.normalized_query)
                                 });
+                                let node_preds = dag.premise_predecessors(mid);
+                                let share_atom = Self::can_probe_shared_atomic(
+                                    &assessment,
+                                    !node_preds.is_empty(),
+                                    &node.normalized_query,
+                                    config,
+                                );
+                                let atom_out = estimate_tokens(ans).max(4);
                                 let _ = self
-                                    .store_atomic(
+                                    .store_atomic_with_shared_mirror(
                                         &assessment,
+                                        share_atom.then_some(atomic_ns.as_str()),
+                                        false,
                                         &node.normalized_query,
                                         ans,
                                         delta_res.finish_reason.as_deref(),
@@ -2038,9 +2703,9 @@ impl SharedKvGateway {
                                         emb,
                                         sp,
                                         &fp,
-                                        &config.openai_model,
+                                        &active_model,
                                         node.estimated_prompt_tokens,
-                                        estimate_tokens(ans).max(4),
+                                        atom_out,
                                         config,
                                     )
                                     .await;
@@ -2074,13 +2739,16 @@ impl SharedKvGateway {
                                 full_emb,
                                 full_sparse,
                                 &full_fp,
-                                &config.openai_model,
+                                &active_model,
                                 prompt_tokens_est,
                                 total_out_est,
                                 config,
                             )
                             .await;
 
+                        self.counters
+                            .dag_partial_delta_hits
+                            .fetch_add(1, Ordering::Relaxed);
                         self.counters
                             .dag_partial_hits
                             .fetch_add(1, Ordering::Relaxed);
@@ -2121,20 +2789,30 @@ impl SharedKvGateway {
                             tool_calls: delta_res.tool_calls,
                             finish_reason: delta_res.finish_reason,
                             fail_open_triggered: emb_fail_open,
-                            decision_stage: "HIT_DAG_PARTIAL",
+                            decision_stage: "DAG_PARTIAL_DELTA",
                             reranker_triggered: any_ce_triggered,
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
+                            dag_decision: Some("DAG_PARTIAL_DELTA"),
                         });
                     }
-                    VoIDecision::FullBypassWithAtomization { .. } => {
+                    VoIDecision::FullBypassWithAtomization { reason, .. } => {
+                        let norm_reason = normalize_dag_fallback_reason(&reason);
+                        *self
+                            .counters
+                            .dag_fallback_counts
+                            .entry(norm_reason.to_string())
+                            .or_insert(0) += 1;
+
                         let wb_ctx = DetachedWritebackContext {
                             assessment: assessment.clone(),
+                            shared_atomic_ns: None,
                             effective_query: effective_query.to_string(),
                             embedding: full_emb.clone(),
                             sparse_weights: full_sparse.clone(),
                             fp: full_fp.clone(),
                             expects_json: scope.expects_json,
+                            model_version: active_model.clone(),
                             near_miss: full_probe.near_miss.clone(),
                         };
                         let (up, was_coalesced, wb_ok) = self
@@ -2158,14 +2836,23 @@ impl SharedKvGateway {
                             let gw = Arc::clone(self);
                             let assess_cl = assessment.clone();
                             let cfg_cl = config.clone();
+                            let atomic_ns_cl = atomic_ns.clone();
+                            let model_cl = active_model.clone();
                             tokio::spawn(async move {
                                 for (aq, aa) in atoms {
                                     let (ahybrid, _) =
                                         gw.embed_hybrid_fail_open(&aq, &cfg_cl).await;
                                     let afp = extract_symbolic_fingerprint(&aq);
-                                    if gw
-                                        .store_atomic(
+                                    let ap_tok = estimate_tokens(&aq).max(6);
+                                    let aa_tok = estimate_tokens(&aa).max(4);
+                                    let share_atom = SharedKvGateway::can_probe_shared_atomic(
+                                        &assess_cl, false, &aq, &cfg_cl,
+                                    );
+                                    let (primary_ok, shared_ok) = gw
+                                        .store_atomic_with_shared_mirror(
                                             &assess_cl,
+                                            share_atom.then_some(atomic_ns_cl.as_str()),
+                                            false,
                                             &aq,
                                             &aa,
                                             Some("stop"),
@@ -2174,13 +2861,13 @@ impl SharedKvGateway {
                                             ahybrid.dense,
                                             ahybrid.sparse,
                                             &afp,
-                                            &cfg_cl.openai_model,
-                                            estimate_tokens(&aq).max(6),
-                                            estimate_tokens(&aa).max(4),
+                                            &model_cl,
+                                            ap_tok,
+                                            aa_tok,
                                             &cfg_cl,
                                         )
-                                        .await
-                                    {
+                                        .await;
+                                    if primary_ok || shared_ok {
                                         gw.counters
                                             .dag_atomized_entries
                                             .fetch_add(1, Ordering::Relaxed);
@@ -2244,6 +2931,7 @@ impl SharedKvGateway {
                             reranker_triggered: any_ce_triggered,
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
+                            dag_decision: Some("FALLBACK_FULL_ORACLE"),
                         });
                     }
                 }
@@ -2251,13 +2939,18 @@ impl SharedKvGateway {
         }
 
         // 4. Atomic Miss -> Detached Semantic Singleflight -> Upstream Oracle -> Store in L1/L2 + Near-Miss Audit.
+        let shared_ns_mirror = (assessment.tier == CacheTier::L2GlobalShared
+            && atomic_ns != assessment.effective_namespace)
+            .then_some(atomic_ns);
         let wb_ctx = DetachedWritebackContext {
             assessment: assessment.clone(),
+            shared_atomic_ns: shared_ns_mirror,
             effective_query: effective_query.to_string(),
             embedding: full_emb.clone(),
             sparse_weights: full_sparse,
             fp: full_fp.clone(),
             expects_json: scope.expects_json,
+            model_version: active_model,
             near_miss: full_probe.near_miss,
         };
         let (up, was_coalesced, wb_ok) = self
@@ -2335,6 +3028,7 @@ impl SharedKvGateway {
             reranker_triggered: full_probe.reranker_triggered,
             reranker_score: full_probe.reranker_score,
             roi_gate_bypassed: full_probe.roi_gate_bypassed,
+            dag_decision: None,
         })
     }
 
@@ -2351,6 +3045,7 @@ impl SharedKvGateway {
         config: &EdkvmConfig,
         reference_qa: &Arc<BTreeMap<String, String>>,
     ) -> EdkvmResult<SharedStreamPlan> {
+        let t0 = Instant::now();
         let assessment = assess_epistemic_scope(raw_query, scope, config);
         if assessment.tier == CacheTier::Bypass || !config.enable_semantic_singleflight {
             let outcome = self
@@ -2361,28 +3056,57 @@ impl SharedKvGateway {
 
         let effective_query = assessment.content_key_query.as_str();
         let prompt_tokens_est = estimate_tokens(raw_query).max(6);
-        let (full_hybrid, _) = self.embed_hybrid_fail_open(effective_query, config).await;
+        let (full_hybrid, emb_fail_open) =
+            self.embed_hybrid_fail_open(effective_query, config).await;
         let full_fp = extract_symbolic_fingerprint(effective_query);
-        let full_probe = self
-            .lookup_atomic(
-                &assessment.effective_namespace,
+        let (full_probe, _) = self
+            .lookup_atomic_with_shared_fallback(
+                &assessment,
+                scope,
                 effective_query,
                 &full_hybrid.dense,
                 &full_hybrid.sparse,
                 &full_fp,
                 prompt_tokens_est,
+                false,
                 config,
+                true,
+                false,
             )
             .await;
 
-        // Cache hit or compound DAG -> resolve immediately and stream chunks from memory.
+        // Cache hit or compound DAG -> resolve immediately from already-probed state and stream from memory.
         if full_probe.hit.is_some()
             || (config.enable_dag_partial_hit
                 && !scope.expects_json
                 && CausalDagDecomposer::decompose(effective_query).is_compound)
         {
+            self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+            if assessment.was_decontextualized && assessment.tier == CacheTier::L2GlobalShared {
+                self.counters
+                    .decontextualized_promotions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if emb_fail_open {
+                self.counters
+                    .fail_open_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let outcome = self
-                .handle_chat_query(raw_query, scope, upstream_context, config, reference_qa)
+                .handle_chat_query_prepared(
+                    t0,
+                    raw_query,
+                    scope,
+                    upstream_context,
+                    config,
+                    reference_qa,
+                    assessment,
+                    prompt_tokens_est,
+                    full_hybrid,
+                    emb_fail_open,
+                    full_fp,
+                    full_probe,
+                )
                 .await?;
             return Ok(SharedStreamPlan::Immediate(outcome));
         }
@@ -2413,13 +3137,19 @@ impl SharedKvGateway {
                 && cosine_sim_f32(&leader.embedding, &q_vec) >= sf_thresh
         }) {
             FlightTicket::Leader(guard, rx) => {
+                let atomic_ns = shared_atomic_namespace(scope);
+                let active_model = resolve_active_model(scope, upstream_context, config);
                 let wb_ctx = DetachedWritebackContext {
                     assessment: assessment.clone(),
+                    shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
+                        && atomic_ns != assessment.effective_namespace)
+                        .then_some(atomic_ns),
                     effective_query: effective_query.to_string(),
                     embedding: full_hybrid.dense,
                     sparse_weights: full_hybrid.sparse,
                     fp: full_fp,
                     expects_json: scope.expects_json,
+                    model_version: active_model,
                     near_miss: full_probe.near_miss,
                 };
                 self.spawn_detached_singleflight_leader(
@@ -2572,21 +3302,6 @@ impl SharedKvGateway {
         self.record_hit_shadow_quality_for_namespace("", path, risk_score, candidate, oracle_truth)
     }
 
-    /// Record a shadow quality observation into CRC + Conditional-on-Hit E-Process online risk monitor.
-    pub fn record_shadow_quality(
-        &self,
-        risk_score: f64,
-        candidate: &str,
-        oracle_truth: &str,
-    ) -> f64 {
-        self.record_hit_shadow_quality(
-            HitRoutePath::CeReranked,
-            risk_score,
-            candidate,
-            oracle_truth,
-        )
-    }
-
     fn record_token_totals(
         &self,
         prompt_est: usize,
@@ -2617,7 +3332,14 @@ impl SharedKvGateway {
         let total = self.counters.total_requests.load(Ordering::Relaxed);
         let l1 = self.counters.l1_private_hits.load(Ordering::Relaxed);
         let l2 = self.counters.l2_global_hits.load(Ordering::Relaxed);
-        let dag_partial = self.counters.dag_partial_hits.load(Ordering::Relaxed);
+        let dag_full = self.counters.dag_full_assembly_hits.load(Ordering::Relaxed);
+        let dag_delta = self.counters.dag_partial_delta_hits.load(Ordering::Relaxed);
+        let dag_composed = dag_full + dag_delta;
+        let dag_partial = self
+            .counters
+            .dag_partial_hits
+            .load(Ordering::Relaxed)
+            .max(dag_composed);
         let sf = self.singleflight.stats();
         let full_hits = l1 + l2 + sf.follower_coalesced_hits;
 
@@ -2698,6 +3420,12 @@ impl SharedKvGateway {
             .iter()
             .map(|e| (e.key().as_str().to_string(), *e.value()))
             .collect();
+        let dag_fallback_breakdown: BTreeMap<String, u64> = self
+            .counters
+            .dag_fallback_counts
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
 
         AdminStatsSnapshot {
             backend_mode: self.storage.backend_mode().to_string(),
@@ -2714,12 +3442,16 @@ impl SharedKvGateway {
                 0.0
             },
             dag_partial_hits: dag_partial,
+            dag_full_assembly_hits: dag_full,
+            dag_partial_delta_hits: dag_delta,
+            dag_composed_hits: dag_composed,
             dag_partial_hit_rate: if total > 0 {
                 round_n(dag_partial as f64 / total as f64, 4)
             } else {
                 0.0
             },
             dag_atomized_entries: self.counters.dag_atomized_entries.load(Ordering::Relaxed),
+            dag_fallback_breakdown,
             decontextualized_promotions: self
                 .counters
                 .decontextualized_promotions
@@ -2782,7 +3514,15 @@ impl SharedKvGateway {
              edkvm_cache_hits_total{{tier=\"l1_private\"}} {}\n\
              edkvm_cache_hits_total{{tier=\"l2_global\"}} {}\n\
              edkvm_cache_hits_total{{tier=\"dag_partial\"}} {}\n\
+             edkvm_cache_hits_total{{tier=\"dag_full_assembly\"}} {}\n\
+             edkvm_cache_hits_total{{tier=\"dag_partial_delta\"}} {}\n\
              edkvm_cache_hits_total{{tier=\"singleflight_coalesced\"}} {}\n\
+             # HELP edkvm_dag_full_assembly_hits_total Compound queries resolved with zero upstream calls via DAG full assembly\n\
+             # TYPE edkvm_dag_full_assembly_hits_total counter\n\
+             edkvm_dag_full_assembly_hits_total {}\n\
+             # HELP edkvm_dag_partial_delta_hits_total Compound queries resolved via partial delta upstream dispatch\n\
+             # TYPE edkvm_dag_partial_delta_hits_total counter\n\
+             edkvm_dag_partial_delta_hits_total {}\n\
              # HELP edkvm_upstream_calls_total Actual upstream LLM invocations\n\
              # TYPE edkvm_upstream_calls_total counter\n\
              edkvm_upstream_calls_total {}\n\
@@ -2861,7 +3601,11 @@ impl SharedKvGateway {
             s.l1_private_hits,
             s.l2_global_hits,
             s.dag_partial_hits,
+            s.dag_full_assembly_hits,
+            s.dag_partial_delta_hits,
             s.singleflight.follower_coalesced_hits,
+            s.dag_full_assembly_hits,
+            s.dag_partial_delta_hits,
             s.upstream_calls,
             s.symbolic_guard_rejections,
             s.rejection_breakdown.hard_veto_numeric,
@@ -2938,6 +3682,19 @@ impl SharedKvGateway {
                 "edkvm_l2_write_rejected_total{{reason=\"{}\"}} {}\n",
                 reason.as_str(),
                 cnt
+            ));
+        }
+        out.push_str("# HELP edkvm_dag_fallback_total Compound DAG queries falling back to full upstream oracle grouped by reason\n");
+        out.push_str("# TYPE edkvm_dag_fallback_total counter\n");
+        for reason in [
+            "zero_atomic_hits",
+            "synthesis_blocked",
+            "voi_negative",
+            "subquery_miss",
+        ] {
+            let cnt = s.dag_fallback_breakdown.get(reason).copied().unwrap_or(0);
+            out.push_str(&format!(
+                "edkvm_dag_fallback_total{{reason=\"{reason}\"}} {cnt}\n"
             ));
         }
         out
@@ -3080,5 +3837,268 @@ mod tests {
         assert_eq!(r2.dag_miss_nodes, 1);
         assert!(r2.response_text.contains("Paris"));
         assert!(r2.response_text.contains("Tokyo"));
+    }
+
+    struct RecordingOracle {
+        prompts: std::sync::Mutex<Vec<String>>,
+        answers: BTreeMap<String, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl OraclePort for RecordingOracle {
+        async fn call(
+            &self,
+            query_text: &str,
+            _config: &OracleRuntimeConfig,
+            _reference_qa: &BTreeMap<String, String>,
+        ) -> EdkvmResult<crate::ports::OracleResult> {
+            Ok(self.evaluate_mock(query_text, _reference_qa))
+        }
+
+        fn evaluate_mock(
+            &self,
+            query_text: &str,
+            _reference_qa: &BTreeMap<String, String>,
+        ) -> crate::ports::OracleResult {
+            self.prompts.lock().unwrap().push(query_text.to_string());
+            let answer = self
+                .answers
+                .iter()
+                .find_map(|(k, v)| query_text.contains(k.as_str()).then(|| v.clone()))
+                .unwrap_or_else(|| format!("Answer for: {query_text}"));
+            crate::ports::OracleResult {
+                text: answer,
+                conclusion_code: "OK".to_string(),
+                slots: BTreeMap::new(),
+                reasoning_steps: Vec::new(),
+                tokens_used: 40,
+                provider_used: crate::domain::OracleProvider::Mock,
+                tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                prompt_tokens: Some(16),
+                completion_tokens: Some(24),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dag_full_assembly_zero_upstream_partial_delta_bidirectional_and_safety() {
+        let cfg = EdkvmConfig {
+            enable_l2_global_sharing: true,
+            enable_dag_partial_hit: true,
+            l2_similarity_threshold: 0.85,
+            ..Default::default()
+        };
+
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "CAP".to_string(),
+            "好的，下面为您解释：CAP 定理中的 P 表示分区容错性，即发生网络分区时系统仍能继续对外运行。"
+                .to_string(),
+        );
+        answers.insert(
+            "Raft".to_string(),
+            "当然，Raft 的 Leader Election 由 Follower 选举超时触发，转为 Candidate 发起 RequestVote。"
+                .to_string(),
+        );
+        answers.insert(
+            "LSM-Tree".to_string(),
+            "LSM-Tree Compaction 在后台合并 SSTable 层级时反复读写同一份键值数据，从而引发写放大。"
+                .to_string(),
+        );
+        answers.insert(
+            "500 元以上".to_string(),
+            "超过 500 元需要部门总监与财务复核审批。".to_string(),
+        );
+        answers.insert(
+            "500 元以内".to_string(),
+            "500 元以内支持极速免审直接报销。".to_string(),
+        );
+
+        let rec_oracle = Arc::new(RecordingOracle {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            answers,
+        });
+        let oracle: Arc<dyn OraclePort> = rec_oracle.clone();
+        let slm: Arc<dyn SlmRendererPort> = Arc::new(ReqwestSlmRenderer::new());
+        let gw = Arc::new(SharedKvGateway::new(&cfg, oracle, slm));
+        let ref_qa = Arc::new(BTreeMap::new());
+
+        // 1. Seed two single-turn queries with outer polite wrappers & different system prompts.
+        let scope_sys1 = RequestScope::from_metadata(
+            Some("t1"),
+            Some("u1"),
+            Some("You are a distributed systems tutor."),
+        );
+        let scope_sys2 = RequestScope::from_metadata(
+            Some("t2"),
+            Some("u2"),
+            Some("You are a backend architect."),
+        );
+
+        let _ = gw
+            .handle_chat_query(
+                "请简要解释分布式系统 CAP 定理中的 P（分区容错性）是什么意思？",
+                &scope_sys1,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("seed 1");
+        let _ = gw
+            .handle_chat_query(
+                "请简要解释 Raft 共识算法中的 Leader Election（领导者选举）是如何触发的？",
+                &scope_sys2,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("seed 2");
+        assert_eq!(rec_oracle.prompts.lock().unwrap().len(), 2);
+
+        // 2. Compound query from a 3rd user & 3rd system prompt -> DAG_FULL_ASSEMBLY (0 upstream calls!).
+        let scope_sys3 = RequestScope::from_metadata(
+            Some("t3"),
+            Some("u3"),
+            Some("You are a helpful code review agent."),
+        );
+        let calls_before_full = rec_oracle.prompts.lock().unwrap().len();
+        let full_res = gw
+            .handle_chat_query(
+                "请分别回答以下两个问题：1. 分布式系统 CAP 定理中的 P（分区容错性）是什么意思？ 2. Raft 共识算法中的 Leader Election（领导者选举）是如何触发的？",
+                &scope_sys3,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("full assembly");
+        assert_eq!(
+            rec_oracle.prompts.lock().unwrap().len(),
+            calls_before_full,
+            "DAG_FULL_ASSEMBLY must trigger strictly 0 upstream Oracle calls"
+        );
+        assert_eq!(full_res.decision_stage, "DAG_FULL_ASSEMBLY");
+        assert_eq!(full_res.dag_decision, Some("DAG_FULL_ASSEMBLY"));
+        assert!(full_res.was_partial_hit);
+        assert_eq!(full_res.dag_cached_nodes, 2);
+        assert_eq!(full_res.dag_miss_nodes, 0);
+        // Polite openers must be stripped when assembling locally.
+        assert!(!full_res.response_text.contains("好的，下面为您解释"));
+        assert!(full_res.response_text.contains("分区容错性"));
+        assert!(full_res.response_text.contains("RequestVote"));
+
+        // 3. Partial delta (1 cached + 1 new) -> upstream receives ONLY the missed subquery.
+        let calls_before_delta = rec_oracle.prompts.lock().unwrap().len();
+        let delta_res = gw
+            .handle_chat_query(
+                "请分别回答以下两个问题：1. 分布式系统 CAP 定理中的 P（分区容错性）是什么意思？ 2. LSM-Tree 的 Compaction 为什么会产生写放大？",
+                &scope_sys3,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("partial delta");
+        let (delta_call_cnt, delta_sent) = {
+            let prompts_guard = rec_oracle.prompts.lock().unwrap();
+            (
+                prompts_guard.len(),
+                prompts_guard.last().cloned().unwrap_or_default(),
+            )
+        };
+        assert_eq!(delta_call_cnt, calls_before_delta + 1);
+        assert!(
+            delta_sent.contains("LSM-Tree") && !delta_sent.contains("CAP"),
+            "delta upstream prompt must only contain missed subquery, got: {delta_sent}"
+        );
+        assert_eq!(delta_res.decision_stage, "DAG_PARTIAL_DELTA");
+        assert_eq!(delta_res.dag_cached_nodes, 1);
+        assert_eq!(delta_res.dag_miss_nodes, 1);
+        assert!(delta_res.response_text.contains("分区容错性"));
+        assert!(delta_res.response_text.contains("写放大"));
+
+        // 4. Bidirectional: follow-up single query on the delta-resolved atom hits L2 with 0 upstream calls!
+        let scope_plain = RequestScope::from_metadata(Some("t4"), Some("u4"), None);
+        let calls_before_single = rec_oracle.prompts.lock().unwrap().len();
+        let single_hit = gw
+            .handle_chat_query(
+                "请问 LSM-Tree 的 Compaction 为什么会产生写放大？",
+                &scope_plain,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("single bidirectional hit");
+        assert_eq!(
+            rec_oracle.prompts.lock().unwrap().len(),
+            calls_before_single
+        );
+        assert_eq!(single_hit.route, RouteTier::LocalDirect);
+        assert!(single_hit.response_text.contains("写放大"));
+
+        // 5. Safety: opposite constraint / number in one sub-question must NOT falsely hit cached atom.
+        let _ = gw
+            .handle_chat_query(
+                "报销预算在 500 元以内怎么审批？",
+                &scope_plain,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("seed 500 within");
+        let calls_before_trap = rec_oracle.prompts.lock().unwrap().len();
+        let trap_res = gw
+            .handle_chat_query(
+                "1. 分布式系统 CAP 定理中的 P（分区容错性）是什么意思？ 2. 报销预算在 500 元以上怎么审批？",
+                &scope_plain,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("compound trap");
+        assert_eq!(
+            rec_oracle.prompts.lock().unwrap().len(),
+            calls_before_trap + 1
+        );
+        assert_eq!(trap_res.decision_stage, "DAG_PARTIAL_DELTA");
+        assert!(trap_res.response_text.contains("部门总监"));
+        assert!(!trap_res.response_text.contains("极速免审"));
+
+        // 6. Coupled Synthesis query must fallback to FULL_ORACLE even when individual topics are cached.
+        let calls_before_synth = rec_oracle.prompts.lock().unwrap().len();
+        let synth_res = gw
+            .handle_chat_query(
+                "1. 分布式系统 CAP 定理中的 P（分区容错性）是什么意思？ 2. Raft 共识算法中的 Leader Election（领导者选举）是如何触发的？ 3. 对比以上两者的交互权衡？",
+                &scope_plain,
+                None,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("synthesis fallback");
+        assert_eq!(
+            rec_oracle.prompts.lock().unwrap().len(),
+            calls_before_synth + 1
+        );
+        assert_eq!(synth_res.route, RouteTier::FullOracle);
+        assert_eq!(synth_res.dag_decision, Some("FALLBACK_FULL_ORACLE"));
+
+        let stats = gw.admin_stats();
+        assert_eq!(stats.dag_full_assembly_hits, 1);
+        assert_eq!(stats.dag_partial_delta_hits, 2);
+        assert_eq!(stats.dag_composed_hits, 3);
+        assert_eq!(
+            stats
+                .dag_fallback_breakdown
+                .get("synthesis_blocked")
+                .copied(),
+            Some(1)
+        );
     }
 }

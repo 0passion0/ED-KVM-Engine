@@ -23,6 +23,9 @@ backend/target/
 data/
 .playwright-cli/
 *.log
+benchmarks/.hf_cache/**/onnx/
+*.onnx
+*.onnx_data
 
 # OS & Editor files
 .DS_Store

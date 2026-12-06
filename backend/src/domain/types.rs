@@ -557,6 +557,8 @@ pub struct EdkvmConfig {
     pub reranker_platt_bias: Option<f64>,
     #[serde(default)]
     pub reranker_platt_temp: Option<f64>,
+    #[serde(default)]
+    pub reranker_bidirectional: Option<bool>,
     #[serde(default = "default_crc_risk_threshold")]
     pub crc_risk_threshold: f64,
     #[serde(default = "default_crc_alpha_hit")]
@@ -620,7 +622,7 @@ fn default_rate_limit_rps() -> u32 {
 }
 
 fn default_reranker_model() -> String {
-    "Xenova/bge-reranker-base".to_string()
+    "BAAI/bge-reranker-v2-m3".to_string()
 }
 
 fn default_reranker_grey_low() -> f64 {
@@ -636,7 +638,7 @@ fn default_reranker_top_k() -> usize {
 }
 
 fn default_reranker_timeout_ms() -> u64 {
-    60
+    150
 }
 
 fn default_reranker_max_length() -> usize {
@@ -711,43 +713,58 @@ fn default_near_miss_audit_delta() -> f64 {
     0.35
 }
 
+fn env_nonempty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
+    env_nonempty(key).and_then(|v| v.parse::<T>().ok())
+}
+
+fn env_bool_opt(key: &str) -> Option<bool> {
+    env_nonempty(key).and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    })
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env_bool_opt(key).unwrap_or(default)
+}
+
+fn parse_oracle_provider_env() -> Option<OracleProvider> {
+    env_nonempty("EDKVM_ORACLE_PROVIDER").and_then(|v| match v.to_ascii_lowercase().as_str() {
+        "mock" => Some(OracleProvider::Mock),
+        "openai" | "openai_compatible" | "vllm" | "ollama" => Some(OracleProvider::Openai),
+        "gemini" => Some(OracleProvider::Gemini),
+        "anthropic" | "claude" => Some(OracleProvider::Anthropic),
+        _ => None,
+    })
+}
+
+fn infer_oracle_provider_from_keys() -> OracleProvider {
+    if env_nonempty("OPENAI_API_KEY").is_some() {
+        OracleProvider::Openai
+    } else if env_nonempty("GEMINI_API_KEY").is_some_and(|k| k != "MY_GEMINI_API_KEY") {
+        OracleProvider::Gemini
+    } else if env_nonempty("ANTHROPIC_API_KEY").is_some() {
+        OracleProvider::Anthropic
+    } else {
+        OracleProvider::Mock
+    }
+}
+
 impl Default for EdkvmConfig {
     fn default() -> Self {
-        let enable_l2_global_sharing = std::env::var("EDKVM_ENABLE_L2_SHARING")
-            .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
-        let rate_limit_rps = std::env::var("EDKVM_RATE_LIMIT_RPS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or_else(default_rate_limit_rps);
-        let reranker_timeout_ms = std::env::var("EDKVM_RERANKER_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(default_reranker_timeout_ms);
-        let reranker_top_k = std::env::var("EDKVM_RERANKER_TOP_K")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or_else(default_reranker_top_k);
-        let hnsw_storage_fp16 = std::env::var("EDKVM_HNSW_STORAGE_FP16")
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
-        let reranker_max_length = std::env::var("EDKVM_RERANKER_MAX_LENGTH")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or_else(default_reranker_max_length);
         let embedding_model =
-            std::env::var("EMBEDDING_MODEL").unwrap_or_else(|_| default_embedding_model());
-        let embed_model_id = std::env::var("EDKVM_EMBED_MODEL_ID")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| embedding_model.clone());
-        let embed_vector_dim = std::env::var("EDKVM_EMBED_VECTOR_DIM")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        Self {
+            env_nonempty("EMBEDDING_MODEL").unwrap_or_else(default_embedding_model);
+        let embed_model_id =
+            env_nonempty("EDKVM_EMBED_MODEL_ID").unwrap_or_else(|| embedding_model.clone());
+        let mut cfg = Self {
             fhrr_dim: 256,
             stalk_dim: 48,
             edge_dim: 12,
@@ -760,17 +777,15 @@ impl Default for EdkvmConfig {
             w2: 0.65,
             edge_thresh: 0.14,
             audit_prob: 0.04,
-            oracle_provider: OracleProvider::Mock,
-            openai_base_url: std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
-            openai_model: std::env::var("OPENAI_MODEL")
-                .unwrap_or_else(|_| "gpt-4o-mini".to_string()),
+            oracle_provider: parse_oracle_provider_env().unwrap_or(OracleProvider::Mock),
+            openai_base_url: env_nonempty("OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            openai_model: env_nonempty("OPENAI_MODEL").unwrap_or_else(|| "gpt-4o-mini".to_string()),
             decoder_mode: DecoderMode::Skeleton,
             local_decoder_base_url: std::env::var("LOCAL_DECODER_BASE_URL").unwrap_or_default(),
-            local_decoder_model: std::env::var("LOCAL_DECODER_MODEL")
-                .unwrap_or_else(|_| "qwen2.5:1.5b".to_string()),
-            data_dir: std::env::var("EDKVM_DATA_DIR")
-                .unwrap_or_else(|_| "./data/edkvm".to_string()),
+            local_decoder_model: env_nonempty("LOCAL_DECODER_MODEL")
+                .unwrap_or_else(|| "qwen2.5:1.5b".to_string()),
+            data_dir: env_nonempty("EDKVM_DATA_DIR").unwrap_or_else(|| "./data/edkvm".to_string()),
             strict_tenant_isolation: true,
             enable_pii_guard: true,
             bypass_volatile_intents: true,
@@ -780,47 +795,48 @@ impl Default for EdkvmConfig {
             embedding_base_url: std::env::var("EMBEDDING_BASE_URL").unwrap_or_default(),
             embedding_model,
             embed_model_id,
-            embed_vector_dim,
-            hnsw_storage_fp16,
-            enable_l2_global_sharing,
+            embed_vector_dim: env_parse("EDKVM_EMBED_VECTOR_DIM").unwrap_or(0),
+            hnsw_storage_fp16: env_bool("EDKVM_HNSW_STORAGE_FP16", true),
+            enable_l2_global_sharing: env_bool("EDKVM_ENABLE_L2_SHARING", false),
             enable_dag_partial_hit: true,
             enable_semantic_singleflight: true,
-            l2_capacity: default_l2_capacity(),
-            l2_similarity_threshold: default_l2_similarity_threshold(),
+            l2_capacity: env_parse("EDKVM_L2_CAPACITY").unwrap_or_else(default_l2_capacity),
+            l2_similarity_threshold: env_parse("EDKVM_L2_SIMILARITY_THRESHOLD")
+                .unwrap_or_else(default_l2_similarity_threshold),
             postgres_url: std::env::var("DATABASE_URL").unwrap_or_default(),
             redis_url: std::env::var("REDIS_URL").unwrap_or_default(),
-            rate_limit_rps,
+            rate_limit_rps: env_parse("EDKVM_RATE_LIMIT_RPS")
+                .unwrap_or_else(default_rate_limit_rps),
             reranker_base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
             onnx_model_path: std::env::var("EDKVM_ONNX_MODEL_PATH").unwrap_or_default(),
             onnx_tokenizer_path: std::env::var("EDKVM_ONNX_TOKENIZER_PATH").unwrap_or_default(),
-            reranker_model: std::env::var("RERANKER_MODEL")
-                .unwrap_or_else(|_| default_reranker_model()),
-            reranker_grey_low: default_reranker_grey_low(),
-            reranker_grey_high: default_reranker_grey_high(),
-            reranker_top_k,
-            reranker_timeout_ms,
-            reranker_max_length,
-            reranker_platt_bias: None,
-            reranker_platt_temp: None,
-            crc_risk_threshold: default_crc_risk_threshold(),
-            crc_alpha_hit: default_crc_alpha_hit(),
-            crc_fast_risk_threshold: default_crc_fast_risk_threshold(),
+            reranker_model: env_nonempty("RERANKER_MODEL").unwrap_or_else(default_reranker_model),
+            reranker_grey_low: env_parse("EDKVM_RERANKER_GREY_LOW")
+                .unwrap_or_else(default_reranker_grey_low),
+            reranker_grey_high: env_parse("EDKVM_RERANKER_GREY_HIGH")
+                .unwrap_or_else(default_reranker_grey_high),
+            reranker_top_k: env_parse("EDKVM_RERANKER_TOP_K")
+                .unwrap_or_else(default_reranker_top_k),
+            reranker_timeout_ms: env_parse("EDKVM_RERANKER_TIMEOUT_MS")
+                .unwrap_or_else(default_reranker_timeout_ms),
+            reranker_max_length: env_parse("EDKVM_RERANKER_MAX_LENGTH")
+                .unwrap_or_else(default_reranker_max_length),
+            reranker_platt_bias: env_parse("EDKVM_RERANKER_PLATT_BIAS"),
+            reranker_platt_temp: env_parse("EDKVM_RERANKER_PLATT_TEMP"),
+            reranker_bidirectional: env_bool_opt("EDKVM_RERANKER_BIDIRECTIONAL"),
+            crc_risk_threshold: env_parse("EDKVM_CRC_RISK_THRESHOLD")
+                .unwrap_or_else(default_crc_risk_threshold),
+            crc_alpha_hit: env_parse("EDKVM_CRC_ALPHA_HIT").unwrap_or_else(default_crc_alpha_hit),
+            crc_fast_risk_threshold: env_parse("EDKVM_CRC_FAST_RISK_THRESHOLD")
+                .unwrap_or_else(default_crc_fast_risk_threshold),
             enable_cost_aware_roi_gate: true,
-            input_price_per_1m: std::env::var("EDKVM_INPUT_PRICE_PER_1M")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            input_price_per_1m: env_parse("EDKVM_INPUT_PRICE_PER_1M")
                 .unwrap_or_else(default_input_price_per_1m),
-            output_price_per_1m: std::env::var("EDKVM_OUTPUT_PRICE_PER_1M")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            output_price_per_1m: env_parse("EDKVM_OUTPUT_PRICE_PER_1M")
                 .unwrap_or_else(default_output_price_per_1m),
-            rerank_cost_per_1m: std::env::var("EDKVM_RERANK_COST_PER_1M")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            rerank_cost_per_1m: env_parse("EDKVM_RERANK_COST_PER_1M")
                 .unwrap_or_else(default_rerank_cost_per_1m),
-            roi_safety_multiplier: std::env::var("EDKVM_ROI_SAFETY_MULTIPLIER")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            roi_safety_multiplier: env_parse("EDKVM_ROI_SAFETY_MULTIPLIER")
                 .unwrap_or_else(default_roi_safety_multiplier),
             roi_default_output_tokens: default_roi_default_output_tokens(),
             fusion_w_ce: default_fusion_w_ce(),
@@ -830,28 +846,19 @@ impl Default for EdkvmConfig {
             fusion_w_interrogative: default_fusion_w_interrogative(),
             fusion_w_decay: default_fusion_w_decay(),
             fusion_w_sparse: default_fusion_w_sparse(),
-            max_cache_temperature: std::env::var("EDKVM_MAX_CACHE_TEMPERATURE")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            max_cache_temperature: env_parse("EDKVM_MAX_CACHE_TEMPERATURE")
                 .unwrap_or_else(default_max_cache_temperature),
-            cache_tool_calls: std::env::var("EDKVM_CACHE_TOOL_CALLS")
-                .ok()
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false),
-            near_miss_audit_delta: std::env::var("EDKVM_NEAR_MISS_AUDIT_DELTA")
-                .ok()
-                .and_then(|v| v.trim().parse::<f64>().ok())
+            cache_tool_calls: env_bool("EDKVM_CACHE_TOOL_CALLS", false),
+            near_miss_audit_delta: env_parse("EDKVM_NEAR_MISS_AUDIT_DELTA")
                 .unwrap_or_else(default_near_miss_audit_delta),
-            enable_counterfactual_near_miss_audit: std::env::var(
+            enable_counterfactual_near_miss_audit: env_bool(
                 "EDKVM_ENABLE_COUNTERFACTUAL_NEAR_MISS_AUDIT",
-            )
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true),
-            singleflight_keepalive_on_zero_receivers: std::env::var("EDKVM_SINGLEFLIGHT_KEEPALIVE")
-                .ok()
-                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false),
+                true,
+            ),
+            singleflight_keepalive_on_zero_receivers: env_bool(
+                "EDKVM_SINGLEFLIGHT_KEEPALIVE",
+                false,
+            ),
             refusal_templates: std::env::var("EDKVM_REFUSAL_TEMPLATES")
                 .ok()
                 .map(|v| {
@@ -861,11 +868,22 @@ impl Default for EdkvmConfig {
                         .collect()
                 })
                 .unwrap_or_default(),
-        }
+        };
+        cfg.clamp_invariants();
+        cfg
     }
 }
 
 impl EdkvmConfig {
+    /// Production runtime configuration used by `edkvm-server`: loads all env overrides and
+    /// automatically infers `OracleProvider` from configured API keys when `EDKVM_ORACLE_PROVIDER` is unset.
+    pub fn from_env_production() -> Self {
+        let mut cfg = Self::default();
+        if parse_oracle_provider_env().is_none() {
+            cfg.oracle_provider = infer_oracle_provider_from_keys();
+        }
+        cfg
+    }
     /// Canonical active embedding model identifier used to isolate L1/WAL/pgvector spaces.
     pub fn effective_embed_model_id(&self) -> String {
         if !self.embed_model_id.trim().is_empty() {
@@ -966,6 +984,7 @@ pub struct PartialEdkvmConfig {
     pub reranker_max_length: Option<usize>,
     pub reranker_platt_bias: Option<f64>,
     pub reranker_platt_temp: Option<f64>,
+    pub reranker_bidirectional: Option<bool>,
     pub crc_risk_threshold: Option<f64>,
     pub crc_alpha_hit: Option<f64>,
     pub crc_fast_risk_threshold: Option<f64>,

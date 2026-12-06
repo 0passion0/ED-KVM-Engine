@@ -16,6 +16,7 @@ pub struct RequestScope {
     pub tenant_id: String,
     pub user_id: String,
     pub system_fingerprint: String,
+    pub model_fingerprint: Option<String>,
     pub has_tools: bool,
     pub has_tool_messages: bool,
     pub multi_turn_context: Option<String>,
@@ -33,6 +34,7 @@ impl Default for RequestScope {
             tenant_id: "public".to_string(),
             user_id: "default".to_string(),
             system_fingerprint: "default".to_string(),
+            model_fingerprint: None,
             has_tools: false,
             has_tool_messages: false,
             multi_turn_context: None,
@@ -131,9 +133,36 @@ impl RequestScope {
         }
     }
 
-    /// Suffix encoding protocol-contract isolation partitions (`response_format` and `tools`).
+    /// Bind an upstream model identifier into protocol isolation so distinct models never share cache partitions.
+    pub fn set_requested_model(&mut self, model: Option<&str>) {
+        let cleaned = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy");
+        self.model_fingerprint = cleaned.map(|m| {
+            let token = sanitize_scope_token(m, "default");
+            if m.len() > 48 {
+                let digest = sha256_hex(m.as_bytes());
+                format!("m_{}_{}", token, &digest[..8])
+            } else {
+                format!("m_{token}")
+            }
+        });
+    }
+
+    /// Extract the normalized upstream model token without the `m_` prefix, if bound.
+    pub fn active_model_label(&self) -> Option<&str> {
+        self.model_fingerprint
+            .as_deref()
+            .and_then(|s| s.strip_prefix("m_"))
+    }
+
+    /// Suffix encoding protocol-contract isolation partitions (`model`, `response_format`, and `tools`).
     pub fn protocol_partition_suffix(&self) -> String {
         let mut suffix = String::new();
+        if let Some(mf) = &self.model_fingerprint {
+            suffix.push_str("::");
+            suffix.push_str(mf);
+        }
         if let Some(rf) = &self.response_format_fingerprint {
             suffix.push_str("::");
             suffix.push_str(rf);
@@ -398,7 +427,7 @@ impl SecurityGuard {
         {
             return BypassReason::HighTemperature;
         }
-        if scope.has_tool_messages || (scope.has_tools && !config.enable_l2_global_sharing) {
+        if scope.has_tool_messages || (scope.has_tools && !config.cache_tool_calls) {
             return BypassReason::AgentToolLoop;
         }
 
@@ -2049,6 +2078,24 @@ mod tests {
                 &cfg
             ),
             WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::PiiDetected)
+        );
+
+        // 5. Distinct models isolate into separate partitions, and tool entrance guard honors `cache_tool_calls`.
+        let mut scope_m1 = RequestScope::default();
+        scope_m1.set_requested_model(Some("gpt-4o"));
+        let mut scope_m2 = RequestScope::default();
+        scope_m2.set_requested_model(Some("gemini-4-hydrogen-low"));
+        assert_ne!(
+            scope_m1.protocol_partition_suffix(),
+            scope_m2.protocol_partition_suffix()
+        );
+        let scope_tools = RequestScope {
+            has_tools: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            SecurityGuard::inspect_request("Call weather tool", &scope_tools, &cfg),
+            BypassReason::AgentToolLoop
         );
     }
 }

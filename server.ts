@@ -18,20 +18,40 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.EDKVM_GATEWAY_PORT ?? process.env.DEFAULT_APP_PORT ?? 3000);
 const BACKEND_HOST = process.env.EDKVM_BACKEND_HOST ?? '127.0.0.1';
-const BACKEND_PORT = Number(process.env.EDKVM_BACKEND_PORT ?? 18080);
+const BACKEND_PORT = Number(process.env.EDKVM_BACKEND_PORT ?? 8080);
 const BACKEND_ADDR = `${BACKEND_HOST}:${BACKEND_PORT}`;
 const isProduction = process.env.NODE_ENV === 'production';
 
+function resolveReleaseBinary(): string | null {
+  const binName = process.platform === 'win32' ? 'edkvm-server.exe' : 'edkvm-server';
+  const candidates = [
+    process.env.CARGO_TARGET_DIR
+      ? path.resolve(process.env.CARGO_TARGET_DIR, 'release', binName)
+      : null,
+    path.resolve(__dirname, 'backend/target/release', binName),
+  ].filter((p): p is string => Boolean(p));
+
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
+
 function spawnRustBackend(): ChildProcess {
-  const releaseBinary = path.resolve(__dirname, 'backend/target/release/edkvm-server');
-  const cargoBin = path.join(process.env.HOME ?? '/root', '.cargo/bin');
+  const releaseBinary = resolveReleaseBinary();
+  const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? '/root';
+  const cargoBin = path.join(homeDir, '.cargo/bin');
+  const pathParts = [cargoBin];
+  if (process.platform !== 'win32') {
+    pathParts.push('/usr/local/cargo/bin');
+  }
+  if (process.env.PATH) {
+    pathParts.push(process.env.PATH);
+  }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    PATH: `${cargoBin}:/usr/local/cargo/bin:${process.env.PATH ?? ''}`,
+    PATH: pathParts.join(path.delimiter),
     EDKVM_BACKEND_ADDR: BACKEND_ADDR,
   };
 
-  if (fs.existsSync(releaseBinary)) {
+  if (releaseBinary) {
     return spawn(releaseBinary, [], {
       cwd: __dirname,
       env,

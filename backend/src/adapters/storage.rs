@@ -158,10 +158,6 @@ impl StoredVector {
             Self::F16(v) => v.iter().map(|h| h.to_f32()).collect(),
         }
     }
-
-    pub fn is_fp16(&self) -> bool {
-        matches!(self, Self::F16(_))
-    }
 }
 
 #[inline]
@@ -657,14 +653,6 @@ impl PostgresPgVectorBackend {
             }
         }
     }
-
-    /// Number of successful L2 Postgres upserts and Fail-Open fallbacks.
-    pub fn pg_telemetry(&self) -> (u64, u64) {
-        (
-            self.pg_write_successes.load(Ordering::Relaxed),
-            self.pg_fail_open_errors.load(Ordering::Relaxed),
-        )
-    }
 }
 
 #[async_trait]
@@ -1119,11 +1107,6 @@ impl RedisSyncBus {
     /// True if cluster sync is enabled via a non-empty `REDIS_URL`.
     pub fn is_enabled(&self) -> bool {
         !self.redis_url.trim().is_empty()
-    }
-
-    /// True if Redis is currently unreachable and gateway is operating in Fail-Open degraded mode.
-    pub fn is_degraded(&self) -> bool {
-        self.degraded_fail_open.load(Ordering::Relaxed)
     }
 
     /// Current persisted Redis Stream cursor ID (`last_stream_id`).

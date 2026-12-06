@@ -55,6 +55,9 @@ pub struct RerankerConfig {
     pub platt_bias: Option<f64>,
     /// Optional dev-calibrated Platt scaling temperature.
     pub platt_temp: Option<f64>,
+    /// Explicit bidirectional override (`None` infers from model name).
+    #[serde(default)]
+    pub bidirectional: Option<bool>,
 }
 
 impl Default for RerankerConfig {
@@ -62,7 +65,7 @@ impl Default for RerankerConfig {
         let timeout_ms = std::env::var("EDKVM_RERANKER_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(60)
+            .unwrap_or(150)
             .clamp(5, 5_000);
         let top_k = std::env::var("EDKVM_RERANKER_TOP_K")
             .ok()
@@ -74,19 +77,38 @@ impl Default for RerankerConfig {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(256)
             .clamp(64, 512);
+        let bidirectional =
+            std::env::var("EDKVM_RERANKER_BIDIRECTIONAL")
+                .ok()
+                .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => Some(true),
+                    "0" | "false" | "no" | "off" => Some(false),
+                    _ => None,
+                });
         Self {
             base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
             onnx_model_path: std::env::var("EDKVM_ONNX_MODEL_PATH").unwrap_or_default(),
             onnx_tokenizer_path: std::env::var("EDKVM_ONNX_TOKENIZER_PATH").unwrap_or_default(),
             model_name: std::env::var("RERANKER_MODEL")
                 .unwrap_or_else(|_| "BAAI/bge-reranker-v2-m3".to_string()),
-            grey_low: 0.78,
-            grey_high: 0.95,
+            grey_low: std::env::var("EDKVM_RERANKER_GREY_LOW")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.78),
+            grey_high: std::env::var("EDKVM_RERANKER_GREY_HIGH")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.95),
             top_k,
             timeout_ms,
             max_length,
-            platt_bias: None,
-            platt_temp: None,
+            platt_bias: std::env::var("EDKVM_RERANKER_PLATT_BIAS")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok()),
+            platt_temp: std::env::var("EDKVM_RERANKER_PLATT_TEMP")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok()),
+            bidirectional,
         }
     }
 }
@@ -252,6 +274,19 @@ impl GreyZoneReranker {
     pub fn is_configured(cfg: &RerankerConfig) -> bool {
         !cfg.base_url.trim().is_empty()
             || (cfg!(feature = "onnx") && !cfg.onnx_model_path.trim().is_empty())
+    }
+
+    /// Resolve whether to use 2-pass bidirectional verification (`true`) or 1-pass symmetric scoring (`false`).
+    pub fn should_use_bidirectional(cfg: &RerankerConfig) -> bool {
+        if let Some(explicit) = cfg.bidirectional {
+            return explicit;
+        }
+        let m_lower = cfg.model_name.to_ascii_lowercase();
+        let is_fast_1pass_en = (m_lower.contains("bge-reranker-base")
+            || m_lower.contains("quora")
+            || m_lower.contains("ms-marco"))
+            && !m_lower.contains("v2-m3");
+        !is_fast_1pass_en
     }
 
     /// Decide whether a candidate should trigger grey-zone Cross-Encoder verification.

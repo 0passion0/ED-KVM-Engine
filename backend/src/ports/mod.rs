@@ -25,11 +25,20 @@ pub struct OracleResult {
 /// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle passthrough.
 #[derive(Debug, Clone, Default)]
 pub struct UpstreamChatContext {
+    pub model: Option<String>,
     pub messages: Vec<serde_json::Value>,
     pub tools: Option<Vec<serde_json::Value>>,
     pub tool_choice: Option<serde_json::Value>,
     pub response_format: Option<serde_json::Value>,
     pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub max_completion_tokens: Option<u32>,
+    pub top_p: Option<f64>,
+    pub stop: Option<serde_json::Value>,
+    pub seed: Option<i64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub reasoning_effort: Option<String>,
     pub n: Option<usize>,
     pub stream_options: Option<serde_json::Value>,
     pub user: Option<String>,

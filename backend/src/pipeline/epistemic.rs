@@ -11,6 +11,7 @@
 //!      key so different System Prompt styles share the same high-intelligence L2 knowledge core.
 
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -118,10 +119,43 @@ fn anaphora_followup_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:^\s*(?:what\s+about|how\s+does|how\s+do|why\s+does|can|does|is|are|where\s+is|when\s+was)\s+(?:it|its|they|them|their|that|this|he|she)\b|\b(?:for\s+it|of\s+it|about\s+it|with\s+it|its\s+[a-z]+)\b|它|它们|这东西|这个东西|这个协议|这个算法|该方案|上面那个|刚才那个)",
+            r"(?i)(?:^\s*(?:what\s+about|how\s+does|how\s+do|why\s+does|can|does|is|are|where\s+is|when\s+was)\s+(?:it|its|they|them|their|that|this|he|she)\b|\b(?:for\s+it|of\s+it|about\s+it|with\s+it|its\s+[a-z]+)\b|它们|这东西|这个东西|这个协议|这个算法|该方案|上面那个|刚才那个)",
         )
         .expect("valid anaphora regex")
     })
+}
+
+/// Matches standalone Chinese pronoun `它` while excluding compounds like `其它` / `它山` / `它人`.
+fn find_standalone_zh_ta(text: &str) -> Option<(usize, usize)> {
+    let mut iter = text.char_indices().peekable();
+    let mut prev: Option<char> = None;
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '它' {
+            let next = iter.peek().map(|&(_, nc)| nc);
+            if prev != Some('其') && !matches!(next, Some('山' | '人')) {
+                return Some((idx, idx + ch.len_utf8()));
+            }
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+fn current_utc_year() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_735_689_600);
+    // Howard Hinnant's civil-from-days algorithm over UTC epoch days.
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    y + i64::from(m <= 2)
 }
 
 fn zero_volatile_regex() -> &'static Regex {
@@ -137,10 +171,14 @@ fn zero_volatile_regex() -> &'static Regex {
 fn short_half_life_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:\b(?:latest|newest|recent|this\s+year|this\s+month|current\s+version|2025|2026|trending|release\s+notes)\b|最新|最近|今年|本月|新版本|刚发布)",
-        )
-        .expect("valid short half-life regex")
+        let yr = current_utc_year();
+        let pattern = format!(
+            r"(?i)(?:\b(?:latest|newest|recent|this\s+year|this\s+month|current\s+version|{}|{}|{}|trending|release\s+notes)\b|最新|最近|今年|本月|新版本|刚发布)",
+            yr - 1,
+            yr,
+            yr + 1
+        );
+        Regex::new(&pattern).expect("valid short half-life regex")
     })
 }
 
@@ -230,21 +268,39 @@ fn extract_anchor_subject_from_prior(prior_context: &str) -> Option<String> {
     }
 }
 
-/// Strip presentation/formatting directives from `query` so L2 caches pure semantic content.
+/// Strip presentation/formatting & polite meta-directives from `query` so L2 caches pure semantic content
+/// identically for both single-turn requests and DAG atomic subqueries.
 pub fn decouple_content_and_style(query: &str) -> (String, Option<String>) {
     let re = style_directive_regex();
-    if let Some(m) = re.find(query) {
+    let mut working = query.trim().to_string();
+    let mut styles: Vec<String> = Vec::new();
+    if let Some(m) = re.find(&working) {
         let style = m.as_str().trim().to_string();
         let content = re
-            .replace_all(query, " ")
+            .replace_all(&working, " ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         if !content.is_empty() {
-            return (content, Some(style));
+            working = content;
+            styles.push(style);
         }
     }
-    (query.trim().to_string(), None)
+    let (cleaned, meta_dir) = crate::pipeline::dag::strip_meta_and_style_directives(&working);
+    if let Some(md) = meta_dir {
+        styles.push(md);
+    }
+    let style_opt = if styles.is_empty() {
+        None
+    } else {
+        Some(styles.join(" | "))
+    };
+    (cleaned, style_opt)
+}
+
+/// True if `text` contains explicit pronominal/deictic anaphora referring to an external turn.
+pub fn contains_anaphora(text: &str) -> bool {
+    anaphora_followup_regex().is_match(text) || find_standalone_zh_ta(text).is_some()
 }
 
 /// Attempt lightweight decontextualization of a multi-turn follow-up into a standalone question.
@@ -254,7 +310,7 @@ pub fn decontextualize_followup(query: &str, multi_turn_context: Option<&str>) -
     };
 
     // Only rewrite if the query contains explicit anaphora / ellipsis referring to prior context.
-    if !anaphora_followup_regex().is_match(query) {
+    if !contains_anaphora(query) {
         return (query.trim().to_string(), false);
     }
 
@@ -269,12 +325,14 @@ pub fn decontextualize_followup(query: &str, multi_turn_context: Option<&str>) -
     });
     static PRONOUN_CN: OnceLock<Regex> = OnceLock::new();
     let cn_re = PRONOUN_CN.get_or_init(|| {
-        Regex::new(r"(?:它们|它|这个东西|这东西|这个协议|这个算法|该方案|上面那个|刚才那个)")
+        Regex::new(r"(?:它们|这个东西|这东西|这个协议|这个算法|该方案|上面那个|刚才那个)")
             .expect("valid cn pronoun regex")
     });
 
     let rewritten = if cn_re.is_match(query) {
         cn_re.replace(query, subject.as_str()).into_owned()
+    } else if let Some((start, end)) = find_standalone_zh_ta(query) {
+        format!("{}{}{}", &query[..start], subject, &query[end..])
     } else if en_re.is_match(query) {
         en_re.replace(query, subject.as_str()).into_owned()
     } else {
@@ -486,5 +544,21 @@ mod tests {
         assert!((temporal_decay_weight(tau, tau) - 0.5).abs() < 1e-9);
         assert!((temporal_decay_weight(2.0 * tau, tau) - 0.25).abs() < 1e-9);
         assert_eq!(temporal_decay_weight(10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn standalone_zh_anaphora_excludes_qita_and_short_half_life_uses_current_year() {
+        assert!(!contains_anaphora("其它方案相比 Raft 有哪些优缺点？"));
+        assert!(contains_anaphora("它在网络分区恢复后如何选举？"));
+
+        let cfg = EdkvmConfig {
+            enable_l2_global_sharing: true,
+            ..Default::default()
+        };
+        let scope = RequestScope::from_metadata(Some("t"), Some("u"), None);
+        let yr = current_utc_year();
+        let recent_q = format!("What changed in Kubernetes {yr} release?");
+        let assessed = assess_epistemic_scope(&recent_q, &scope, &cfg);
+        assert_eq!(assessed.half_life, TemporalHalfLife::Short);
     }
 }

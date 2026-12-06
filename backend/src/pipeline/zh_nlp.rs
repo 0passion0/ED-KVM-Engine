@@ -1043,8 +1043,8 @@ pub fn analyze_bilingual_polarity(text: &str, raw_tokens: &[String]) -> Polarity
             working = working.replace(ana, " ");
         }
     }
-    // Neutralize non-negation lexicalized words containing `不`/`没`/`无` (e.g. `不同`, `不错`, `没关系`).
-    const NEUTRAL_WORDS: [&str; 8] = [
+    // Neutralize non-negation lexicalized words containing `不`/`没`/`未`/`无`.
+    const NEUTRAL_WORDS: [&str; 30] = [
         "不同",
         "不一样",
         "差不多",
@@ -1053,6 +1053,28 @@ pub fn analyze_bilingual_polarity(text: &str, raw_tokens: &[String]) -> Polarity
         "没事",
         "无线",
         "无限",
+        "未来",
+        "未知",
+        "未必",
+        "不仅",
+        "不但",
+        "不断",
+        "不少",
+        "不必",
+        "不免",
+        "不知",
+        "不止",
+        "不管",
+        "不论",
+        "无论",
+        "不锈钢",
+        "不相上下",
+        "不定期",
+        "没准",
+        "没想到",
+        "无穷",
+        "无尽",
+        "无非",
     ];
     for nw in NEUTRAL_WORDS {
         if working.contains(nw) {
@@ -1156,7 +1178,10 @@ pub fn analyze_bilingual_polarity(text: &str, raw_tokens: &[String]) -> Polarity
             &["before", "之前", "提前"],
             &["after", "之后", "延期", "推迟"],
         ),
-        (&["above", "以上"], &["below", "以下"]),
+        (
+            &["above", "以上", "超过"],
+            &["below", "以下", "以内", "不超过"],
+        ),
         (&["north", "北", "北方"], &["south", "南", "南方"]),
         (&["east", "东", "东方"], &["west", "西", "西方"]),
         (&["left", "左", "左边"], &["right", "右", "右边"]),
@@ -1444,5 +1469,25 @@ mod tests {
         let t_exc = tokenize_bilingual("除了VIP用户以外都可以免手续费");
         let p_exc = analyze_bilingual_polarity("除了VIP用户以外都可以免手续费", &t_exc.raw_tokens);
         assert!(!p_exc.exclusion_clauses.is_empty());
+
+        // Neutral compounds like 未来/不仅/不断 must NOT trigger spurious negation.
+        for neutral_q in [
+            "未来分布式架构发展趋势是什么",
+            "不仅支持双语而且不断优化吞吐",
+        ] {
+            let tok = tokenize_bilingual(neutral_q);
+            let pol = analyze_bilingual_polarity(neutral_q, &tok.raw_tokens);
+            assert!(
+                !pol.negated,
+                "neutral compound in '{neutral_q}' must not flip negation"
+            );
+        }
+
+        // Directional budget phrasing 以上 vs 以内 must separate antonym bits.
+        let tok_above = tokenize_bilingual("500 元以上怎么审批");
+        let tok_within = tokenize_bilingual("500 元以内怎么审批");
+        let pol_above = analyze_bilingual_polarity("500 元以上怎么审批", &tok_above.raw_tokens);
+        let pol_within = analyze_bilingual_polarity("500 元以内怎么审批", &tok_within.raw_tokens);
+        assert_ne!(pol_above.polarity_mask, pol_within.polarity_mask);
     }
 }

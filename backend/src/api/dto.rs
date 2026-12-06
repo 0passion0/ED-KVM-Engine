@@ -53,18 +53,6 @@ pub enum ChatContentInput {
 }
 
 impl ChatContentInput {
-    /// Extract concatenated text content cleanly.
-    pub fn into_text(self) -> String {
-        match self {
-            Self::Text(s) => s,
-            Self::Parts(parts) => parts
-                .into_iter()
-                .filter_map(|p| p.text)
-                .collect::<Vec<_>>()
-                .join(" "),
-        }
-    }
-
     /// Borrow text representation without consuming.
     pub fn to_plain_text(&self) -> String {
         match self {
@@ -127,6 +115,22 @@ pub struct ChatCompletionRequest {
     pub response_format: Option<serde_json::Value>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub stop: Option<serde_json::Value>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub n: Option<usize>,
     #[serde(default)]
@@ -199,6 +203,8 @@ pub struct EdkvmResponseMeta {
     pub path_b_anchor_tokens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roi_gate_bypassed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dag_decision: Option<String>,
 }
 
 /// Non-streaming `POST /v1/chat/completions` JSON response.
@@ -395,6 +401,14 @@ pub struct InvalidateResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DagPreviewRequest {
     pub query: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Single Ground-Truth entry registered into the offline real-dataset evaluation Oracle.

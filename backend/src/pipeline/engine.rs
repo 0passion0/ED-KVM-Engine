@@ -453,16 +453,6 @@ impl EdkvmEngine {
         engine
     }
 
-    /// Expose Oracle port for explicit benchmark isolation or external calls.
-    pub fn oracle_port(&self) -> &Arc<dyn OraclePort> {
-        &self.oracle
-    }
-
-    /// Expose local SLM port.
-    pub fn slm_port(&self) -> &Arc<dyn SlmRendererPort> {
-        &self.slm
-    }
-
     /// Expose lock-free atomic concurrency telemetry handle.
     pub fn concurrency_telemetry(&self) -> Arc<ConcurrencyTelemetry> {
         Arc::clone(&self.concurrency)
@@ -695,6 +685,9 @@ impl EdkvmEngine {
         if let Some(v) = partial.reranker_platt_temp {
             self.config.reranker_platt_temp = Some(v);
         }
+        if let Some(v) = partial.reranker_bidirectional {
+            self.config.reranker_bidirectional = Some(v);
+        }
         if let Some(v) = partial.crc_risk_threshold {
             self.config.crc_risk_threshold = v;
         }
@@ -801,12 +794,6 @@ impl EdkvmEngine {
     /// Return a cloned handle to the dense semantic embedder port.
     pub fn embedder(&self) -> Arc<dyn DenseEmbedderPort> {
         Arc::clone(&self.embedder)
-    }
-
-    /// Replace the dense embedder port (useful for custom embedding backends or tests).
-    pub fn with_embedder(mut self, embedder: Arc<dyn DenseEmbedderPort>) -> Self {
-        self.embedder = embedder;
-        self
     }
 
     fn embedder_runtime_config(&self) -> EmbedderRuntimeConfig {
@@ -1786,7 +1773,7 @@ impl EdkvmEngine {
                 format!("FHRR 概念原子签名：{}", semantics.entity),
             ],
             tokens_used: 0,
-            provider_used: OracleProviderProxy::mock(),
+            provider_used: crate::domain::OracleProvider::Mock,
             tool_calls: None,
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
@@ -2229,13 +2216,6 @@ impl EdkvmEngine {
         self.wal_skipped_corrupted = skipped;
 
         Ok(loaded_base || replayed > 0)
-    }
-}
-
-struct OracleProviderProxy;
-impl OracleProviderProxy {
-    const fn mock() -> crate::domain::OracleProvider {
-        crate::domain::OracleProvider::Mock
     }
 }
 
