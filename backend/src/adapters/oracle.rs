@@ -80,10 +80,15 @@ impl CompositeOracleAdapter {
             DomainShardId::Policy => Self::solve_policy(sem),
             DomainShardId::General => Self::solve_general(sem, raw_query, is_patch, reference_qa),
         };
-        let tokens_used = estimate_tokens(raw_query) + estimate_tokens(&eval.text);
+        let prompt_tokens = estimate_tokens(raw_query);
+        let completion_tokens = estimate_tokens(&eval.text);
+        let tokens_used = prompt_tokens + completion_tokens;
         OracleResult {
             tokens_used,
             provider_used: OracleProvider::Mock,
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: Some(completion_tokens),
+            finish_reason: eval.finish_reason.or_else(|| Some("stop".to_string())),
             ..eval
         }
     }
@@ -134,6 +139,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
                 };
             }
 
@@ -156,6 +164,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
                 };
             }
 
@@ -197,6 +208,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -218,6 +232,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -258,6 +275,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -293,6 +313,9 @@ impl CompositeOracleAdapter {
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
@@ -324,6 +347,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -346,6 +372,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -376,6 +405,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -399,6 +431,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
                 };
             }
             slots.insert("decision".into(), Self::slot_str("REQUIRE_VP_CFO_APPROVAL"));
@@ -420,6 +455,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -442,6 +480,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -466,6 +507,9 @@ impl CompositeOracleAdapter {
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
@@ -488,6 +532,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -526,6 +573,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
                 };
             }
 
@@ -547,6 +597,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -607,6 +660,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -635,6 +691,9 @@ impl CompositeOracleAdapter {
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
@@ -677,6 +736,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
                 };
             }
 
@@ -694,6 +756,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -733,6 +798,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
                     tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 };
             }
 
@@ -770,6 +838,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -793,6 +864,9 @@ impl CompositeOracleAdapter {
                 tokens_used: 0,
                 provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
             };
         }
 
@@ -809,6 +883,9 @@ impl CompositeOracleAdapter {
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
@@ -841,6 +918,9 @@ impl CompositeOracleAdapter {
                     tokens_used: 0,
                     provider_used: OracleProvider::Mock,
                     tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 };
             }
         }
@@ -880,6 +960,9 @@ impl CompositeOracleAdapter {
             tokens_used: 0,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
@@ -940,7 +1023,7 @@ impl CompositeOracleAdapter {
         query_text: &str,
         chat_ctx: Option<&UpstreamChatContext>,
         config: &OracleRuntimeConfig,
-    ) -> Option<(String, Option<Vec<serde_json::Value>>, usize)> {
+    ) -> Option<OpenAiUpstreamReply> {
         let api_key = std::env::var("OPENAI_API_KEY").ok()?;
         let api_key = api_key.trim();
         if api_key.is_empty() {
@@ -964,10 +1047,11 @@ impl CompositeOracleAdapter {
             Some(ctx) if !ctx.messages.is_empty() => ctx.messages.clone(),
             _ => vec![json!({ "role": "user", "content": query_text })],
         };
+        let temperature = chat_ctx.and_then(|c| c.temperature).unwrap_or(0.1);
         let mut body = json!({
             "model": model,
             "messages": messages,
-            "temperature": 0.1
+            "temperature": temperature
         });
         if let Some(ctx) = chat_ctx {
             if let Some(tools) = &ctx.tools {
@@ -975,6 +1059,15 @@ impl CompositeOracleAdapter {
             }
             if let Some(tool_choice) = &ctx.tool_choice {
                 body["tool_choice"] = tool_choice.clone();
+            }
+            if let Some(response_format) = &ctx.response_format {
+                body["response_format"] = response_format.clone();
+            }
+            if let Some(n) = ctx.n {
+                body["n"] = json!(n);
+            }
+            if let Some(stream_options) = &ctx.stream_options {
+                body["stream_options"] = stream_options.clone();
             }
             if let Some(user) = &ctx.user {
                 body["user"] = json!(user);
@@ -984,13 +1077,17 @@ impl CompositeOracleAdapter {
         struct OaiChoiceMsg {
             content: Option<String>,
             tool_calls: Option<Vec<serde_json::Value>>,
+            function_call: Option<serde_json::Value>,
         }
         #[derive(Deserialize)]
         struct OaiChoice {
             message: Option<OaiChoiceMsg>,
+            finish_reason: Option<String>,
         }
         #[derive(Deserialize)]
         struct OaiUsage {
+            prompt_tokens: Option<usize>,
+            completion_tokens: Option<usize>,
             total_tokens: Option<usize>,
         }
         #[derive(Deserialize)]
@@ -1010,17 +1107,41 @@ impl CompositeOracleAdapter {
             return None;
         }
         let parsed: OaiResp = resp.json().await.ok()?;
-        let msg = parsed.choices?.into_iter().next()?.message?;
+        let first_choice = parsed.choices?.into_iter().next()?;
+        let finish_reason = first_choice.finish_reason;
+        let msg = first_choice.message?;
         let text = msg.content.unwrap_or_default().trim().to_string();
-        let tool_calls = msg.tool_calls.filter(|tc| !tc.is_empty());
+        let mut tool_calls = msg.tool_calls.filter(|tc| !tc.is_empty());
+        if tool_calls.is_none() {
+            if let Some(fc) = msg.function_call {
+                tool_calls = Some(vec![json!({
+                    "type": "function",
+                    "function": fc
+                })]);
+            }
+        }
         if text.is_empty() && tool_calls.is_none() {
             return None;
         }
-        let tokens = parsed
+        let prompt_tokens = parsed.usage.as_ref().and_then(|u| u.prompt_tokens);
+        let completion_tokens = parsed.usage.as_ref().and_then(|u| u.completion_tokens);
+        let total_tokens = parsed
             .usage
+            .as_ref()
             .and_then(|u| u.total_tokens)
+            .or_else(|| match (prompt_tokens, completion_tokens) {
+                (Some(p), Some(c)) => Some(p + c),
+                _ => None,
+            })
             .unwrap_or_else(|| estimate_tokens(query_text) + estimate_tokens(&text));
-        Some((text, tool_calls, tokens))
+        Some(OpenAiUpstreamReply {
+            text,
+            tool_calls,
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+        })
     }
 
     async fn call_anthropic(
@@ -1148,14 +1269,15 @@ impl OraclePort for CompositeOracleAdapter {
                 }
             }
             OracleProvider::Openai => {
-                if let Some((text, tool_calls, tokens)) =
-                    self.call_openai(query_text, chat_ctx, config).await
-                {
+                if let Some(reply) = self.call_openai(query_text, chat_ctx, config).await {
                     Ok(OracleResult {
-                        text,
-                        tokens_used: tokens,
+                        text: reply.text,
+                        tokens_used: reply.total_tokens,
                         provider_used: OracleProvider::Openai,
-                        tool_calls,
+                        tool_calls: reply.tool_calls,
+                        finish_reason: reply.finish_reason,
+                        prompt_tokens: reply.prompt_tokens,
+                        completion_tokens: reply.completion_tokens,
                         ..mock_eval
                     })
                 } else {
@@ -1281,5 +1403,178 @@ impl SlmRendererPort for ReqwestSlmRenderer {
         } else {
             Some(text)
         }
+    }
+}
+
+/// Parsed OpenAI-compatible non-streaming upstream response.
+#[derive(Debug, Clone)]
+struct OpenAiUpstreamReply {
+    text: String,
+    tool_calls: Option<Vec<serde_json::Value>>,
+    finish_reason: Option<String>,
+    prompt_tokens: Option<usize>,
+    completion_tokens: Option<usize>,
+    total_tokens: usize,
+}
+
+/// Extracted token usage from SSE streaming chunks (OpenAI `stream_options.include_usage`, DeepSeek, Ollama/vLLM proxies).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SseUsageMetrics {
+    pub prompt_tokens: Option<usize>,
+    pub completion_tokens: Option<usize>,
+    pub total_tokens: Option<usize>,
+}
+
+/// Incremental SSE stream accumulator handling trailing usage-only chunks (`choices: []`),
+/// DeepSeek final-chunk `usage`, `finish_reason`, and streamed `tool_calls`/`function_call`.
+#[derive(Debug, Clone, Default)]
+pub struct SseStreamAccumulator {
+    pub content: String,
+    pub finish_reason: Option<String>,
+    pub has_tool_calls: bool,
+    pub usage: SseUsageMetrics,
+    pub done: bool,
+}
+
+impl SseStreamAccumulator {
+    /// Feed a single SSE line (with or without leading `data: `) into the accumulator.
+    /// Returns any newly emitted delta text content for real-time forwarding.
+    pub fn ingest_sse_line(&mut self, raw_line: &str) -> Option<String> {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return None;
+        }
+        let payload = trimmed
+            .strip_prefix("data:")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if payload == "[DONE]" {
+            self.done = true;
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+
+        // 1. Parse usage block (OpenAI trailing chunk with `choices: []`, DeepSeek final chunk, or proxy top-level fields).
+        if let Some(u) = value.get("usage").and_then(|v| v.as_object()) {
+            if let Some(pt) = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                self.usage.prompt_tokens = Some(pt as usize);
+            }
+            if let Some(ct) = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                self.usage.completion_tokens = Some(ct as usize);
+            }
+            if let Some(tt) = u.get("total_tokens").and_then(|v| v.as_u64()) {
+                self.usage.total_tokens = Some(tt as usize);
+            }
+        }
+        // Fallback for Ollama / proxy native fields (`prompt_eval_count` / `eval_count`).
+        if self.usage.prompt_tokens.is_none() {
+            if let Some(pt) = value.get("prompt_eval_count").and_then(|v| v.as_u64()) {
+                self.usage.prompt_tokens = Some(pt as usize);
+            }
+        }
+        if self.usage.completion_tokens.is_none() {
+            if let Some(ct) = value.get("eval_count").and_then(|v| v.as_u64()) {
+                self.usage.completion_tokens = Some(ct as usize);
+            }
+        }
+        if self.usage.total_tokens.is_none() {
+            if let (Some(p), Some(c)) = (self.usage.prompt_tokens, self.usage.completion_tokens) {
+                self.usage.total_tokens = Some(p + c);
+            }
+        }
+
+        // 2. Parse choice delta, finish_reason, and tool/function call deltas.
+        let choice = value
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())?;
+        if let Some(fr) = choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(fr.to_string());
+        }
+        let delta = choice.get("delta")?;
+        if delta
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty())
+            || delta.get("function_call").is_some_and(|v| !v.is_null())
+        {
+            self.has_tool_calls = true;
+        }
+        let delta_text = delta
+            .get("content")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref piece) = delta_text {
+            self.content.push_str(piece);
+        }
+        delta_text
+    }
+
+    /// Resolve final output token count (preferring exact upstream SSE usage over heuristic estimate).
+    pub fn resolved_completion_tokens(&self) -> usize {
+        self.usage
+            .completion_tokens
+            .unwrap_or_else(|| estimate_tokens(&self.content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_accumulator_parses_openai_trailing_usage_chunk_and_deepseek_format() {
+        let mut acc = SseStreamAccumulator::default();
+        assert_eq!(
+            acc.ingest_sse_line(
+                r#"data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hello "},"finish_reason":null}]}"#
+            ),
+            Some("Hello ".to_string())
+        );
+        assert_eq!(
+            acc.ingest_sse_line(
+                r#"data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"world!"},"finish_reason":"stop"}]}"#
+            ),
+            Some("world!".to_string())
+        );
+        // OpenAI `stream_options.include_usage = true` trailing chunk has `choices: []` and `usage`
+        assert_eq!(
+            acc.ingest_sse_line(
+                r#"data: {"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":42,"completion_tokens":318,"total_tokens":360}}"#
+            ),
+            None
+        );
+        acc.ingest_sse_line("data: [DONE]");
+
+        assert_eq!(acc.content, "Hello world!");
+        assert_eq!(acc.finish_reason.as_deref(), Some("stop"));
+        assert!(!acc.has_tool_calls);
+        assert_eq!(acc.usage.prompt_tokens, Some(42));
+        assert_eq!(acc.usage.completion_tokens, Some(318));
+        assert_eq!(acc.usage.total_tokens, Some(360));
+        assert_eq!(acc.resolved_completion_tokens(), 318);
+        assert!(acc.done);
+
+        // DeepSeek / proxy combined final chunk with tool_calls
+        let mut ds = SseStreamAccumulator::default();
+        ds.ingest_sse_line(
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_1","function":{"name":"lookup"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":55,"total_tokens":75}}"#,
+        );
+        assert!(ds.has_tool_calls);
+        assert_eq!(ds.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(ds.resolved_completion_tokens(), 55);
     }
 }

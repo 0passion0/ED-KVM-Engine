@@ -78,7 +78,9 @@ pub enum RouteTier {
 }
 
 /// Reason a request bypassed manifold caching/writeback for safety or Agent state integrity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BypassReason {
     #[default]
@@ -87,6 +89,9 @@ pub enum BypassReason {
     VolatileIntent,
     AgentToolLoop,
     MultiNumericGuard,
+    HighTemperature,
+    MultipleChoicesN,
+    MultimodalInput,
 }
 
 impl BypassReason {
@@ -98,6 +103,23 @@ impl BypassReason {
             Self::VolatileIntent => "VOLATILE_INTENT",
             Self::AgentToolLoop => "AGENT_TOOL_LOOP",
             Self::MultiNumericGuard => "MULTI_NUMERIC_GUARD",
+            Self::HighTemperature => "HIGH_TEMPERATURE",
+            Self::MultipleChoicesN => "MULTIPLE_CHOICES_N",
+            Self::MultimodalInput => "MULTIMODAL_INPUT",
+        }
+    }
+
+    /// Lowercase Prometheus label value for `edkvm_bypass_reason_total{reason="..."}`.
+    pub const fn prom_label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PiiCredential => "pii_credential",
+            Self::VolatileIntent => "volatile_intent",
+            Self::AgentToolLoop => "agent_tool_loop",
+            Self::MultiNumericGuard => "multi_numeric_guard",
+            Self::HighTemperature => "high_temperature",
+            Self::MultipleChoicesN => "multiple_choices_n",
+            Self::MultimodalInput => "multimodal_input",
         }
     }
 
@@ -567,6 +589,18 @@ pub struct EdkvmConfig {
     pub fusion_w_decay: f64,
     #[serde(default = "default_fusion_w_sparse")]
     pub fusion_w_sparse: f64,
+    #[serde(default = "default_max_cache_temperature")]
+    pub max_cache_temperature: f64,
+    #[serde(default)]
+    pub cache_tool_calls: bool,
+    #[serde(default = "default_near_miss_audit_delta")]
+    pub near_miss_audit_delta: f64,
+    #[serde(default = "default_true")]
+    pub enable_counterfactual_near_miss_audit: bool,
+    #[serde(default)]
+    pub singleflight_keepalive_on_zero_receivers: bool,
+    #[serde(default)]
+    pub refusal_templates: Vec<String>,
 }
 
 fn default_embedding_model() -> String {
@@ -667,6 +701,14 @@ fn default_fusion_w_decay() -> f64 {
 
 fn default_fusion_w_sparse() -> f64 {
     0.06
+}
+
+fn default_max_cache_temperature() -> f64 {
+    0.7
+}
+
+fn default_near_miss_audit_delta() -> f64 {
+    0.35
 }
 
 impl Default for EdkvmConfig {
@@ -788,6 +830,37 @@ impl Default for EdkvmConfig {
             fusion_w_interrogative: default_fusion_w_interrogative(),
             fusion_w_decay: default_fusion_w_decay(),
             fusion_w_sparse: default_fusion_w_sparse(),
+            max_cache_temperature: std::env::var("EDKVM_MAX_CACHE_TEMPERATURE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_max_cache_temperature),
+            cache_tool_calls: std::env::var("EDKVM_CACHE_TOOL_CALLS")
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+            near_miss_audit_delta: std::env::var("EDKVM_NEAR_MISS_AUDIT_DELTA")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or_else(default_near_miss_audit_delta),
+            enable_counterfactual_near_miss_audit: std::env::var(
+                "EDKVM_ENABLE_COUNTERFACTUAL_NEAR_MISS_AUDIT",
+            )
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true),
+            singleflight_keepalive_on_zero_receivers: std::env::var("EDKVM_SINGLEFLIGHT_KEEPALIVE")
+                .ok()
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false),
+            refusal_templates: std::env::var("EDKVM_REFUSAL_TEMPLATES")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
@@ -840,6 +913,8 @@ impl EdkvmConfig {
         self.fusion_w_interrogative = self.fusion_w_interrogative.clamp(0.0, 1.0);
         self.fusion_w_decay = self.fusion_w_decay.clamp(0.0, 1.0);
         self.fusion_w_sparse = self.fusion_w_sparse.clamp(0.0, 1.0);
+        self.max_cache_temperature = self.max_cache_temperature.clamp(0.0, 2.0);
+        self.near_miss_audit_delta = self.near_miss_audit_delta.clamp(0.02, 0.85);
     }
 }
 
@@ -907,6 +982,12 @@ pub struct PartialEdkvmConfig {
     pub fusion_w_interrogative: Option<f64>,
     pub fusion_w_decay: Option<f64>,
     pub fusion_w_sparse: Option<f64>,
+    pub max_cache_temperature: Option<f64>,
+    pub cache_tool_calls: Option<bool>,
+    pub near_miss_audit_delta: Option<f64>,
+    pub enable_counterfactual_near_miss_audit: Option<bool>,
+    pub singleflight_keepalive_on_zero_receivers: Option<bool>,
+    pub refusal_templates: Option<Vec<String>>,
 }
 
 /// Adversarial benchmark dimension label.

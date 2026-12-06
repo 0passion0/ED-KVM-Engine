@@ -17,7 +17,9 @@
 //!   so asymmetric role/implication swaps are naturally suppressed while genuine paraphrases
 //!   (including active/passive voice shifts) receive high equivalence scores near `1.0`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
@@ -101,12 +103,19 @@ pub struct CrossEncoderScore {
     pub backward_entailment: f64,
     /// Maximum contradiction probability across both directions in `[0, 1]`.
     pub max_contradiction: f64,
+    /// Optional raw pre-sigmoid Cross-Encoder logit `min(logit_fwd, logit_bwd)` for per-namespace Platt shift.
+    #[serde(default)]
+    pub raw_logit: Option<f64>,
     /// True when produced by a symmetric relevance Cross-Encoder (e.g. `Xenova/bge-reranker-base`).
     #[serde(default)]
     pub is_symmetric_relevance: bool,
     /// End-to-end inference latency in milliseconds.
     pub latency_ms: f64,
 }
+
+/// Prometheus histogram upper bounds (in seconds) for `edkvm_rerank_duration_seconds`.
+pub const RERANK_HISTOGRAM_BUCKETS_SEC: [f64; 9] =
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5];
 
 /// Telemetry snapshot for the grey-zone Cross-Encoder reranker.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,6 +128,9 @@ pub struct RerankerStats {
     pub timeouts_total: u64,
     pub errors_total: u64,
     pub avg_latency_ms: f64,
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub p99_latency_ms: f64,
     pub breaker: CircuitBreakerSnapshot,
 }
 
@@ -145,6 +157,8 @@ struct RerankItemResponse {
     index: usize,
     score: f64,
     #[serde(default)]
+    raw_logit: Option<f64>,
+    #[serde(default)]
     forward_entailment: Option<f64>,
     #[serde(default)]
     backward_entailment: Option<f64>,
@@ -161,7 +175,7 @@ struct TeiRerankItem {
 }
 
 /// Production grey-zone ONNX Cross-Encoder client with concurrent Top-K scoring,
-/// strict latency timeout, and Fail-Open circuit breaker.
+/// strict latency timeout, Prometheus duration histogram, and Fail-Open circuit breaker.
 pub struct GreyZoneReranker {
     http: Client,
     breaker: CircuitBreaker,
@@ -170,6 +184,11 @@ pub struct GreyZoneReranker {
     timeouts_total: AtomicU64,
     errors_total: AtomicU64,
     total_latency_us: AtomicU64,
+    /// Non-cumulative histogram bucket counters for `edkvm_rerank_duration_seconds` (+1 for `+Inf`).
+    duration_bucket_counts: [AtomicU64; 10],
+    duration_observations: AtomicU64,
+    duration_sum_us: AtomicU64,
+    recent_latencies_ms: RwLock<VecDeque<f64>>,
 }
 
 impl Default for GreyZoneReranker {
@@ -194,6 +213,38 @@ impl GreyZoneReranker {
             timeouts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             total_latency_us: AtomicU64::new(0),
+            duration_bucket_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_observations: AtomicU64::new(0),
+            duration_sum_us: AtomicU64::new(0),
+            recent_latencies_ms: RwLock::new(VecDeque::with_capacity(1024)),
+        }
+    }
+
+    fn record_duration_observation(&self, elapsed: Duration) {
+        let us = elapsed.as_micros() as u64;
+        let secs = elapsed.as_secs_f64();
+        let ms = secs * 1000.0;
+        self.total_latency_us.fetch_add(us, Ordering::Relaxed);
+        self.duration_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.duration_observations.fetch_add(1, Ordering::Relaxed);
+
+        let mut placed = false;
+        for (idx, &bound) in RERANK_HISTOGRAM_BUCKETS_SEC.iter().enumerate() {
+            if secs <= bound {
+                self.duration_bucket_counts[idx].fetch_add(1, Ordering::Relaxed);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            self.duration_bucket_counts[9].fetch_add(1, Ordering::Relaxed);
+        }
+
+        if let Ok(mut buf) = self.recent_latencies_ms.write() {
+            if buf.len() >= 1024 {
+                buf.pop_front();
+            }
+            buf.push_back(ms);
         }
     }
 
@@ -261,8 +312,7 @@ impl GreyZoneReranker {
                 self.breaker.record_success();
                 self.pairs_scored_total
                     .fetch_add(scores.len() as u64, Ordering::Relaxed);
-                self.total_latency_us
-                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                self.record_duration_observation(t0.elapsed());
                 return Some(scores);
             }
         }
@@ -289,18 +339,19 @@ impl GreyZoneReranker {
                 self.breaker.record_success();
                 self.pairs_scored_total
                     .fetch_add(scores.len() as u64, Ordering::Relaxed);
-                self.total_latency_us
-                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                self.record_duration_observation(t0.elapsed());
                 Some(scores)
             }
             Ok(None) => {
                 self.errors_total.fetch_add(1, Ordering::Relaxed);
                 self.breaker.record_failure();
+                self.record_duration_observation(t0.elapsed());
                 None
             }
             Err(_) => {
                 self.timeouts_total.fetch_add(1, Ordering::Relaxed);
                 self.breaker.record_failure();
+                self.record_duration_observation(t0.elapsed());
                 warn!(
                     timeout_ms = cfg.timeout_ms,
                     candidates = slice.len(),
@@ -360,6 +411,7 @@ impl GreyZoneReranker {
                     forward_entailment: 0.0,
                     backward_entailment: 0.0,
                     max_contradiction: 1.0,
+                    raw_logit: None,
                     is_symmetric_relevance: inferred_sym,
                     latency_ms: lat_ms,
                 };
@@ -383,6 +435,7 @@ impl GreyZoneReranker {
                         forward_entailment: fwd,
                         backward_entailment: bwd,
                         max_contradiction: contra,
+                        raw_logit: item.raw_logit,
                         is_symmetric_relevance: is_sym,
                         latency_ms: lat_ms,
                     };
@@ -428,6 +481,7 @@ impl GreyZoneReranker {
                     forward_entailment: fwd,
                     backward_entailment: bwd,
                     max_contradiction: (1.0 - bi).clamp(0.0, 1.0),
+                    raw_logit: None,
                     is_symmetric_relevance: inferred_sym,
                     latency_ms: total_lat,
                 });
@@ -450,6 +504,16 @@ impl GreyZoneReranker {
         None
     }
 
+    fn percentile_from_slice(sorted: &[f64], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((p / 100.0 * sorted.len() as f64).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        (sorted[idx] * 100.0).round() / 100.0
+    }
+
     /// Snapshot live telemetry for `/v1/admin/stats` and Prometheus `/metrics`.
     pub fn stats(&self, cfg: &RerankerConfig) -> RerankerStats {
         let calls = self.calls_total.load(Ordering::Relaxed);
@@ -458,6 +522,19 @@ impl GreyZoneReranker {
         } else {
             0.0
         };
+        let (p50, p95, p99) = self
+            .recent_latencies_ms
+            .read()
+            .map(|buf| {
+                let mut v: Vec<f64> = buf.iter().copied().collect();
+                v.sort_by(|a, b| a.total_cmp(b));
+                (
+                    Self::percentile_from_slice(&v, 50.0),
+                    Self::percentile_from_slice(&v, 95.0),
+                    Self::percentile_from_slice(&v, 99.0),
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0));
         let backend = if cfg!(feature = "onnx") && !cfg.onnx_model_path.trim().is_empty() {
             "native_ort_onnx"
         } else if !cfg.base_url.trim().is_empty() {
@@ -473,8 +550,37 @@ impl GreyZoneReranker {
             timeouts_total: self.timeouts_total.load(Ordering::Relaxed),
             errors_total: self.errors_total.load(Ordering::Relaxed),
             avg_latency_ms: (avg_ms * 100.0).round() / 100.0,
+            p50_latency_ms: p50,
+            p95_latency_ms: p95,
+            p99_latency_ms: p99,
             breaker: self.breaker.snapshot(),
         }
+    }
+
+    /// Render Prometheus histogram `edkvm_rerank_duration_seconds` in standard exposition format.
+    pub fn render_prometheus_histogram(&self) -> String {
+        let mut out = String::from(
+            "# HELP edkvm_rerank_duration_seconds Grey-zone Cross-Encoder inference latency distribution in seconds\n\
+             # TYPE edkvm_rerank_duration_seconds histogram\n",
+        );
+        let mut cumulative = 0_u64;
+        for (idx, &bound) in RERANK_HISTOGRAM_BUCKETS_SEC.iter().enumerate() {
+            cumulative += self.duration_bucket_counts[idx].load(Ordering::Relaxed);
+            out.push_str(&format!(
+                "edkvm_rerank_duration_seconds_bucket{{le=\"{bound}\"}} {cumulative}\n"
+            ));
+        }
+        cumulative += self.duration_bucket_counts[9].load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "edkvm_rerank_duration_seconds_bucket{{le=\"+Inf\"}} {cumulative}\n"
+        ));
+        let sum_sec = self.duration_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let count = self.duration_observations.load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "edkvm_rerank_duration_seconds_sum {sum_sec:.6}\n\
+             edkvm_rerank_duration_seconds_count {count}\n"
+        ));
+        out
     }
 
     /// Reset telemetry counters (used during admin reset / benchmark isolation).
@@ -484,6 +590,14 @@ impl GreyZoneReranker {
         self.timeouts_total.store(0, Ordering::Relaxed);
         self.errors_total.store(0, Ordering::Relaxed);
         self.total_latency_us.store(0, Ordering::Relaxed);
+        for b in &self.duration_bucket_counts {
+            b.store(0, Ordering::Relaxed);
+        }
+        self.duration_observations.store(0, Ordering::Relaxed);
+        self.duration_sum_us.store(0, Ordering::Relaxed);
+        if let Ok(mut buf) = self.recent_latencies_ms.write() {
+            buf.clear();
+        }
     }
 }
 

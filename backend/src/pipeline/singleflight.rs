@@ -1,11 +1,14 @@
-//! Semantic Singleflight: Ring-LSH + Complex Polarity Coalescing for In-Flight Misses.
+//! Semantic Singleflight: Detached Ring-LSH + Complex Polarity Coalescing for In-Flight Misses.
 //!
-//! Unlike naive exact-hash singleflight, `SemanticSingleflight` partitions in-flight requests
-//! by `(namespace, Ring-LSH bucket, polarity_mask, numeric_signature)` inside a lock-free
-//! `DashMap` backed by `tokio::sync::broadcast`. When concurrent users ask differently-worded
-//! yet semantically equivalent uncached questions (passing both dense cosine and symbolic guard),
-//! only **1 Leader** calls the upstream LLM while all Followers wait on the broadcast channel
-//! and share the exact result (including SSE chunk streaming) with zero duplicate billing.
+//! Phase 5 Detached Lifecycle:
+//! - When concurrent users send semantically equivalent uncached requests, only **1 Leader**
+//!   spawns a **detached `tokio::spawn` upstream task** decoupled from the triggering HTTP handler's
+//!   future lifecycle.
+//! - Both the triggering Leader HTTP handler AND all Followers subscribe to a `broadcast` stream of
+//!   `SingleflightEvent` (`Chunk`, `Complete`, `Error`).
+//! - Dropping or disconnecting the triggering Leader HTTP client mid-stream NEVER aborts the
+//!   upstream task or cache writeback as long as `receiver_count() > 0`; upstream cancellation
+//!   occurs ONLY when `receiver_count() == 0` and keepalive is disabled.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,13 +17,27 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-/// Completed upstream payload broadcast from a Leader to all coalesced Followers.
+/// Completed upstream payload broadcast from a detached Leader task to all subscribers.
 #[derive(Debug, Clone)]
 pub struct SingleflightPayload {
     pub answer: String,
     pub prompt_tokens: usize,
     pub output_tokens: usize,
     pub model: String,
+    pub finish_reason: Option<String>,
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    pub writeback_admitted: bool,
+}
+
+/// Real-time streaming or terminal event emitted by a detached Singleflight Leader task.
+#[derive(Debug, Clone)]
+pub enum SingleflightEvent {
+    /// Incremental streamed text delta chunk (forwarded live to SSE subscribers).
+    Chunk(String),
+    /// Upstream call finished cleanly with final assembled payload.
+    Complete(SingleflightPayload),
+    /// Upstream call failed or all subscribers disconnected without keepalive.
+    Error(String),
 }
 
 /// Metadata identifying an active in-flight Leader so Followers can verify semantic equivalence.
@@ -35,29 +52,46 @@ pub struct InFlightSignature {
 #[derive(Debug)]
 struct InFlightSlot {
     leader_sig: InFlightSignature,
-    tx: broadcast::Sender<Result<SingleflightPayload, String>>,
+    tx: broadcast::Sender<SingleflightEvent>,
+    history: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-/// Guard held by the single elected Leader; automatically cleans up the slot on drop.
+/// Guard held by the detached Leader background task; cleans up the in-flight slot on completion or drop.
 pub struct LeaderGuard {
     map: Arc<DashMap<String, Vec<InFlightSlot>>>,
     bucket_key: String,
     canonical_query: String,
-    tx: broadcast::Sender<Result<SingleflightPayload, String>>,
+    tx: broadcast::Sender<SingleflightEvent>,
+    history: Arc<std::sync::Mutex<Vec<String>>>,
     finished: bool,
 }
 
 impl LeaderGuard {
-    /// Broadcast a successful upstream answer to all coalesced Followers and clear the slot.
+    /// Number of currently live HTTP/caller receivers (Leader handler + Followers).
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    /// Emit a live incremental text delta chunk to all connected subscribers, atomically
+    /// recording it in `history` so late-joining Followers receive a lossless prefix replay.
+    pub fn send_chunk(&self, chunk: String) {
+        if !chunk.is_empty() {
+            let mut hist = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            hist.push(chunk.clone());
+            let _ = self.tx.send(SingleflightEvent::Chunk(chunk));
+        }
+    }
+
+    /// Broadcast a successful upstream answer to all subscribers and clear the slot.
     pub fn complete_ok(mut self, payload: SingleflightPayload) {
-        let _ = self.tx.send(Ok(payload));
+        let _ = self.tx.send(SingleflightEvent::Complete(payload));
         self.finished = true;
         self.remove_slot();
     }
 
-    /// Broadcast an upstream error to all Followers so they Fail-Open cleanly.
+    /// Broadcast an upstream error to all subscribers so they Fail-Open cleanly.
     pub fn complete_err(mut self, err: String) {
-        let _ = self.tx.send(Err(err));
+        let _ = self.tx.send(SingleflightEvent::Error(err));
         self.finished = true;
         self.remove_slot();
     }
@@ -77,9 +111,9 @@ impl LeaderGuard {
 impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self
-                .tx
-                .send(Err("singleflight leader dropped unexpectedly".to_string()));
+            let _ = self.tx.send(SingleflightEvent::Error(
+                "singleflight detached leader dropped unexpectedly".to_string(),
+            ));
             self.remove_slot();
         }
     }
@@ -87,10 +121,12 @@ impl Drop for LeaderGuard {
 
 /// Result of attempting to join an in-flight semantic singleflight group.
 pub enum FlightTicket {
-    /// Caller is elected Leader and must invoke the upstream Oracle.
-    Leader(LeaderGuard),
-    /// Caller joined an existing semantically equivalent Leader and should await `rx`.
-    Follower(broadcast::Receiver<Result<SingleflightPayload, String>>),
+    /// Caller is elected Leader: move `LeaderGuard` into a detached `tokio::spawn` task,
+    /// while the HTTP handler consumes events from `Receiver`.
+    Leader(LeaderGuard, broadcast::Receiver<SingleflightEvent>),
+    /// Caller joined an existing semantically equivalent Leader: replay `prefill_chunks` first
+    /// (already emitted before subscription), then consume live events from `Receiver`.
+    Follower(Vec<String>, broadcast::Receiver<SingleflightEvent>),
 }
 
 /// Snapshot of Semantic Singleflight deduplication telemetry.
@@ -137,9 +173,6 @@ impl SemanticSingleflight {
         polarity_mask: u64,
         numeric_sig: u64,
     ) -> String {
-        // 8 deterministic SimHash hyperplanes over embedding dimensions -> 256 semantic buckets.
-        // Kept coarse enough that true paraphrases land in the same bucket while exact cosine +
-        // symbolic verifier (`is_equivalent`) inside the bucket enforces strict precision.
         let mut bits: u8 = 0;
         if !embedding.is_empty() {
             for plane in 0..8_u32 {
@@ -160,11 +193,8 @@ impl SemanticSingleflight {
     }
 
     /// Either join an existing semantically equivalent in-flight Leader (`Follower`) or become
-    /// the elected `Leader` for this query.
-    ///
-    /// `is_equivalent` receives `(leader_query, leader_embedding, leader_symbolic_hash)` and
-    /// returns `true` only when the incoming query passes both cosine similarity and complex-symbolic
-    /// equivalence guards against the active Leader.
+    /// the elected `Leader` for this query (returning both the detached-task `LeaderGuard` and
+    /// the triggering caller's own `broadcast::Receiver`).
     pub fn acquire<F>(&self, sig: InFlightSignature, is_equivalent: F) -> FlightTicket
     where
         F: Fn(&InFlightSignature) -> bool,
@@ -175,27 +205,37 @@ impl SemanticSingleflight {
                 || is_equivalent(&slot.leader_sig)
             {
                 self.follower_coalesced_hits.fetch_add(1, Ordering::Relaxed);
-                return FlightTicket::Follower(slot.tx.subscribe());
+                let hist = slot.history.lock().unwrap_or_else(|e| e.into_inner());
+                let prefill = hist.clone();
+                let rx = slot.tx.subscribe();
+                drop(hist);
+                return FlightTicket::Follower(prefill, rx);
             }
         }
 
-        let (tx, _rx) = broadcast::channel(16);
+        let (tx, rx) = broadcast::channel(128);
+        let history = Arc::new(std::sync::Mutex::new(Vec::new()));
         let bucket_key = sig.bucket_key.clone();
         let canonical_query = sig.canonical_query.clone();
         entry.push(InFlightSlot {
             leader_sig: sig,
             tx: tx.clone(),
+            history: Arc::clone(&history),
         });
         drop(entry);
 
         self.leader_executions.fetch_add(1, Ordering::Relaxed);
-        FlightTicket::Leader(LeaderGuard {
-            map: Arc::clone(&self.in_flight),
-            bucket_key,
-            canonical_query,
-            tx,
-            finished: false,
-        })
+        FlightTicket::Leader(
+            LeaderGuard {
+                map: Arc::clone(&self.in_flight),
+                bucket_key,
+                canonical_query,
+                tx,
+                history,
+                finished: false,
+            },
+            rx,
+        )
     }
 
     /// Record estimated token savings whenever a Follower successfully reuses a Leader response.
@@ -222,6 +262,23 @@ impl SemanticSingleflight {
     }
 }
 
+/// Drain a `SingleflightEvent` receiver until terminal `Complete` or `Error` (used by non-streaming callers).
+pub async fn await_singleflight_completion(
+    mut rx: broadcast::Receiver<SingleflightEvent>,
+) -> Result<SingleflightPayload, String> {
+    loop {
+        match rx.recv().await {
+            Ok(SingleflightEvent::Chunk(_)) => continue,
+            Ok(SingleflightEvent::Complete(payload)) => return Ok(payload),
+            Ok(SingleflightEvent::Error(err)) => return Err(err),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                return Err("singleflight channel closed before completion".to_string());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +297,6 @@ mod tests {
         let sf = Arc::new(SemanticSingleflight::new());
         let upstream_calls = Arc::new(AtomicUsize::new(0));
 
-        // 10 slightly differently-worded paraphrases with >= 0.96 normalized cosine similarity.
         let base_vec = [0.8_f32, 0.5_f32, 0.3_f32, 0.1_f32];
         let norm: f32 = base_vec.iter().map(|v| v * v).sum::<f32>().sqrt();
         let base_unit: Vec<f32> = base_vec.iter().map(|v| v / norm).collect();
@@ -267,20 +323,29 @@ mod tests {
                 match sf_cl.acquire(sig, |leader| {
                     leader.symbolic_hash == 42 && dot(&leader.embedding, &v) >= 0.90
                 }) {
-                    FlightTicket::Leader(guard) => {
-                        calls_cl.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        let payload = SingleflightPayload {
-                            answer: "Paris is the capital of France.".to_string(),
-                            prompt_tokens: 18,
-                            output_tokens: 12,
-                            model: "oracle".to_string(),
-                        };
-                        guard.complete_ok(payload.clone());
-                        payload.answer
+                    FlightTicket::Leader(guard, rx) => {
+                        tokio::spawn(async move {
+                            calls_cl.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            guard.complete_ok(SingleflightPayload {
+                                answer: "Paris is the capital of France.".to_string(),
+                                prompt_tokens: 18,
+                                output_tokens: 12,
+                                model: "oracle".to_string(),
+                                finish_reason: Some("stop".to_string()),
+                                tool_calls: None,
+                                writeback_admitted: true,
+                            });
+                        });
+                        await_singleflight_completion(rx)
+                            .await
+                            .expect("leader rx ok")
+                            .answer
                     }
-                    FlightTicket::Follower(mut rx) => {
-                        let res = rx.recv().await.expect("broadcast ok").expect("leader ok");
+                    FlightTicket::Follower(_, rx) => {
+                        let res = await_singleflight_completion(rx)
+                            .await
+                            .expect("follower ok");
                         sf_cl.record_saved_tokens(res.prompt_tokens + res.output_tokens);
                         res.answer
                     }
@@ -301,5 +366,76 @@ mod tests {
         assert_eq!(st.follower_coalesced_hits, 9);
         assert_eq!(st.active_in_flight_groups, 0);
         assert!(st.estimated_tokens_saved >= 9 * 30);
+    }
+
+    #[tokio::test]
+    async fn detached_leader_survives_triggering_client_disconnect_for_remaining_followers() {
+        let sf = Arc::new(SemanticSingleflight::new());
+        let cache_written = Arc::new(AtomicUsize::new(0));
+        let v = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let bucket = SemanticSingleflight::compute_lsh_bucket_key("global::l2_shared", &v, 0, 0);
+
+        let sig0 = InFlightSignature {
+            bucket_key: bucket.clone(),
+            canonical_query: "explain raft consensus".to_string(),
+            embedding: v.clone(),
+            symbolic_hash: 7,
+        };
+        let (guard, mut leader_rx) = match sf.acquire(sig0, |_| true) {
+            FlightTicket::Leader(g, rx) => (g, rx),
+            FlightTicket::Follower(_, _) => panic!("first caller must be leader"),
+        };
+
+        // 4 Followers join before Leader disconnects mid-stream.
+        let mut follower_rxs = Vec::new();
+        for i in 1..=4 {
+            let sig = InFlightSignature {
+                bucket_key: bucket.clone(),
+                canonical_query: format!("explain raft consensus v{i}"),
+                embedding: v.clone(),
+                symbolic_hash: 7,
+            };
+            match sf.acquire(sig, |l| l.symbolic_hash == 7) {
+                FlightTicket::Follower(_, rx) => follower_rxs.push(rx),
+                FlightTicket::Leader(_, _) => panic!("expected follower"),
+            }
+        }
+        assert_eq!(guard.receiver_count(), 5);
+
+        let written_cl = Arc::clone(&cache_written);
+        tokio::spawn(async move {
+            guard.send_chunk("Part 1 ".to_string());
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            // Even after triggering client disconnects, 4 Followers remain subscribed!
+            assert!(guard.receiver_count() >= 4);
+            guard.send_chunk("Part 2".to_string());
+            written_cl.fetch_add(1, Ordering::SeqCst);
+            guard.complete_ok(SingleflightPayload {
+                answer: "Part 1 Part 2".to_string(),
+                prompt_tokens: 10,
+                output_tokens: 8,
+                model: "oracle".to_string(),
+                finish_reason: Some("stop".to_string()),
+                tool_calls: None,
+                writeback_admitted: true,
+            });
+        });
+
+        // Triggering Leader HTTP client receives first chunk and disconnects mid-stream!
+        match leader_rx.recv().await.expect("chunk 1") {
+            SingleflightEvent::Chunk(c) => assert_eq!(c, "Part 1 "),
+            other => panic!("expected chunk 1, got {other:?}"),
+        }
+        drop(leader_rx);
+
+        // All 4 surviving Followers MUST still receive the complete answer AND cache writeback succeeds.
+        for rx in follower_rxs {
+            let res = await_singleflight_completion(rx)
+                .await
+                .expect("follower must survive leader disconnect");
+            assert_eq!(res.answer, "Part 1 Part 2");
+            assert!(res.writeback_admitted);
+        }
+        assert_eq!(cache_written.load(Ordering::SeqCst), 1);
     }
 }

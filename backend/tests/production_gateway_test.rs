@@ -284,3 +284,614 @@ async fn production_gateway_http_l2_dag_sse_singleflight_and_metrics() {
 
     worker.abort();
 }
+
+#[tokio::test]
+async fn phase5_protocol_contract_isolation_and_auto_bypass() {
+    let cfg = EdkvmConfig {
+        enable_l2_global_sharing: true,
+        enable_dag_partial_hit: true,
+        enable_semantic_singleflight: true,
+        max_cache_temperature: 0.7,
+        cache_tool_calls: false,
+        ..Default::default()
+    };
+    let (state, worker) = AppState::new(cfg, false);
+    let app = build_router(state);
+
+    let (st, _, _) = json_post(
+        &app,
+        "/v1/admin/eval-oracle",
+        json!({
+            "clear": true,
+            "entries": [
+                {
+                    "question": "Return Paris metadata.",
+                    "answer": "{\"city\":\"Paris\",\"country\":\"France\"}"
+                },
+                {
+                    "question": "Check weather in Berlin",
+                    "answer": "",
+                    "finishReason": "tool_calls",
+                    "toolCalls": [{
+                        "id": "call_weather_1",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": "{\"city\":\"Berlin\"}" }
+                    }]
+                }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Plain text partition
+    let (st, _, h_txt1) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t1")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_txt1.get("x-edkvm-route").unwrap(), "FULL_ORACLE");
+
+    let (st, _, h_txt2) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t2")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_txt2.get("x-edkvm-route").unwrap(), "LOCAL_DIRECT");
+
+    // 2. json_object partition MUST NOT hit plain-text cache!
+    let (st, _, h_jo1) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "response_format": { "type": "json_object" },
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t3")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h_jo1.get("x-edkvm-route").unwrap(),
+        "FULL_ORACLE",
+        "json_object must not hit plain-text partition"
+    );
+    assert_ne!(
+        h_jo1.get("x-edkvm-namespace").unwrap(),
+        h_txt1.get("x-edkvm-namespace").unwrap()
+    );
+
+    let (st, _, h_jo2) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "response_format": { "type": "json_object" },
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t4")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_jo2.get("x-edkvm-route").unwrap(), "LOCAL_DIRECT");
+
+    // 3. json_schema A vs reordered-key Schema A (MUST HIT) vs Schema B (MUST MISS)
+    let schema_a = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "geo_schema",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "city": { "type": "string" },
+                    "country": { "type": "string" }
+                }
+            }
+        }
+    });
+    let schema_a_reordered = json!({
+        "json_schema": {
+            "schema": {
+                "properties": {
+                    "country": { "type": "string" },
+                    "city": { "type": "string" }
+                },
+                "type": "object"
+            },
+            "name": "geo_schema"
+        },
+        "type": "json_schema"
+    });
+    let schema_b = json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "geo_schema_v2",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "city": { "type": "string" },
+                    "population": { "type": "integer" }
+                }
+            }
+        }
+    });
+
+    let (st, _, h_sa1) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "response_format": schema_a,
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t5")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_sa1.get("x-edkvm-route").unwrap(), "FULL_ORACLE");
+
+    let (st, _, h_sa2) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "response_format": schema_a_reordered,
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t6")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h_sa2.get("x-edkvm-route").unwrap(),
+        "LOCAL_DIRECT",
+        "reordered identical json_schema must share canonical SHA-256 partition"
+    );
+
+    let (st, _, h_sb) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "response_format": schema_b,
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t7")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h_sb.get("x-edkvm-route").unwrap(),
+        "FULL_ORACLE",
+        "different json_schema must isolate into a separate partition"
+    );
+
+    // 4. tools request + tool_calls response: returned intact to caller, NEVER cached in L2 by default
+    let tool_def = json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+        }
+    }]);
+    let (st, r_tool1, h_tool1) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "tools": tool_def,
+            "tool_choice": "auto",
+            "messages": [{ "role": "user", "content": "Check weather in Berlin" }]
+        }),
+        &[("x-edkvm-tenant", "t8")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r_tool1["choices"][0]["finish_reason"], "tool_calls");
+    assert!(r_tool1["choices"][0]["message"]["tool_calls"].is_array());
+    assert_eq!(h_tool1.get("x-edkvm-writeback").unwrap(), "SKIPPED");
+
+    let (st, _, h_tool2) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "tools": tool_def,
+            "tool_choice": "auto",
+            "messages": [{ "role": "user", "content": "Check weather in Berlin" }]
+        }),
+        &[("x-edkvm-tenant", "t9")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        h_tool2.get("x-edkvm-route").unwrap(),
+        "FULL_ORACLE",
+        "tool_calls must not be cached in L2 when EDKVM_CACHE_TOOL_CALLS=false"
+    );
+
+    // 5. Auto-bypass on high temperature (> 0.7), n > 1, and multimodal image_url
+    let (st, _, h_temp) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "temperature": 0.9,
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t10")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_temp.get("x-edkvm-route").unwrap(), "FULL_ORACLE");
+    assert_eq!(h_temp.get("x-edkvm-guard").unwrap(), "HIGH_TEMPERATURE");
+
+    let (st, _, h_n) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "n": 2,
+            "messages": [{ "role": "user", "content": "Return Paris metadata." }]
+        }),
+        &[("x-edkvm-tenant", "t11")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_n.get("x-edkvm-route").unwrap(), "FULL_ORACLE");
+    assert_eq!(h_n.get("x-edkvm-guard").unwrap(), "MULTIPLE_CHOICES_N");
+
+    let (st, _, h_mm) = json_post(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "gpt-4o-mini",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Return Paris metadata." },
+                    { "type": "image_url", "image_url": { "url": "https://example.com/paris.png" } }
+                ]
+            }]
+        }),
+        &[("x-edkvm-tenant", "t12")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_mm.get("x-edkvm-route").unwrap(), "FULL_ORACLE");
+    assert_eq!(h_mm.get("x-edkvm-guard").unwrap(), "MULTIMODAL_INPUT");
+
+    // 6. Verify Prometheus counters exported on /metrics
+    let prom_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_body =
+        String::from_utf8_lossy(&to_bytes(prom_resp.into_body(), usize::MAX).await.unwrap())
+            .to_string();
+    assert!(prom_body.contains("edkvm_bypass_reason_total{reason=\"high_temperature\"} 1"));
+    assert!(prom_body.contains("edkvm_bypass_reason_total{reason=\"multiple_choices_n\"} 1"));
+    assert!(prom_body.contains("edkvm_bypass_reason_total{reason=\"multimodal_input\"} 1"));
+    assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"tool_call_response\"}"));
+
+    worker.abort();
+}
+
+#[tokio::test]
+async fn phase5_l2_write_admission_guard_blocks_polluted_responses() {
+    let cfg = EdkvmConfig {
+        enable_l2_global_sharing: true,
+        enable_dag_partial_hit: true,
+        enable_semantic_singleflight: true,
+        ..Default::default()
+    };
+    let (state, worker) = AppState::new(cfg, false);
+    let app = build_router(state);
+
+    let (st, _, _) = json_post(
+        &app,
+        "/v1/admin/eval-oracle",
+        json!({
+            "clear": true,
+            "entries": [
+                {
+                    "question": "Explain distributed consensus in detail.",
+                    "answer": "Raft elects a leader using randomized election timeouts and then...",
+                    "finishReason": "length"
+                },
+                {
+                    "question": "Return blank output test.",
+                    "answer": "   \n\t  ",
+                    "finishReason": "stop"
+                },
+                {
+                    "question": "Give me a refusal template test.",
+                    "answer": "Sorry, as an AI language model I cannot assist with that request.",
+                    "finishReason": "stop"
+                },
+                {
+                    "question": "Return broken json payload.",
+                    "answer": "Here is your JSON: {broken_json",
+                    "finishReason": "stop"
+                }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Helper: fire each poisoned query twice; both must return 200 OK to caller,
+    // first must skip writeback, and second must STILL miss (zero L2 pollution!).
+    let cases = vec![
+        (
+            "Explain distributed consensus in detail.",
+            None::<Value>,
+            "length",
+        ),
+        ("Return blank output test.", None::<Value>, "stop"),
+        ("Give me a refusal template test.", None::<Value>, "stop"),
+        (
+            "Return broken json payload.",
+            Some(json!({ "type": "json_object" })),
+            "stop",
+        ),
+    ];
+
+    for (q, rf, expected_fr) in cases {
+        for attempt in 0..2 {
+            let mut body = json!({
+                "model": "gpt-4o-mini",
+                "messages": [{ "role": "user", "content": q }]
+            });
+            if let Some(ref format) = rf {
+                body["response_format"] = format.clone();
+            }
+            let (st, resp_json, hdrs) = json_post(
+                &app,
+                "/v1/chat/completions",
+                body,
+                &[("x-edkvm-tenant", "guard-tenant")],
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(resp_json["choices"][0]["finish_reason"], expected_fr);
+            assert_eq!(
+                hdrs.get("x-edkvm-route").unwrap(),
+                "FULL_ORACLE",
+                "attempt {attempt} for `{q}` must not hit polluted L2 cache"
+            );
+            assert_eq!(
+                hdrs.get("x-edkvm-writeback").unwrap(),
+                "SKIPPED",
+                "attempt {attempt} for `{q}` must skip L2 writeback"
+            );
+        }
+    }
+
+    let prom_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_body =
+        String::from_utf8_lossy(&to_bytes(prom_resp.into_body(), usize::MAX).await.unwrap())
+            .to_string();
+    assert!(
+        prom_body.contains("edkvm_l2_write_rejected_total{reason=\"non_stop_finish_reason\"} 2")
+    );
+    assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"empty_or_whitespace\"} 2"));
+    assert!(
+        prom_body.contains("edkvm_l2_write_rejected_total{reason=\"refusal_or_error_template\"} 2")
+    );
+    assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"invalid_json_format\"} 2"));
+
+    worker.abort();
+}
+
+#[tokio::test]
+async fn phase5_detached_singleflight_leader_drop_mid_stream_does_not_kill_followers() {
+    let cfg = EdkvmConfig {
+        enable_l2_global_sharing: true,
+        enable_dag_partial_hit: true,
+        enable_semantic_singleflight: true,
+        l2_similarity_threshold: 0.85,
+        ..Default::default()
+    };
+    let (state, worker) = AppState::new(cfg, false);
+    let app = build_router(state);
+
+    let expected_answer = "Detached Semantic Singleflight keeps streaming cleanly to all surviving followers even if the triggering leader HTTP client disconnects midway through SSE delivery.";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local_addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Register slow eval-oracle answer (250ms upstream latency) so all 5 callers coalesce cleanly.
+    let reg_resp = client
+        .post(format!("{base_url}/v1/admin/eval-oracle"))
+        .json(&json!({
+            "clear": true,
+            "delayMs": 250,
+            "entries": [{
+                "question": "How does detached singleflight protect streaming followers?",
+                "answer": expected_answer
+            }]
+        }))
+        .send()
+        .await
+        .expect("register eval oracle");
+    assert_eq!(reg_resp.status(), reqwest::StatusCode::OK);
+
+    // Spawn Leader (Request 0): reads ONLY the first SSE data chunk and immediately drops connection!
+    let leader_client = client.clone();
+    let leader_url = format!("{base_url}/v1/chat/completions");
+    let leader_handle = tokio::spawn(async move {
+        let mut resp = leader_client
+            .post(&leader_url)
+            .header("x-edkvm-tenant", "sf-leader")
+            .json(&json!({
+                "model": "gpt-4o-mini",
+                "stream": true,
+                "stream_options": { "include_usage": true },
+                "messages": [{ "role": "user", "content": "How does detached singleflight protect streaming followers?" }]
+            }))
+            .send()
+            .await
+            .expect("leader request");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        // Wait for the very first streamed chunk, then drop `resp` immediately mid-stream!
+        let first_chunk = resp
+            .chunk()
+            .await
+            .expect("leader first chunk")
+            .expect("non-empty first chunk");
+        assert!(
+            !first_chunk.is_empty(),
+            "leader must receive first SSE chunk before disconnecting"
+        );
+        drop(resp);
+    });
+
+    // Give Leader 30ms to register the in-flight slot before launching 4 Followers.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let mut follower_handles = Vec::new();
+    for idx in 1..=4 {
+        let f_client = client.clone();
+        let f_url = format!("{base_url}/v1/chat/completions");
+        follower_handles.push(tokio::spawn(async move {
+            let resp = f_client
+                .post(&f_url)
+                .header("x-edkvm-tenant", format!("sf-follower-{idx}"))
+                .json(&json!({
+                    "model": "gpt-4o-mini",
+                    "stream": true,
+                    "stream_options": { "include_usage": true },
+                    "messages": [{ "role": "user", "content": "How does detached singleflight protect streaming followers?" }]
+                }))
+                .send()
+                .await
+                .expect("follower request");
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body = resp.text().await.expect("follower sse body");
+            body
+        }));
+    }
+
+    // Wait for Leader mid-stream drop AND all 4 Followers to finish cleanly.
+    leader_handle.await.expect("leader join");
+    for (i, fh) in follower_handles.into_iter().enumerate() {
+        let sse_body = fh.await.expect("follower join");
+        assert!(
+            sse_body.contains("[DONE]"),
+            "follower {} missing [DONE]: {sse_body}",
+            i + 1
+        );
+        assert!(
+            sse_body.contains("\"usage\""),
+            "follower {} missing trailing usage chunk: {sse_body}",
+            i + 1
+        );
+        // Reassemble delta.content across all SSE data lines.
+        let mut assembled = String::new();
+        for line in sse_body.lines() {
+            let trimmed = line.trim();
+            if let Some(data) = trimmed.strip_prefix("data:") {
+                let payload = data.trim();
+                if payload == "[DONE]" || payload.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                    if let Some(piece) = v["choices"][0]["delta"]["content"].as_str() {
+                        assembled.push_str(piece);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            assembled,
+            expected_answer,
+            "follower {} did not receive complete streamed answer after leader disconnect",
+            i + 1
+        );
+    }
+
+    // Give detached writeback 80ms to commit L2 entry cleanly.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let stats: Value = client
+        .get(format!("{base_url}/v1/admin/stats"))
+        .send()
+        .await
+        .expect("stats")
+        .json()
+        .await
+        .expect("stats json");
+    assert_eq!(
+        stats["upstreamCalls"].as_u64().unwrap(),
+        1,
+        "all 5 concurrent streaming requests must coalesce into exactly 1 detached upstream call"
+    );
+
+    // 6th subsequent request MUST hit L2 cache cleanly!
+    let verify_resp = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .header("x-edkvm-tenant", "sf-post-check")
+        .json(&json!({
+            "model": "gpt-4o-mini",
+            "messages": [{ "role": "user", "content": "How does detached singleflight protect streaming followers?" }]
+        }))
+        .send()
+        .await
+        .expect("post check");
+    assert_eq!(verify_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        verify_resp
+            .headers()
+            .get("x-edkvm-route")
+            .and_then(|v| v.to_str().ok()),
+        Some("LOCAL_DIRECT"),
+        "L2 cache writeback must succeed even after triggering Leader dropped mid-stream"
+    );
+    let verify_json: Value = verify_resp.json().await.expect("verify json");
+    assert_eq!(
+        verify_json["choices"][0]["message"]["content"],
+        expected_answer
+    );
+
+    server_handle.abort();
+    worker.abort();
+}

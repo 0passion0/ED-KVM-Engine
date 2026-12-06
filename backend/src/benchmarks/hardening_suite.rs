@@ -164,6 +164,9 @@ impl OraclePort for HardeningProbeOracle {
                             "arguments": "{\"order_id\":\"ORD-2026-881\"}"
                         }
                     })]),
+                    finish_reason: Some("tool_calls".to_string()),
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 });
             }
             let has_tool_role = ctx
@@ -180,6 +183,9 @@ impl OraclePort for HardeningProbeOracle {
                     tokens_used: 96,
                     provider_used: OracleProvider::Mock,
                     tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    prompt_tokens: None,
+                    completion_tokens: None,
                 });
             }
         }
@@ -194,6 +200,9 @@ impl OraclePort for HardeningProbeOracle {
                 tokens_used: 124,
                 provider_used: OracleProvider::Mock,
                 tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                prompt_tokens: None,
+                completion_tokens: None,
             });
         }
 
@@ -212,6 +221,9 @@ impl OraclePort for HardeningProbeOracle {
                 tokens_used: 112,
                 provider_used: OracleProvider::Mock,
                 tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                prompt_tokens: None,
+                completion_tokens: None,
             });
         }
 
@@ -230,6 +242,9 @@ impl OraclePort for HardeningProbeOracle {
                 tokens_used: 108,
                 provider_used: OracleProvider::Mock,
                 tool_calls: None,
+                finish_reason: Some("stop".to_string()),
+                prompt_tokens: None,
+                completion_tokens: None,
             });
         }
 
@@ -673,6 +688,7 @@ pub async fn run_hardening_benchmark() -> EdkvmResult<HardeningBenchmarkReport> 
         })]),
         tool_choice: Some(json!("auto")),
         user: Some("alice".into()),
+        ..Default::default()
     };
     let (tr_tools, _) = engine
         .process_query(
@@ -728,6 +744,7 @@ pub async fn run_hardening_benchmark() -> EdkvmResult<HardeningBenchmarkReport> 
         tools: None,
         tool_choice: None,
         user: Some("alice".into()),
+        ..Default::default()
     };
     let (tr_obs, _) = engine
         .process_query(

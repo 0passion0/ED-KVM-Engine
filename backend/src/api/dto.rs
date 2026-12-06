@@ -29,13 +29,19 @@ pub struct ModelListResponse {
     pub data: Vec<ModelDescriptor>,
 }
 
-/// Text part inside multimodal OpenAI chat message content arrays.
+/// Text or multimodal part inside OpenAI chat message content arrays.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatContentPart {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// String or structured content array inside a chat message.
@@ -70,6 +76,26 @@ impl ChatContentInput {
                 .join(" "),
         }
     }
+
+    /// True if any part represents non-text multimodal payload (`image_url`, `input_audio`, `audio`, `video`, etc.).
+    pub fn is_multimodal(&self) -> bool {
+        match self {
+            Self::Text(_) => false,
+            Self::Parts(parts) => parts.iter().any(|p| {
+                let non_text_kind = p.kind.as_deref().is_some_and(|k| {
+                    let lower = k.trim().to_ascii_lowercase();
+                    !lower.is_empty() && lower != "text" && lower != "input_text"
+                });
+                let has_media_field = p.extra.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "image_url" | "input_audio" | "audio" | "video_url" | "file" | "image"
+                    )
+                });
+                non_text_kind || has_media_field
+            }),
+        }
+    }
 }
 
 /// Incoming OpenAI chat message entry supporting system, user, assistant, and tool messages.
@@ -86,7 +112,7 @@ pub struct ChatMessageInput {
     pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
-/// Incoming `POST /v1/chat/completions` payload supporting Agent tools & tenant scoping.
+/// Incoming `POST /v1/chat/completions` payload supporting OpenAI protocol contracts, Agent tools & tenant scoping.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
@@ -97,6 +123,14 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub stream_options: Option<serde_json::Value>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default, alias = "tenantId")]
@@ -117,7 +151,7 @@ pub struct ChatResponseMessage {
 pub struct ChatChoice {
     pub index: usize,
     pub message: ChatResponseMessage,
-    pub finish_reason: &'static str,
+    pub finish_reason: String,
 }
 
 /// Token accounting summary matching OpenAI `usage`.
@@ -191,7 +225,7 @@ pub struct ChatChunkDelta {
 pub struct ChatChunkChoice {
     pub index: usize,
     pub delta: ChatChunkDelta,
-    pub finish_reason: Option<&'static str>,
+    pub finish_reason: Option<String>,
 }
 
 /// Streaming SSE chunk emitted for `stream: true`.
@@ -202,6 +236,8 @@ pub struct ChatCompletionChunk {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChunkChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ChatUsage>,
 }
 
 /// Query string parameters for `GET /v1/edkvm/traces`.
@@ -366,6 +402,10 @@ pub struct DagPreviewRequest {
 pub struct EvalOraclePair {
     pub question: String,
     pub answer: String,
+    #[serde(default, alias = "finishReason")]
+    pub finish_reason: Option<String>,
+    #[serde(default, alias = "toolCalls")]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
 }
 
 /// Request payload for `POST /v1/admin/eval-oracle`.

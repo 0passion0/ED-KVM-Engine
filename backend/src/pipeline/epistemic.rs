@@ -398,12 +398,13 @@ pub fn assess_epistemic_scope(
             Some("TENANT_ISOLATION_POLICY".to_string()),
         )
     } else {
-        let l2_ns = if scope.system_fingerprint != "default" && !scope.system_fingerprint.is_empty()
-        {
-            format!("global::l2_shared::{}", scope.system_fingerprint)
-        } else {
-            "global::l2_shared".to_string()
-        };
+        let mut l2_ns =
+            if scope.system_fingerprint != "default" && !scope.system_fingerprint.is_empty() {
+                format!("global::l2_shared::{}", scope.system_fingerprint)
+            } else {
+                "global::l2_shared".to_string()
+            };
+        l2_ns.push_str(&scope.protocol_partition_suffix());
         (CacheTier::L2GlobalShared, l2_ns, None)
     };
 

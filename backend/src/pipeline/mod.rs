@@ -32,9 +32,11 @@ pub use epistemic::{
 };
 pub use fusion::{DualTrackFusionEngine, FusedAnswer};
 pub use guard::{
-    compute_soft_risk_vector, evaluate_hard_vetoes, extract_symbolic_fingerprint,
-    verify_symbolic_equivalence, HardVetoReason, InterrogativeType, RequestScope,
-    RiskFusionWeights, SecurityGuard, SoftRiskVector, SymbolicFingerprint, SymbolicGuardVerdict,
+    canonical_json_string, compute_soft_risk_vector, evaluate_hard_vetoes,
+    extract_symbolic_fingerprint, sha256_hex, verify_symbolic_equivalence, HardVetoReason,
+    InterrogativeType, L2WriteRejectionReason, RequestScope, RiskFusionWeights, SecurityGuard,
+    SoftRiskVector, SymbolicFingerprint, SymbolicGuardVerdict, WriteAdmissionGuard,
+    WriteAdmissionVerdict,
 };
 pub use judge::IntelligenceJudge;
 pub use parser::{ParsedSemantics, QueryParser};
@@ -48,9 +50,10 @@ pub use roi_gate::{
     RoiGateDecision, RoiGateStats,
 };
 pub use shared_cache::{
-    canonical_cache_key, AdminStatsSnapshot, RejectionBreakdown, SharedGatewayOutcome,
-    SharedKvGateway,
+    canonical_cache_key, AdminStatsSnapshot, EvalOracleEntry, RejectionBreakdown,
+    SharedGatewayOutcome, SharedKvGateway, SharedStreamPlan, SharedStreamSubscription,
 };
 pub use singleflight::{
-    FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightPayload, SingleflightStats,
+    FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightEvent, SingleflightPayload,
+    SingleflightStats,
 };

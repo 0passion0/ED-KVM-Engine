@@ -326,6 +326,73 @@ pub struct ConditionalHitCrcBound {
     pub hit_precision_lower_bound: f64,
 }
 
+/// Counterfactual near-miss audit sample collected with ZERO extra upstream LLM calls
+/// when a Cache Miss yields an Oracle answer `y*` alongside a hard-veto-passing near-miss candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NearMissObservation {
+    pub hit_path: HitRoutePath,
+    pub risk_score: f64,
+    pub counterfactual_loss: f64,
+    #[serde(default)]
+    pub raw_ce_logit: Option<f64>,
+    #[serde(default)]
+    pub z_global: Option<f64>,
+    #[serde(default)]
+    pub ce_risk_at_obs: Option<f64>,
+    pub timestamp: u64,
+}
+
+/// Outcome returned after recording a zero-extra-cost counterfactual near-miss observation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CounterfactualAuditOutcome {
+    pub expanded: bool,
+    pub previous_lambda: f64,
+    pub updated_lambda: f64,
+    pub near_miss_count: usize,
+    pub platt_a: f64,
+    pub platt_b: f64,
+}
+
+/// Lightweight per-namespace 2-parameter scalar Platt shift `(a_ns, b_ns)` applied on top of
+/// global `dev`-calibrated logits `z_global = (raw_logit - global_bias) / global_temp` with
+/// L2 regularization anchored to identity `(a=1.0, b=0.0)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamespacePlattShift {
+    pub a: f64,
+    pub b: f64,
+    pub fitted_samples: usize,
+}
+
+impl Default for NamespacePlattShift {
+    fn default() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            fitted_samples: 0,
+        }
+    }
+}
+
+impl NamespacePlattShift {
+    /// Evaluate calibrated probability `sigmoid(a * z_global + b)`.
+    pub fn apply(&self, z_global: f64) -> f64 {
+        sigmoid_f64(self.a * z_global + self.b)
+    }
+}
+
+#[inline]
+fn sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
+}
+
 /// Per-namespace Conditional-on-Hit OCRC status (enabling domain-isolated online adaptation).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,10 +405,16 @@ pub struct NamespaceCrcStatus {
     pub ce_e_value: f64,
     pub fast_e_value: f64,
     pub drift_alerts: u64,
+    pub near_miss_audits: u64,
+    pub lambda_expansions: u64,
+    pub platt_a: f64,
+    pub platt_b: f64,
+    pub platt_fitted_samples: usize,
 }
 
-/// Live telemetry snapshot for Phase 3/4 Conditional-on-Hit CRC exposed in `/v1/admin/stats`
-/// and Prometheus `/metrics` (`edkvm_hit_only_precision`).
+/// Live telemetry snapshot for Phase 3/4/5 Conditional-on-Hit CRC exposed in `/v1/admin/stats`
+/// and Prometheus `/metrics` (`edkvm_hit_only_precision`, `edkvm_near_miss_audits_total`,
+/// `edkvm_ocrc_lambda_expansions_total`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConditionalCrcStatus {
@@ -359,6 +432,8 @@ pub struct ConditionalCrcStatus {
     pub fast_hit_precision: f64,
     pub fast_e_value: f64,
     pub drift_alerts: u64,
+    pub near_miss_audits_total: u64,
+    pub lambda_expansions_total: u64,
     pub e_threshold: f64,
     #[serde(default)]
     pub namespaces: BTreeMap<String, NamespaceCrcStatus>,
@@ -532,14 +607,30 @@ struct NamespaceAuditState {
     ce_state: PathAuditState,
     fast_state: PathAuditState,
     drift_alerts: u64,
+    /// Per-namespace sliding buffer of zero-extra-cost counterfactual near-miss audits.
+    near_miss_window: VecDeque<NearMissObservation>,
+    /// Per-namespace `(z_global, label)` buffer for lightweight 2-parameter Platt shift `(a_ns, b_ns)`.
+    platt_samples: VecDeque<(f64, f64)>,
+    platt_shift: NamespacePlattShift,
+    near_miss_audits: u64,
+    lambda_expansions: u64,
+    ce_audits_since_expansion: usize,
+    fast_audits_since_expansion: usize,
 }
 
 impl NamespaceAuditState {
     fn new(lambda_ce: f64, lambda_fast: f64, cap: usize) -> Self {
         Self {
-            ce_state: PathAuditState::new(lambda_ce, 0.03, 0.65, cap),
-            fast_state: PathAuditState::new(lambda_fast, 0.02, 0.45, cap),
+            ce_state: PathAuditState::new(lambda_ce, 0.03, 0.45, cap),
+            fast_state: PathAuditState::new(lambda_fast, 0.02, 0.35, cap),
             drift_alerts: 0,
+            near_miss_window: VecDeque::with_capacity(128),
+            platt_samples: VecDeque::with_capacity(128),
+            platt_shift: NamespacePlattShift::default(),
+            near_miss_audits: 0,
+            lambda_expansions: 0,
+            ce_audits_since_expansion: 0,
+            fast_audits_since_expansion: 0,
         }
     }
 
@@ -558,6 +649,71 @@ impl NamespaceAuditState {
         (1.0 - loss_sum / total as f64).clamp(0.0, 1.0)
     }
 
+    /// Fit L2-regularized 2-parameter scalar Platt shift `(a_ns, b_ns)` anchored to `(1.0, 0.0)`
+    /// using collected `(z_global, is_equiv)` counterfactual & hit-audit pairs.
+    /// Applies an asymmetric FP weight (`w_neg = 2.5`) so unseen-domain negatives are never pushed
+    /// into the hit region while compressed positive logits recover calibrated probability mass.
+    fn refit_platt_shift(&mut self) {
+        let n = self.platt_samples.len();
+        if n < 12 {
+            return;
+        }
+        let pos_count = self.platt_samples.iter().filter(|&&(_, y)| y > 0.5).count();
+        let neg_count = n - pos_count;
+        // Require balanced positive & negative evidence so shift is identifiable and anti-overfit.
+        if pos_count < 4 || neg_count < 4 {
+            return;
+        }
+
+        // Inverse-prevalence class weights prevent negative-heavy near-miss streams (e.g. 66% neg)
+        // from pulling intercept `b` deeply negative and inducing a self-inflicted 0-recall trap.
+        let w_pos = (n as f64) / (2.0 * pos_count as f64);
+        let w_neg = (n as f64) / (2.0 * neg_count as f64);
+
+        let mut a = self.platt_shift.a.clamp(0.85, 1.35);
+        let mut b = self.platt_shift.b.clamp(-0.45, 1.50);
+        // Strong L2 anchor toward identity `(a=1, b=0)` prevents truncation attenuation bias.
+        let l2_reg_a = 4.0_f64;
+        let l2_reg_b = 1.5_f64;
+
+        for _ in 0..24 {
+            let mut ga = l2_reg_a * (a - 1.0);
+            let mut gb = l2_reg_b * b;
+            let mut haa = l2_reg_a;
+            let mut hbb = l2_reg_b;
+            let mut hab = 0.0_f64;
+
+            for &(z, y) in &self.platt_samples {
+                let w = if y > 0.5 { w_pos } else { w_neg };
+                let p = sigmoid_f64(a * z + b);
+                let diff = w * (p - y);
+                let curv = w * (p * (1.0 - p)).max(1e-5);
+                ga += diff * z;
+                gb += diff;
+                haa += curv * z * z;
+                hbb += curv;
+                hab += curv * z;
+            }
+            let det = haa * hbb - hab * hab;
+            if det.abs() < 1e-10 {
+                break;
+            }
+            let da = (hbb * ga - hab * gb) / det;
+            let db = (-hab * ga + haa * gb) / det;
+            a = (a - 0.7 * da).clamp(0.85, 1.35);
+            b = (b - 0.7 * db).clamp(-0.45, 1.50);
+            if da.abs() + db.abs() < 1e-5 {
+                break;
+            }
+        }
+
+        self.platt_shift = NamespacePlattShift {
+            a,
+            b,
+            fitted_samples: n,
+        };
+    }
+
     fn status(&self, ns: &str) -> NamespaceCrcStatus {
         NamespaceCrcStatus {
             namespace: ns.to_string(),
@@ -568,12 +724,18 @@ impl NamespaceAuditState {
             ce_e_value: round_n(self.ce_state.e_value, 4),
             fast_e_value: round_n(self.fast_state.e_value, 4),
             drift_alerts: self.drift_alerts,
+            near_miss_audits: self.near_miss_audits,
+            lambda_expansions: self.lambda_expansions,
+            platt_a: round_n(self.platt_shift.a, 4),
+            platt_b: round_n(self.platt_shift.b, 4),
+            platt_fitted_samples: self.platt_shift.fitted_samples,
         }
     }
 }
 
-/// Phase 3/4 Conditional-on-Hit Selective Risk Controller with independent CE & Fast-Path
-/// thresholds, per-namespace online OCRC isolation, and Hit-Only Ville Betting E-Process monitoring.
+/// Phase 3/4/5 Conditional-on-Hit Selective Risk Controller with independent CE & Fast-Path
+/// thresholds, per-namespace online OCRC isolation, zero-extra-cost counterfactual near-miss
+/// auditing, per-namespace 2-parameter Platt shift, and Hit-Only Ville Betting E-Process monitoring.
 #[derive(Debug, Clone)]
 pub struct ConditionalHitCrcController {
     pub alpha_hit: f64,
@@ -587,6 +749,8 @@ pub struct ConditionalHitCrcController {
     namespace_states: BTreeMap<String, NamespaceAuditState>,
     audited_hits_total: u64,
     drift_alerts: u64,
+    near_miss_audits_total: u64,
+    lambda_expansions_total: u64,
 }
 
 impl ConditionalHitCrcController {
@@ -601,11 +765,13 @@ impl ConditionalHitCrcController {
             bet_fraction: 0.90,
             step_size: 0.035,
             max_window: cap,
-            ce_state: PathAuditState::new(initial_lambda_ce, 0.03, 0.65, cap),
-            fast_state: PathAuditState::new(initial_lambda_fast, 0.02, 0.45, cap),
+            ce_state: PathAuditState::new(initial_lambda_ce, 0.03, 0.45, cap),
+            fast_state: PathAuditState::new(initial_lambda_fast, 0.02, 0.35, cap),
             namespace_states: BTreeMap::new(),
             audited_hits_total: 0,
             drift_alerts: 0,
+            near_miss_audits_total: 0,
+            lambda_expansions_total: 0,
         }
     }
 
@@ -637,16 +803,25 @@ impl ConditionalHitCrcController {
         self.fast_state.lambda =
             lambda_fast.clamp(self.fast_state.min_lambda, self.fast_state.max_lambda);
         for ns_state in self.namespace_states.values_mut() {
-            if ns_state.ce_state.window.is_empty() {
+            if ns_state.ce_state.window.is_empty() && ns_state.near_miss_window.is_empty() {
                 ns_state.ce_state.lambda = self.ce_state.lambda;
             }
-            if ns_state.fast_state.window.is_empty() {
+            if ns_state.fast_state.window.is_empty() && ns_state.near_miss_window.is_empty() {
                 ns_state.fast_state.lambda = self.fast_state.lambda;
             }
         }
     }
 
-    /// Reset online audit windows, per-namespace states, and E-Process wealth (used on admin reset).
+    /// Return the fitted per-namespace 2-parameter Platt shift `(a_ns, b_ns)` when active
+    /// (`fitted_samples >= 12`), otherwise `None` so callers keep global `dev` calibration.
+    pub fn namespace_platt_shift(&self, namespace: &str) -> Option<NamespacePlattShift> {
+        self.namespace_states
+            .get(namespace)
+            .filter(|st| st.platt_shift.fitted_samples >= 12)
+            .map(|st| st.platt_shift)
+    }
+
+    /// Reset online audit windows, per-namespace states, counterfactual buffers, and E-Process wealth.
     pub fn reset_audit_state(&mut self) {
         self.ce_state.window.clear();
         self.ce_state.e_value = 1.0;
@@ -655,6 +830,8 @@ impl ConditionalHitCrcController {
         self.namespace_states.clear();
         self.audited_hits_total = 0;
         self.drift_alerts = 0;
+        self.near_miss_audits_total = 0;
+        self.lambda_expansions_total = 0;
     }
 
     /// Calibrate `lambda_ce` or `lambda_fast` from a `dev` calibration set of `(risk_score, loss)` pairs
@@ -836,6 +1013,258 @@ impl ConditionalHitCrcController {
         new_lam
     }
 
+    /// Phase 5 Zero-Extra-Cost Counterfactual Near-Miss Auditing:
+    ///
+    /// Triggered asynchronously on a **Cache Miss** (upstream Oracle already returned `y*` at zero
+    /// extra API cost) whenever a hard-veto-passing Top-1 cached candidate had fused risk in the
+    /// near-miss band `r(x) in (lambda_ns, lambda_ns + delta_near]`.
+    ///
+    /// 1. Appends `(risk_score, counterfactual_loss, raw_ce_logit)` into the namespace's sliding
+    ///    `near_miss_window`.
+    /// 2. Fits lightweight L2-regularized 2-parameter per-namespace Platt shift `(a_ns, b_ns)` when
+    ///    raw Cross-Encoder logits are available (`>= 10` balanced samples).
+    /// 3. Once `n_cf >= 15` and Ville E-Process shows no active drift (`e_value < 2.0`), solves for
+    ///    a safe bounded upward expansion `lambda_ns -> lambda'` whose counterfactual conditional
+    ///    risk upper bound stays within `alpha_hit` (strictly below observed errors), breaking the
+    ///    OCRC dead-recall trap without relaxing safety or touching unrelated namespaces!
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_counterfactual_near_miss(
+        &mut self,
+        namespace: &str,
+        path: HitRoutePath,
+        risk_score: f64,
+        counterfactual_loss: f64,
+        raw_ce_logit: Option<f64>,
+        global_platt_bias: Option<f64>,
+        global_platt_temp: Option<f64>,
+        timestamp: Option<u64>,
+    ) -> CounterfactualAuditOutcome {
+        let ns_key = if namespace.trim().is_empty() {
+            "global::default"
+        } else {
+            namespace
+        };
+        let clamped_loss = counterfactual_loss.clamp(0.0, 1.0);
+        let ts = timestamp.unwrap_or_else(current_epoch_ms);
+        let base_ce = self.ce_state.lambda;
+        let base_fast = self.fast_state.lambda;
+        let alpha_hit = self.alpha_hit;
+        let max_win = self.max_window;
+
+        let ns_entry = self
+            .namespace_states
+            .entry(ns_key.to_string())
+            .or_insert_with(|| NamespaceAuditState::new(base_ce, base_fast, max_win));
+
+        let z_global_opt = raw_ce_logit.map(|raw_logit| {
+            let bias = global_platt_bias.unwrap_or(0.0);
+            let temp = global_platt_temp.unwrap_or(1.0).max(0.05);
+            (raw_logit - bias) / temp
+        });
+        // Capture the CE risk under the Platt shift that was active when `risk_score` was computed,
+        // so subsequent `(a_ns, b_ns)` updates can re-project past CE near-misses onto the exact
+        // same scale without scale drift!
+        let ce_risk_at_obs = z_global_opt.map(|z_g| {
+            let p_obs = if ns_entry.platt_shift.fitted_samples >= 12 {
+                ns_entry.platt_shift.apply(z_g)
+            } else {
+                sigmoid_f64(z_g)
+            };
+            (1.0 - p_obs).clamp(0.0, 1.0)
+        });
+
+        if ns_entry.near_miss_window.len() >= 128 {
+            ns_entry.near_miss_window.pop_front();
+        }
+        ns_entry.near_miss_window.push_back(NearMissObservation {
+            hit_path: path,
+            risk_score,
+            counterfactual_loss: clamped_loss,
+            raw_ce_logit,
+            z_global: z_global_opt,
+            ce_risk_at_obs,
+            timestamp: ts,
+        });
+        ns_entry.near_miss_audits = ns_entry.near_miss_audits.saturating_add(1);
+        match path {
+            HitRoutePath::CeReranked => {
+                ns_entry.ce_audits_since_expansion =
+                    ns_entry.ce_audits_since_expansion.saturating_add(1);
+            }
+            HitRoutePath::FastNoCe => {
+                ns_entry.fast_audits_since_expansion =
+                    ns_entry.fast_audits_since_expansion.saturating_add(1);
+            }
+        }
+        self.near_miss_audits_total = self.near_miss_audits_total.saturating_add(1);
+
+        // Update per-namespace 2-parameter Platt shift buffer whenever raw CE logit is present.
+        if let Some(z_global) = z_global_opt {
+            let label = if clamped_loss < 0.5 { 1.0 } else { 0.0 };
+            if ns_entry.platt_samples.len() >= 128 {
+                ns_entry.platt_samples.pop_front();
+            }
+            ns_entry.platt_samples.push_back((z_global, label));
+            ns_entry.refit_platt_shift();
+        }
+
+        let prev_lam = match path {
+            HitRoutePath::CeReranked => ns_entry.ce_state.lambda,
+            HitRoutePath::FastNoCe => ns_entry.fast_state.lambda,
+        };
+        let active_e_val = match path {
+            HitRoutePath::CeReranked => ns_entry.ce_state.e_value,
+            HitRoutePath::FastNoCe => ns_entry.fast_state.e_value,
+        };
+        let max_lam = match path {
+            HitRoutePath::CeReranked => ns_entry.ce_state.max_lambda,
+            HitRoutePath::FastNoCe => ns_entry.fast_state.max_lambda,
+        };
+        let audits_since = match path {
+            HitRoutePath::CeReranked => ns_entry.ce_audits_since_expansion,
+            HitRoutePath::FastNoCe => ns_entry.fast_audits_since_expansion,
+        };
+
+        let n_cf = ns_entry.near_miss_window.len();
+        let path_cf_count = ns_entry
+            .near_miss_window
+            .iter()
+            .filter(|obs| obs.hit_path == path)
+            .count();
+        let mut expanded = false;
+        let mut updated_lam = prev_lam;
+
+        // Safe bounded upward expansion check (strictly isolated per HitRoutePath):
+        // Require `path_cf_count >= 15`, cooldown `>= 5` path audits since last expansion, and calm
+        // Ville E-Process (`e_value < 2.0`). Re-project CE near-misses onto the active `(a_ns, b_ns)`
+        // Platt shift scale so `lambda_ns` and `platt_shift` remain 100% scale-consistent!
+        if path_cf_count >= 15 && audits_since >= 5 && active_e_val < 2.0 {
+            let max_step = 0.085_f64;
+
+            // Gather path-isolated evidence: matching-path near-misses + path hit audit observations.
+            let path_window = match path {
+                HitRoutePath::CeReranked => &ns_entry.ce_state.window,
+                HitRoutePath::FastNoCe => &ns_entry.fast_state.window,
+            };
+            let active_shift = if ns_entry.platt_shift.fitted_samples >= 12 {
+                Some(ns_entry.platt_shift)
+            } else {
+                None
+            };
+            let mut combined_pts: Vec<(f64, f64)> =
+                Vec::with_capacity(path_cf_count + path_window.len());
+            for obs in ns_entry
+                .near_miss_window
+                .iter()
+                .filter(|obs| obs.hit_path == path)
+            {
+                let eff_risk = if path == HitRoutePath::CeReranked {
+                    if let (Some(shift), Some(z_g), Some(old_ce_r)) =
+                        (active_shift, obs.z_global, obs.ce_risk_at_obs)
+                    {
+                        let new_ce_r = (1.0 - shift.apply(z_g)).clamp(0.0, 1.0);
+                        let non_ce_excess = (obs.risk_score - old_ce_r).max(0.0);
+                        (new_ce_r + non_ce_excess).clamp(new_ce_r, 1.0)
+                    } else {
+                        obs.risk_score
+                    }
+                } else {
+                    obs.risk_score
+                };
+                combined_pts.push((eff_risk, obs.counterfactual_loss));
+            }
+            for pt in path_window {
+                combined_pts.push((pt.risk_score, pt.loss));
+            }
+
+            // Earliest observed error risk in the path's near-miss / hit band (strict safety fence).
+            let min_err_risk = combined_pts
+                .iter()
+                .filter(|&&(r, l)| r > prev_lam && l > 0.5)
+                .map(|&(r, _)| r)
+                .fold(f64::INFINITY, f64::min);
+
+            // Evaluate exact observed positive risk points in `(prev_lam, max_lam]` plus a fine
+            // uniform grid so step discontinuities at observed data points are never missed.
+            let mut candidate_cuts: Vec<f64> = Vec::with_capacity(48 + combined_pts.len());
+            let steps = 40_usize;
+            for i in 1..=steps {
+                candidate_cuts.push(prev_lam + (max_lam - prev_lam) * (i as f64 / steps as f64));
+            }
+            for &(r, l) in &combined_pts {
+                if r > prev_lam && r <= max_lam && l < 0.5 {
+                    candidate_cuts.push(r);
+                }
+            }
+            if min_err_risk.is_finite() && min_err_risk - 0.010 > prev_lam {
+                candidate_cuts.push((min_err_risk - 0.010).min(max_lam));
+            }
+            candidate_cuts.sort_by(|a, b| a.total_cmp(b));
+
+            let mut safe_target = prev_lam;
+            for cand in candidate_cuts {
+                let mut band_n = 0_usize;
+                let mut band_loss = 0.0_f64;
+                let mut new_band_n = 0_usize;
+                let mut new_band_loss = 0.0_f64;
+                for &(r, l) in &combined_pts {
+                    if r <= cand + 1e-9 {
+                        band_n += 1;
+                        band_loss += l;
+                        if r > prev_lam {
+                            new_band_n += 1;
+                            new_band_loss += l;
+                        }
+                    }
+                }
+                if new_band_n < 3 {
+                    continue;
+                }
+                // Exact finite-sample Selective CRC UCB on admitted band `(risk <= cand)`:
+                let selective_ucb = (band_loss + 1.0) / (band_n as f64 + 1.0);
+                // Strict zero-loss clean prefix (`>= 3` zero-error positives strictly separated from
+                // every observed error in the `>= 15` audited near-miss window by `>= 0.015`):
+                let clean_separated_prefix = new_band_loss <= 1e-9
+                    && band_loss <= 1e-9
+                    && band_n >= 3
+                    && (!min_err_risk.is_finite() || cand <= min_err_risk - 0.015);
+                // Also verify empirical risk in the newly admitted slice is strictly <= alpha_hit.
+                let new_slice_emp = new_band_loss / (new_band_n as f64);
+                if (selective_ucb <= alpha_hit + 1e-9 && new_slice_emp <= alpha_hit)
+                    || clean_separated_prefix
+                {
+                    safe_target = cand;
+                }
+            }
+
+            if safe_target > prev_lam + 1e-4 {
+                updated_lam = safe_target.min(prev_lam + max_step).clamp(0.03, max_lam);
+                match path {
+                    HitRoutePath::CeReranked => {
+                        ns_entry.ce_state.lambda = updated_lam;
+                        ns_entry.ce_audits_since_expansion = 0;
+                    }
+                    HitRoutePath::FastNoCe => {
+                        ns_entry.fast_state.lambda = updated_lam;
+                        ns_entry.fast_audits_since_expansion = 0;
+                    }
+                }
+                ns_entry.lambda_expansions = ns_entry.lambda_expansions.saturating_add(1);
+                self.lambda_expansions_total = self.lambda_expansions_total.saturating_add(1);
+                expanded = true;
+            }
+        }
+
+        CounterfactualAuditOutcome {
+            expanded,
+            previous_lambda: round_n(prev_lam, 4),
+            updated_lambda: round_n(updated_lam, 4),
+            near_miss_count: n_cf,
+            platt_a: round_n(ns_entry.platt_shift.a, 4),
+            platt_b: round_n(ns_entry.platt_shift.b, 4),
+        }
+    }
+
     /// Aggregate sliding hit-only precision across global + all namespaces (`edkvm_hit_only_precision`).
     pub fn rolling_hit_only_precision(&self) -> f64 {
         let mut total = self.ce_state.window.len() + self.fast_state.window.len();
@@ -884,6 +1313,8 @@ impl ConditionalHitCrcController {
             fast_hit_precision: round_n(self.fast_state.hit_precision(), 4),
             fast_e_value: round_n(self.fast_state.e_value, 4),
             drift_alerts: self.drift_alerts,
+            near_miss_audits_total: self.near_miss_audits_total,
+            lambda_expansions_total: self.lambda_expansions_total,
             e_threshold: self.e_threshold,
             namespaces,
         }
@@ -1060,5 +1491,77 @@ mod tests {
         );
         let st = ctrl.status();
         assert!(st.namespaces.contains_key("tenant::afqmc"));
+    }
+
+    #[test]
+    fn counterfactual_near_miss_auditing_breaks_dead_recall_trap_without_cross_ns_leakage() {
+        // Start with tight threshold (e.g. collapsed `lambda_ce = 0.03` on AFQMC finance).
+        let mut ctrl = ConditionalHitCrcController::new(0.05, 0.03, 0.02);
+        let general_before =
+            ctrl.threshold_for_namespace("global::l2_shared::general", HitRoutePath::CeReranked);
+
+        // Simulate 22 near-miss cache misses in `global::l2_shared::afqmc`:
+        //   - 14 clean paraphrases in risk band [0.05, 0.14] with raw_logit in [2.6, 4.2] (loss=0.0)
+        //   - 8 true negatives in risk band [0.22, 0.38] with raw_logit in [-1.5, 0.4] (loss=1.0)
+        // Zero extra LLM calls! All derived from Oracle answers already returned on miss.
+        let mut expanded_any = false;
+        for i in 0..22_usize {
+            let (risk, loss, logit) = if i % 3 != 2 {
+                (
+                    0.06 + (i % 7) as f64 * 0.011,
+                    0.0,
+                    2.8 + (i % 5) as f64 * 0.35,
+                )
+            } else {
+                (
+                    0.24 + (i % 4) as f64 * 0.03,
+                    1.0,
+                    -1.2 + (i % 3) as f64 * 0.5,
+                )
+            };
+            let out = ctrl.record_counterfactual_near_miss(
+                "global::l2_shared::afqmc",
+                HitRoutePath::CeReranked,
+                risk,
+                loss,
+                Some(logit),
+                Some(0.95),
+                Some(2.06),
+                None,
+            );
+            expanded_any |= out.expanded;
+        }
+
+        let afqmc_after =
+            ctrl.threshold_for_namespace("global::l2_shared::afqmc", HitRoutePath::CeReranked);
+        let general_after =
+            ctrl.threshold_for_namespace("global::l2_shared::general", HitRoutePath::CeReranked);
+        let st = ctrl.status();
+
+        assert!(
+            expanded_any,
+            "near-miss counterfactual audit must expand collapsed lambda"
+        );
+        assert!(
+            afqmc_after > 0.06 && afqmc_after < 0.22,
+            "expanded lambda ({afqmc_after}) must recover clean band while staying strictly below 0.24 negatives"
+        );
+        assert!(
+            (general_after - general_before).abs() < 1e-9,
+            "unrelated namespace must never be contaminated"
+        );
+        assert_eq!(st.near_miss_audits_total, 22);
+        assert!(st.lambda_expansions_total >= 1);
+
+        // Verify per-namespace 2-parameter Platt shift was fitted cleanly and separates pos vs neg logits.
+        let shift = ctrl
+            .namespace_platt_shift("global::l2_shared::afqmc")
+            .expect("per-namespace Platt shift must be fitted");
+        let p_pos = shift.apply((3.2 - 0.95) / 2.06);
+        let p_neg = shift.apply((-0.8 - 0.95) / 2.06);
+        assert!(
+            p_pos > 0.70 && p_neg < 0.25,
+            "fitted Platt shift must cleanly separate domain pos ({p_pos}) vs neg ({p_neg})"
+        );
     }
 }

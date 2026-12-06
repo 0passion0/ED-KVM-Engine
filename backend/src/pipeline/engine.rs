@@ -743,6 +743,24 @@ impl EdkvmEngine {
         if let Some(v) = partial.fusion_w_sparse {
             self.config.fusion_w_sparse = v;
         }
+        if let Some(v) = partial.max_cache_temperature {
+            self.config.max_cache_temperature = v;
+        }
+        if let Some(v) = partial.cache_tool_calls {
+            self.config.cache_tool_calls = v;
+        }
+        if let Some(v) = partial.near_miss_audit_delta {
+            self.config.near_miss_audit_delta = v;
+        }
+        if let Some(v) = partial.enable_counterfactual_near_miss_audit {
+            self.config.enable_counterfactual_near_miss_audit = v;
+        }
+        if let Some(v) = partial.singleflight_keepalive_on_zero_receivers {
+            self.config.singleflight_keepalive_on_zero_receivers = v;
+        }
+        if let Some(v) = partial.refusal_templates {
+            self.config.refusal_templates = v;
+        }
 
         self.config.clamp_invariants();
         self.crc.alpha = self.config.alpha;
@@ -1770,6 +1788,9 @@ impl EdkvmEngine {
             tokens_used: 0,
             provider_used: OracleProviderProxy::mock(),
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         };
 
         let opts = TttUpdateOptions {

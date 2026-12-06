@@ -39,8 +39,12 @@ use crate::domain::{
     current_epoch_ms, BenchmarkReport, BypassReason, EdkvmConfig, EdkvmError, EdkvmMetrics,
     EdkvmResult, PartialEdkvmConfig, RouteTier,
 };
+use std::collections::VecDeque;
+
 use crate::pipeline::{
-    process_query_decoupled, AdminStatsSnapshot, CausalQueryDag, ProcessQueryOptions, RequestScope,
+    process_query_decoupled, AdminStatsSnapshot, CausalQueryDag, EvalOracleEntry,
+    ProcessQueryOptions, RequestScope, SharedStreamPlan, SharedStreamSubscription,
+    SingleflightEvent,
 };
 use crate::ports::UpstreamChatContext;
 
@@ -210,6 +214,8 @@ fn build_sse_response(
     created: u64,
     model_id: String,
     text: &str,
+    finish_reason: &str,
+    usage: Option<ChatUsage>,
 ) -> Response {
     let chars: Vec<char> = text.chars().collect();
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
@@ -226,6 +232,7 @@ fn build_sse_response(
                 },
                 finish_reason: None,
             }],
+            usage: None,
         };
         if let Ok(json) = serde_json::to_string(&chunk) {
             events.push(Ok(Event::default().data(json)));
@@ -245,6 +252,7 @@ fn build_sse_response(
                     },
                     finish_reason: None,
                 }],
+                usage: None,
             };
             if let Ok(json) = serde_json::to_string(&chunk) {
                 events.push(Ok(Event::default().data(json)));
@@ -252,21 +260,193 @@ fn build_sse_response(
         }
     }
     let stop_chunk = ChatCompletionChunk {
-        id: completion_id,
+        id: completion_id.clone(),
         object: "chat.completion.chunk",
         created,
-        model: model_id,
+        model: model_id.clone(),
         choices: vec![ChatChunkChoice {
             index: 0,
             delta: ChatChunkDelta { content: None },
-            finish_reason: Some("stop"),
+            finish_reason: Some(finish_reason.to_string()),
         }],
+        usage: None,
     };
     if let Ok(json) = serde_json::to_string(&stop_chunk) {
         events.push(Ok(Event::default().data(json)));
     }
+    if let Some(u) = usage {
+        let usage_chunk = ChatCompletionChunk {
+            id: completion_id,
+            object: "chat.completion.chunk",
+            created,
+            model: model_id,
+            choices: Vec::new(),
+            usage: Some(u),
+        };
+        if let Ok(json) = serde_json::to_string(&usage_chunk) {
+            events.push(Ok(Event::default().data(json)));
+        }
+    }
     events.push(Ok(Event::default().data("[DONE]")));
     Sse::new(stream::iter(events))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Live SSE response subscribed to a detached `SemanticSingleflight` Leader broadcast channel.
+///
+/// Dropping this HTTP response mid-stream cleanly drops only this subscriber's `broadcast::Receiver`,
+/// leaving the detached Leader task, surviving Followers, and L2 cache writeback intact.
+fn build_live_singleflight_sse_response(
+    completion_id: String,
+    created: u64,
+    model_id: String,
+    sub: SharedStreamSubscription,
+) -> Response {
+    struct LiveSseState {
+        rx: tokio::sync::broadcast::Receiver<SingleflightEvent>,
+        pending_tail: VecDeque<Event>,
+        done: bool,
+        completion_id: String,
+        created: u64,
+        model_id: String,
+        include_usage: bool,
+        was_coalesced: bool,
+        singleflight: std::sync::Arc<crate::pipeline::SemanticSingleflight>,
+    }
+
+    let mut pending_tail = VecDeque::new();
+    for piece in sub.prefill_chunks {
+        let chunk = ChatCompletionChunk {
+            id: completion_id.clone(),
+            object: "chat.completion.chunk",
+            created,
+            model: model_id.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    content: Some(piece),
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if let Ok(json) = serde_json::to_string(&chunk) {
+            pending_tail.push_back(Event::default().data(json));
+        }
+    }
+
+    let init_state = LiveSseState {
+        rx: sub.rx,
+        pending_tail,
+        done: false,
+        completion_id,
+        created,
+        model_id,
+        include_usage: sub.include_usage,
+        was_coalesced: sub.was_coalesced,
+        singleflight: sub.singleflight,
+    };
+
+    let event_stream = stream::unfold(init_state, |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending_tail.pop_front() {
+                return Some((Ok::<Event, Infallible>(ev), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.rx.recv().await {
+                Ok(SingleflightEvent::Chunk(piece)) => {
+                    let chunk = ChatCompletionChunk {
+                        id: st.completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created: st.created,
+                        model: st.model_id.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatChunkDelta {
+                                content: Some(piece),
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    if let Ok(json) = serde_json::to_string(&chunk) {
+                        return Some((Ok::<Event, Infallible>(Event::default().data(json)), st));
+                    }
+                }
+                Ok(SingleflightEvent::Complete(payload)) => {
+                    st.done = true;
+                    if st.was_coalesced {
+                        st.singleflight
+                            .record_saved_tokens(payload.prompt_tokens + payload.output_tokens);
+                    }
+                    let finish_reason = payload.finish_reason.unwrap_or_else(|| {
+                        if payload.tool_calls.is_some() {
+                            "tool_calls".to_string()
+                        } else {
+                            "stop".to_string()
+                        }
+                    });
+                    let stop_chunk = ChatCompletionChunk {
+                        id: st.completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created: st.created,
+                        model: st.model_id.clone(),
+                        choices: vec![ChatChunkChoice {
+                            index: 0,
+                            delta: ChatChunkDelta { content: None },
+                            finish_reason: Some(finish_reason),
+                        }],
+                        usage: None,
+                    };
+                    if let Ok(json) = serde_json::to_string(&stop_chunk) {
+                        st.pending_tail.push_back(Event::default().data(json));
+                    }
+                    if st.include_usage {
+                        let usage_chunk = ChatCompletionChunk {
+                            id: st.completion_id.clone(),
+                            object: "chat.completion.chunk",
+                            created: st.created,
+                            model: st.model_id.clone(),
+                            choices: Vec::new(),
+                            usage: Some(ChatUsage {
+                                prompt_tokens: payload.prompt_tokens,
+                                completion_tokens: payload.output_tokens,
+                                total_tokens: payload.prompt_tokens + payload.output_tokens,
+                            }),
+                        };
+                        if let Ok(json) = serde_json::to_string(&usage_chunk) {
+                            st.pending_tail.push_back(Event::default().data(json));
+                        }
+                    }
+                    st.pending_tail.push_back(Event::default().data("[DONE]"));
+                }
+                Ok(SingleflightEvent::Error(err_msg)) => {
+                    st.done = true;
+                    let err_json = serde_json::json!({
+                        "error": {
+                            "message": err_msg,
+                            "type": "upstream_stream_error"
+                        }
+                    })
+                    .to_string();
+                    st.pending_tail.push_back(Event::default().data(err_json));
+                    st.pending_tail.push_back(Event::default().data("[DONE]"));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    st.done = true;
+                    st.pending_tail.push_back(Event::default().data("[DONE]"));
+                }
+            }
+        }
+    });
+
+    Sse::new(event_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -314,6 +494,16 @@ async fn chat_completions(
         .messages
         .iter()
         .any(|m| m.role == "tool" || m.tool_call_id.is_some() || m.tool_calls.is_some());
+    let has_multimodal = req
+        .messages
+        .iter()
+        .any(|m| m.content.as_ref().is_some_and(|c| c.is_multimodal()));
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let last_user_idx = req.messages.iter().rposition(|m| m.role == "user");
     let query_text = match last_user_idx {
@@ -329,7 +519,7 @@ async fn chat_completions(
             .unwrap_or_default(),
     };
 
-    if query_text.trim().is_empty() && !has_tool_messages {
+    if query_text.trim().is_empty() && !has_tool_messages && !has_multimodal {
         return Err(EdkvmError::InvalidInput("Empty prompt content".into()));
     }
 
@@ -377,6 +567,14 @@ async fn chat_completions(
     );
     scope.has_tools = has_tools;
     scope.has_tool_messages = has_tool_messages;
+    scope.apply_protocol_contract(
+        req.response_format.as_ref(),
+        req.tools.as_deref(),
+        req.tool_choice.as_ref(),
+        req.temperature,
+        req.n,
+        has_multimodal,
+    );
     if !prior_turns.is_empty() {
         scope.multi_turn_context = Some(prior_turns.join(" | "));
     }
@@ -390,11 +588,19 @@ async fn chat_completions(
         messages: raw_messages,
         tools: req.tools.clone(),
         tool_choice: req.tool_choice.clone(),
+        response_format: req.response_format.clone(),
+        temperature: req.temperature,
+        n: req.n,
+        stream_options: req.stream_options.clone(),
         user: user.map(str::to_string),
     });
 
     let effective_query = if query_text.trim().is_empty() {
-        "[tool_continuation]"
+        if has_multimodal {
+            "[multimodal_input]"
+        } else {
+            "[tool_continuation]"
+        }
     } else {
         query_text.trim()
     };
@@ -416,6 +622,118 @@ async fn chat_completions(
         if header_shared_mode {
             eff_cfg.enable_l2_global_sharing = true;
         }
+        let now_ms = current_epoch_ms();
+        let completion_id = format!("chatcmpl-l2-{now_ms}");
+        let created = now_ms / 1000;
+
+        if req.stream.unwrap_or(false) {
+            match state
+                .shared_gateway
+                .handle_chat_query_stream(
+                    effective_query,
+                    &scope,
+                    upstream_context.as_ref(),
+                    include_usage,
+                    &eff_cfg,
+                    &ref_qa,
+                )
+                .await?
+            {
+                SharedStreamPlan::Immediate(outcome) => {
+                    let finish_reason = outcome.finish_reason.clone().unwrap_or_else(|| {
+                        if outcome.tool_calls.is_some() {
+                            "tool_calls".to_string()
+                        } else {
+                            "stop".to_string()
+                        }
+                    });
+                    let usage_opt = include_usage.then_some(ChatUsage {
+                        prompt_tokens: outcome.prompt_tokens_est,
+                        completion_tokens: outcome.output_tokens_est.max(4),
+                        total_tokens: outcome.upstream_prompt_tokens
+                            + outcome.upstream_output_tokens,
+                    });
+                    let mut response = build_sse_response(
+                        completion_id,
+                        created,
+                        model_id,
+                        &outcome.response_text,
+                        &finish_reason,
+                        usage_opt,
+                    );
+                    attach_edkvm_headers(
+                        response.headers_mut(),
+                        outcome.route,
+                        outcome.risk_score,
+                        outcome.lambda_t,
+                        outcome.tokens_saved_est,
+                        &outcome.namespace,
+                        outcome.guard_reason,
+                        outcome.writeback_skipped,
+                    );
+                    if let Ok(v) = HeaderValue::from_str(outcome.cache_tier.as_str()) {
+                        response.headers_mut().insert(HEADER_CACHE_TIER, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(if outcome.was_partial_hit {
+                        "true"
+                    } else {
+                        "false"
+                    }) {
+                        response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str(if outcome.was_coalesced {
+                        "true"
+                    } else {
+                        "false"
+                    }) {
+                        response.headers_mut().insert(HEADER_COALESCED, v);
+                    }
+                    if let Ok(v) =
+                        HeaderValue::from_str(&outcome.output_tokens_saved_est.to_string())
+                    {
+                        response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
+                    }
+                    return Ok(response);
+                }
+                SharedStreamPlan::LiveSingleflight(sub) => {
+                    let route = sub.route;
+                    let risk_score = sub.risk_score;
+                    let lambda_t = sub.lambda_t;
+                    let namespace = sub.namespace.clone();
+                    let guard_reason = sub.guard_reason;
+                    let cache_tier = sub.cache_tier;
+                    let was_coalesced = sub.was_coalesced;
+                    let mut response =
+                        build_live_singleflight_sse_response(completion_id, created, model_id, sub);
+                    attach_edkvm_headers(
+                        response.headers_mut(),
+                        route,
+                        risk_score,
+                        lambda_t,
+                        0,
+                        &namespace,
+                        guard_reason,
+                        false,
+                    );
+                    if let Ok(v) = HeaderValue::from_str(cache_tier.as_str()) {
+                        response.headers_mut().insert(HEADER_CACHE_TIER, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str("false") {
+                        response.headers_mut().insert(HEADER_PARTIAL_HIT, v);
+                    }
+                    if let Ok(v) =
+                        HeaderValue::from_str(if was_coalesced { "true" } else { "false" })
+                    {
+                        response.headers_mut().insert(HEADER_COALESCED, v);
+                    }
+                    if let Ok(v) = HeaderValue::from_str("0") {
+                        response.headers_mut().insert(HEADER_OUTPUT_SAVED, v);
+                    }
+                    return Ok(response);
+                }
+            }
+        }
+
         let outcome = state
             .shared_gateway
             .handle_chat_query(
@@ -427,63 +745,57 @@ async fn chat_completions(
             )
             .await?;
 
-        let now_ms = current_epoch_ms();
-        let completion_id = format!("chatcmpl-l2-{now_ms}");
-        let created = now_ms / 1000;
-
-        let mut response = if req.stream.unwrap_or(false) {
-            build_sse_response(completion_id, created, model_id, &outcome.response_text)
-        } else {
-            let finish_reason = if outcome.tool_calls.is_some() {
-                "tool_calls"
+        let finish_reason = outcome.finish_reason.unwrap_or_else(|| {
+            if outcome.tool_calls.is_some() {
+                "tool_calls".to_string()
             } else {
-                "stop"
-            };
-            let payload = ChatCompletionResponse {
-                id: completion_id,
-                object: "chat.completion",
-                created,
-                model: model_id,
-                choices: vec![ChatChoice {
-                    index: 0,
-                    message: ChatResponseMessage {
-                        role: "assistant",
-                        content: outcome.response_text,
-                        tool_calls: outcome.tool_calls,
-                    },
-                    finish_reason,
-                }],
-                usage: ChatUsage {
-                    prompt_tokens: outcome.prompt_tokens_est,
-                    completion_tokens: outcome.output_tokens_est.max(4),
-                    total_tokens: outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
+                "stop".to_string()
+            }
+        });
+        let payload = ChatCompletionResponse {
+            id: completion_id,
+            object: "chat.completion",
+            created,
+            model: model_id,
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatResponseMessage {
+                    role: "assistant",
+                    content: outcome.response_text,
+                    tool_calls: outcome.tool_calls,
                 },
-                edkvm: EdkvmResponseMeta {
-                    route: outcome.route,
-                    risk_score: outcome.risk_score,
-                    lambda_t: outcome.lambda_t,
-                    sheaf_energy: outcome.risk_score,
-                    tokens_saved: outcome.tokens_saved_est,
-                    namespace: outcome.namespace.clone(),
-                    guard_reason: outcome.guard_reason,
-                    writeback_skipped: outcome.writeback_skipped,
-                    cache_tier: Some(outcome.cache_tier.as_str().to_string()),
-                    partial_hit: Some(outcome.was_partial_hit),
-                    coalesced: Some(outcome.was_coalesced),
-                    decontextualized: Some(outcome.was_decontextualized),
-                    similarity_score: Some(outcome.similarity_score),
-                    output_tokens_saved: Some(outcome.output_tokens_saved_est),
-                    dag_cached_nodes: Some(outcome.dag_cached_nodes),
-                    dag_total_nodes: Some(outcome.dag_node_count),
-                    decision_stage: Some(outcome.decision_stage.to_string()),
-                    reranker_triggered: Some(outcome.reranker_triggered),
-                    reranker_score: outcome.reranker_score,
-                    path_b_anchor_tokens: Some(outcome.path_b_anchor_tokens),
-                    roi_gate_bypassed: Some(outcome.roi_gate_bypassed),
-                },
-            };
-            (StatusCode::OK, Json(payload)).into_response()
+                finish_reason,
+            }],
+            usage: ChatUsage {
+                prompt_tokens: outcome.prompt_tokens_est,
+                completion_tokens: outcome.output_tokens_est.max(4),
+                total_tokens: outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
+            },
+            edkvm: EdkvmResponseMeta {
+                route: outcome.route,
+                risk_score: outcome.risk_score,
+                lambda_t: outcome.lambda_t,
+                sheaf_energy: outcome.risk_score,
+                tokens_saved: outcome.tokens_saved_est,
+                namespace: outcome.namespace.clone(),
+                guard_reason: outcome.guard_reason,
+                writeback_skipped: outcome.writeback_skipped,
+                cache_tier: Some(outcome.cache_tier.as_str().to_string()),
+                partial_hit: Some(outcome.was_partial_hit),
+                coalesced: Some(outcome.was_coalesced),
+                decontextualized: Some(outcome.was_decontextualized),
+                similarity_score: Some(outcome.similarity_score),
+                output_tokens_saved: Some(outcome.output_tokens_saved_est),
+                dag_cached_nodes: Some(outcome.dag_cached_nodes),
+                dag_total_nodes: Some(outcome.dag_node_count),
+                decision_stage: Some(outcome.decision_stage.to_string()),
+                reranker_triggered: Some(outcome.reranker_triggered),
+                reranker_score: outcome.reranker_score,
+                path_b_anchor_tokens: Some(outcome.path_b_anchor_tokens),
+                roi_gate_bypassed: Some(outcome.roi_gate_bypassed),
+            },
         };
+        let mut response = (StatusCode::OK, Json(payload)).into_response();
 
         attach_edkvm_headers(
             response.headers_mut(),
@@ -535,8 +847,26 @@ async fn chat_completions(
     let created = trace.timestamp / 1000;
 
     if req.stream.unwrap_or(false) {
-        let mut response =
-            build_sse_response(completion_id, created, model_id, &trace.response_text);
+        let finish_reason = if trace.tool_calls.is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let completion_tokens =
+            ((trace.response_text.chars().count() as f64) * 1.1).round() as usize;
+        let usage_opt = include_usage.then_some(ChatUsage {
+            prompt_tokens: trace.tokens_prompt_est,
+            completion_tokens: completion_tokens.max(12),
+            total_tokens: trace.tokens_oracle_used,
+        });
+        let mut response = build_sse_response(
+            completion_id,
+            created,
+            model_id,
+            &trace.response_text,
+            finish_reason,
+            usage_opt,
+        );
         attach_edkvm_headers(
             response.headers_mut(),
             trace.route,
@@ -552,9 +882,9 @@ async fn chat_completions(
 
     let completion_tokens = ((trace.response_text.chars().count() as f64) * 1.1).round() as usize;
     let finish_reason = if trace.tool_calls.is_some() {
-        "tool_calls"
+        "tool_calls".to_string()
     } else {
-        "stop"
+        "stop".to_string()
     };
     let payload = ChatCompletionResponse {
         id: completion_id,
@@ -669,14 +999,23 @@ async fn admin_register_eval_oracle(
     if req.clear {
         state.shared_gateway.clear_eval_oracle();
     }
-    let pairs: Vec<(String, String)> = req
+    let entries: Vec<(String, EvalOracleEntry)> = req
         .entries
         .into_iter()
-        .map(|p| (p.question, p.answer))
+        .map(|p| {
+            (
+                p.question,
+                EvalOracleEntry {
+                    answer: p.answer,
+                    finish_reason: p.finish_reason.or_else(|| Some("stop".to_string())),
+                    tool_calls: p.tool_calls,
+                },
+            )
+        })
         .collect();
     let count = state
         .shared_gateway
-        .register_eval_oracle(pairs, req.delay_ms);
+        .register_eval_oracle_entries(entries, req.delay_ms);
     Json(EvalOracleRegisterResponse {
         ok: true,
         registered_keys: count,

@@ -17,14 +17,21 @@ pub struct OracleResult {
     pub tokens_used: usize,
     pub provider_used: OracleProvider,
     pub tool_calls: Option<Vec<serde_json::Value>>,
+    pub finish_reason: Option<String>,
+    pub prompt_tokens: Option<usize>,
+    pub completion_tokens: Option<usize>,
 }
 
-/// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle bypass.
+/// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle passthrough.
 #[derive(Debug, Clone, Default)]
 pub struct UpstreamChatContext {
     pub messages: Vec<serde_json::Value>,
     pub tools: Option<Vec<serde_json::Value>>,
     pub tool_choice: Option<serde_json::Value>,
+    pub response_format: Option<serde_json::Value>,
+    pub temperature: Option<f64>,
+    pub n: Option<usize>,
+    pub stream_options: Option<serde_json::Value>,
     pub user: Option<String>,
 }
 

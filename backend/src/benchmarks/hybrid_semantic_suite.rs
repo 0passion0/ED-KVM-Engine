@@ -195,6 +195,9 @@ impl OraclePort for HybridOracleAdapter {
             tokens_used: 120,
             provider_used: OracleProvider::Mock,
             tool_calls: None,
+            finish_reason: Some("stop".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
         }
     }
 
