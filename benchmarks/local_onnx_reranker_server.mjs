@@ -9,10 +9,12 @@
  *      - Early-Exit Reject immediately if `P_contra_fwd > tau_contra_early` OR
  *        `P_entail_fwd < tau_entail_floor`, skipping reverse NLI AND skipping bge-reranker!
  *      - Step 2: Run reverse NLI `mDeBERTa(q_cached -> q_new)` ONLY on forward survivors.
- *   2. Single-Model vs. Cascaded Dual-Model Ablation (`RERANKER_MODE`):
- *      - `nli_only` (Plan B): Loads ONLY `mDeBERTa-v3-base-xnli` INT8 (~0.9 GB RSS vs ~2.7 GB).
- *      - `cascade_dual` (Plan A): Loads `mDeBERTa-v3-base-xnli` + `bge-reranker-v2-m3`,
- *        invoking `bge-reranker-v2-m3` ONLY on bidirectional NLI survivors in the uncertain band.
+ *   2. Single-Model vs. Cascaded Dual-Model Mode (`RERANKER_MODE`):
+ *      - `ce_only` (DEFAULT): Loads ONLY `BAAI/bge-reranker-v2-m3` (`onnx-community/bge-reranker-v2-m3-ONNX`)
+ *        with bidirectional equivalence scoring (`min(fwd, bwd)`).
+ *      - `nli_only`: Loads ONLY `mDeBERTa-v3-base-xnli` INT8 (~0.9 GB RSS vs ~2.7 GB).
+ *      - `cascade_dual`: Loads `mDeBERTa-v3-base-xnli` + `bge-reranker-v2-m3`,
+ *        invoking `bge-reranker-v2-m3` on bidirectional NLI survivors in the uncertain band.
  *   3. Dynamic Padding + Tight Sequence Window + ORT CPU Thread Tuning:
  *      - `padding: pairs.length > 1` (zero static padding on single-pair calls!)
  *      - `max_length` defaults to `160` (clamped `[64, 192]`)
@@ -28,9 +30,9 @@ import {
 } from '@huggingface/transformers';
 
 const PORT = Number(process.env.RERANKER_PORT ?? 18091);
-const RERANKER_MODE = String(process.env.RERANKER_MODE ?? 'nli_only')
+const RERANKER_MODE = String(process.env.RERANKER_MODE ?? 'ce_only')
   .trim()
-  .toLowerCase(); // 'nli_only' (Plan B) | 'cascade_dual' (Plan A)
+  .toLowerCase(); // 'ce_only' (default: bge-reranker-v2-m3) | 'nli_only' | 'cascade_dual'
 const DEFAULT_NLI_MODEL_ID =
   process.env.RERANKER_NLI_MODEL_ID ??
   'onnx-community/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7-ONNX';
@@ -182,11 +184,15 @@ async function getModelEntry(modelId) {
   return entry;
 }
 
-// Pre-warm primary NLI model (always loaded) and optional Plan A secondary CE model.
-const nliEntry = await getModelEntry(DEFAULT_NLI_MODEL_ID);
-let ceEntry = null;
-if (RERANKER_MODE === 'cascade_dual') {
-  ceEntry = await getModelEntry(DEFAULT_CE_MODEL_ID);
+// Pre-warm models according to RERANKER_MODE (`ce_only` | `nli_only` | `cascade_dual`).
+const nliEntry =
+  RERANKER_MODE === 'ce_only' ? null : await getModelEntry(DEFAULT_NLI_MODEL_ID);
+const ceEntry =
+  RERANKER_MODE === 'ce_only' || RERANKER_MODE === 'cascade_dual'
+    ? await getModelEntry(DEFAULT_CE_MODEL_ID)
+    : null;
+if (!nliEntry && !ceEntry) {
+  throw new Error(`Unsupported RERANKER_MODE: ${RERANKER_MODE}`);
 }
 
 function sigmoid(x) {
@@ -285,10 +291,13 @@ async function scoreBatchPairs(entry, pairs, maxLength, biasOverride, tempOverri
 }
 
 // Startup warm-up (1 forward pair) so first live request never pays ORT JIT graph compile penalty.
-await scoreBatchPairs(nliEntry, [['warmup query alpha', 'warmup query beta']], DEFAULT_MAX_LENGTH);
+if (nliEntry) {
+  await scoreBatchPairs(nliEntry, [['warmup query alpha', 'warmup query beta']], DEFAULT_MAX_LENGTH);
+}
 if (ceEntry) {
   await scoreBatchPairs(ceEntry, [['warmup query alpha', 'warmup query beta']], DEFAULT_MAX_LENGTH);
 }
+const primaryEntry = ceEntry ?? nliEntry;
 console.log(
   `[ONNX-Stage2] Ready! mode=${RERANKER_MODE}, max_length=${DEFAULT_MAX_LENGTH}, ` +
     `intraThreads=${ORT_INTRA_THREADS}, maxConcurrency=${ORT_MAX_CONCURRENCY}, ` +
@@ -303,12 +312,17 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({
         ok: true,
         mode: RERANKER_MODE,
-        model: ceEntry ? ceEntry.id : nliEntry.id,
-        nli_model: nliEntry.id,
+        model: primaryEntry.id,
+        nli_model: nliEntry ? nliEntry.id : null,
         ce_model: ceEntry ? ceEntry.id : null,
-        score_type: ceEntry ? 'cascade_nli_plus_ce' : 'nli_only_cascade',
-        platt_bias: ceEntry ? ceEntry.bias : nliEntry.bias,
-        platt_temp: ceEntry ? ceEntry.temp : nliEntry.temp,
+        score_type:
+          nliEntry && ceEntry
+            ? 'cascade_nli_plus_ce'
+            : ceEntry
+              ? 'ce_only_bge_reranker'
+              : 'nli_only_cascade',
+        platt_bias: primaryEntry.bias,
+        platt_temp: primaryEntry.temp,
         max_length: DEFAULT_MAX_LENGTH,
         intra_threads: ORT_INTRA_THREADS,
         max_concurrency: ORT_MAX_CONCURRENCY,
@@ -340,7 +354,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const parsed = JSON.parse(body || '{}');
       const target =
-        parsed.target === 'nli' || !ceEntry ? nliEntry : ceEntry;
+        parsed.target === 'nli' && nliEntry ? nliEntry : ceEntry ?? nliEntry;
       if (typeof parsed.platt_bias === 'number' && Number.isFinite(parsed.platt_bias)) {
         target.bias = parsed.platt_bias;
       }
@@ -426,6 +440,118 @@ const server = http.createServer(async (req, res) => {
         qTexts.push(qText);
         cTexts.push(cText);
         fwdPairs.push([qText, cText]);
+      }
+
+      if (!nliEntry && ceEntry) {
+        // === CE-Only Mode (`BAAI/bge-reranker-v2-m3` direct bidirectional Cross-Encoder) ===
+        const fwdScored = await scoreBatchPairs(
+          ceEntry,
+          fwdPairs,
+          maxLength,
+          biasOverride,
+          tempOverride
+        );
+        stats.stage3_ce_pass += fwdPairs.length;
+
+        const results = new Array(candidates.length);
+        const revIndices = [];
+        const revPairs = [];
+
+        for (let i = 0; i < candidates.length; i++) {
+          const fwd = fwdScored[i];
+          if (bidirectional && fwd.prob < tauEntailFloor) {
+            stats.early_exit_low_entail_fwd += 1;
+            results[i] = {
+              index: i,
+              score: Number(fwd.prob.toFixed(6)),
+              raw_logit: Number(fwd.rawLogit.toFixed(6)),
+              forward_logit: Number(fwd.rawLogit.toFixed(6)),
+              backward_logit: Number(fwd.rawLogit.toFixed(6)),
+              forward_entailment: Number(fwd.prob.toFixed(6)),
+              backward_entailment: Number(fwd.prob.toFixed(6)),
+              max_contradiction: Number((1.0 - fwd.prob).toFixed(6)),
+              nli_entail_min: null,
+              nli_contra_max: null,
+              is_symmetric_relevance: false,
+              early_exit: 'low_entail_fwd',
+              reverse_ran: false,
+              stage3_ce_ran: true,
+            };
+          } else if (bidirectional) {
+            revIndices.push(i);
+            revPairs.push([cTexts[i], qTexts[i]]);
+          } else {
+            results[i] = {
+              index: i,
+              score: Number(fwd.prob.toFixed(6)),
+              raw_logit: Number(fwd.rawLogit.toFixed(6)),
+              forward_logit: Number(fwd.rawLogit.toFixed(6)),
+              backward_logit: Number(fwd.rawLogit.toFixed(6)),
+              forward_entailment: Number(fwd.prob.toFixed(6)),
+              backward_entailment: Number(fwd.prob.toFixed(6)),
+              max_contradiction: Number((1.0 - fwd.prob).toFixed(6)),
+              nli_entail_min: null,
+              nli_contra_max: null,
+              is_symmetric_relevance: false,
+              early_exit: null,
+              reverse_ran: false,
+              stage3_ce_ran: true,
+            };
+          }
+        }
+
+        if (revPairs.length > 0) {
+          stats.reverse_pass += revPairs.length;
+          stats.stage3_ce_pass += revPairs.length;
+          const bwdScored = await scoreBatchPairs(
+            ceEntry,
+            revPairs,
+            maxLength,
+            biasOverride,
+            tempOverride
+          );
+          for (let k = 0; k < revIndices.length; k++) {
+            const idx = revIndices[k];
+            const fwd = fwdScored[idx];
+            const bwd = bwdScored[k];
+            const biScore = Math.min(fwd.prob, bwd.prob);
+            const minLogit = Math.min(fwd.rawLogit, bwd.rawLogit);
+            results[idx] = {
+              index: idx,
+              score: Number(biScore.toFixed(6)),
+              raw_logit: Number(minLogit.toFixed(6)),
+              forward_logit: Number(fwd.rawLogit.toFixed(6)),
+              backward_logit: Number(bwd.rawLogit.toFixed(6)),
+              forward_entailment: Number(fwd.prob.toFixed(6)),
+              backward_entailment: Number(bwd.prob.toFixed(6)),
+              max_contradiction: Number((1.0 - biScore).toFixed(6)),
+              nli_entail_min: null,
+              nli_contra_max: null,
+              is_symmetric_relevance: false,
+              early_exit: null,
+              reverse_ran: true,
+              stage3_ce_ran: true,
+            };
+          }
+        }
+
+        const latencyMs = Number((performance.now() - tStart).toFixed(2));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            mode: RERANKER_MODE,
+            model: ceEntry.id,
+            nli_model: null,
+            score_type: 'ce_only_bge_reranker',
+            platt_bias:
+              typeof biasOverride === 'number' ? biasOverride : ceEntry.bias,
+            platt_temp:
+              typeof tempOverride === 'number' ? tempOverride : ceEntry.temp,
+            latency_ms: latencyMs,
+            results,
+          })
+        );
+        return;
       }
 
       // === STEP 1: Forward NLI ONLY (`mDeBERTa(q_new -> q_cached)`) ===
@@ -582,21 +708,17 @@ const server = http.createServer(async (req, res) => {
       res.end(
         JSON.stringify({
           mode: RERANKER_MODE,
-          model: ceEntry ? ceEntry.id : nliEntry.id,
-          nli_model: nliEntry.id,
+          model: primaryEntry.id,
+          nli_model: nliEntry ? nliEntry.id : null,
           score_type: ceEntry ? 'cascade_nli_plus_ce' : 'nli_only_cascade',
           platt_bias:
             typeof biasOverride === 'number'
               ? biasOverride
-              : ceEntry
-                ? ceEntry.bias
-                : nliEntry.bias,
+              : primaryEntry.bias,
           platt_temp:
             typeof tempOverride === 'number'
               ? tempOverride
-              : ceEntry
-                ? ceEntry.temp
-                : nliEntry.temp,
+              : primaryEntry.temp,
           latency_ms: latencyMs,
           results,
         })
@@ -615,6 +737,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
   console.log(
     `[ONNX-Stage2] Listening on http://127.0.0.1:${PORT}/rerank ` +
-      `(mode=${RERANKER_MODE}, nli=${nliEntry.id}, ce=${ceEntry ? ceEntry.id : 'disabled'})`
+      `(mode=${RERANKER_MODE}, nli=${nliEntry ? nliEntry.id : 'disabled'}, ce=${ceEntry ? ceEntry.id : 'disabled'})`
   );
 });

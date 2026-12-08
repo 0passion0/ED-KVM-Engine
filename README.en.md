@@ -9,7 +9,7 @@
 ![License](https://img.shields.io/badge/License-Proprietary%20%2F%20Closed%20Source-b91c1c)
 ![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Axum%20%2B%20Tokio-0f766e)
 ![Zero Lexicon](https://img.shields.io/badge/Architecture-Zero--Lexicon%20Purified-7c3aed)
-![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript%20%2B%20Tailwind%20v4-2563eb)
+![Headless Backend](https://img.shields.io/badge/Mode-Pure%20Rust%20Backend-2563eb)
 ![Hit Precision](https://img.shields.io/badge/Hit--Only%20Precision-97.58%25%20EN%20%7C%20100.00%25%20ZH-15803d)
 
 </div>
@@ -48,18 +48,13 @@ Conventional semantic caches built on flat vector cosine similarity break down i
 
 ```text
 +======================================================================================+
-|                        Clients / OpenAI SDK / React 19 Console                       |
+|                        Clients / OpenAI SDK / API Consumers                          |
 +==========================================+===========================================+
-                                           | HTTP / SSE (:3000)
-                                           v
-+======================================================================================+
-|                    Port 3000 Thin Gateway Supervisor (server.ts)                     |
-|         Transparent /v1/*, /metrics, /healthz proxy -> Rust (:8080 / :18080)         |
-+==========================================+===========================================+
-                                           |
+                                           | HTTP / SSE (:8080)
                                            v
 +======================================================================================+
 |                    Rust ED-KVM Engine (backend/ Axum + Tokio Core)                   |
+|   Pre-starts/checks BGE-M3 (:18090) & BGE-Reranker-v2-m3 (:18091) -> Strongest Mode  |
 |                                                                                      |
 |  [Stage 0] P0 Protocol Contracts & Zero-Lexicon Safety (guard.rs / latent_probes.rs) |
 |    ├─ Scope Isolation: SHA-256(tenant, user, sys, response_format, tools, choice)    |
@@ -170,8 +165,6 @@ Every stage of ED-KVM is grounded in formal mathematical and systems-engineering
 ├── benchmarks/               # Public dataset runners (pareto, zh_lodo, phase65_ablation, test_agent_deep)
 ├── models/                   # 12 KB binary floating-point Latent Probes (`latent_probes.bin` + metadata)
 ├── scripts/                  # Zero-lexicon static audit (`audit_zero_lexicon.py`) & probe trainer
-├── frontend/                 # API-driven React 19 + TypeScript workspace
-├── server.ts                 # Port 3000 supervisor & streaming proxy -> Rust backend
 ├── LICENSE                   # Proprietary / All Rights Reserved
 ├── README.md                 # Chinese documentation
 ├── README.en.md              # English documentation
@@ -213,18 +206,17 @@ Measured end-to-end on CPU INT8 (`Xenova/bge-m3` q8 + `mDeBERTa-v3-base-xnli-mul
 
 ```bash
 cp .env.example .env
-npm install
-npm run backend:build
-npm run dev
+npm --prefix benchmarks install
+cargo run --release --manifest-path backend/Cargo.toml
 ```
 
-Visit `http://localhost:3000`. Key configuration variables in [`.env.example`](./.env.example) include `OPENAI_*`, `EMBEDDING_*`, `RERANKER_*`, `EDKVM_RERANKER_MAX_LENGTH` (`160`), `EDKVM_STAGE2_EARLY_EXIT_CONTRA` (`0.35`), `EDKVM_STAGE2_EARLY_EXIT_ENTAIL` (`0.40`), `EDKVM_STAGE2_TOP2_MARGIN` (`0.04`), `EDKVM_LATENT_PROBES_PATH` (`./models/latent_probes.bin`), `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M`, `EDKVM_ENABLE_L2_SHARING`, `DATABASE_URL`, `REDIS_URL`, `EDKVM_API_KEYS`, `EDKVM_MAX_CACHE_TEMPERATURE`, and `EDKVM_CACHE_TOOL_CALLS`.
+Backend entrypoint: `http://127.0.0.1:8080` (automatically ensures local `BAAI/bge-m3` on `:18090` and `BAAI/bge-reranker-v2-m3` on `:18091` are running before serving unless overridden with remote URLs, and initializes in strongest mode). Key configuration variables in [`.env.example`](./.env.example) include `OPENAI_*`, `EMBEDDING_*`, `RERANKER_*`, `EDKVM_RERANKER_MAX_LENGTH` (`160`), `EDKVM_STAGE2_EARLY_EXIT_CONTRA` (`0.35`), `EDKVM_STAGE2_EARLY_EXIT_ENTAIL` (`0.40`), `EDKVM_STAGE2_TOP2_MARGIN` (`0.04`), `EDKVM_LATENT_PROBES_PATH` (`./models/latent_probes.bin`), `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M`, `EDKVM_ENABLE_L2_SHARING` (`true`), `DATABASE_URL`, `REDIS_URL`, `EDKVM_API_KEYS`, `EDKVM_MAX_CACHE_TEMPERATURE`, and `EDKVM_CACHE_TOOL_CALLS`.
 
 ---
 
 ## 7. OpenAI-Compatible API, Control Plane & Prometheus Metrics
 
-Point any OpenAI SDK client to `http://localhost:3000/v1` (`/v1/chat/completions`, `/v1/models`, `/healthz`, `/metrics`, `/v1/admin/stats`, `/v1/admin/invalidate`, `/v1/admin/shadow-audit`, `/v1/admin/eval-oracle`, and `/v1/edkvm/*`).
+Point any OpenAI SDK client to `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/models`, `/healthz`, `/metrics`, `/v1/admin/stats`, `/v1/admin/invalidate`, `/v1/admin/shadow-audit`, `/v1/admin/eval-oracle`, and `/v1/edkvm/*`).
 
 Prometheus metrics at `GET /metrics` export `edkvm_requests_total`, `edkvm_cache_hits_total`, `edkvm_hard_veto_total`, `edkvm_crc_rejections_total`, `edkvm_bypass_reason_total`, `edkvm_l2_write_rejected_total`, `edkvm_rerank_duration_seconds_bucket`, `edkvm_stage2_early_exit_total`, `edkvm_stage2_reverse_pass_total`, `edkvm_near_miss_audits_total`, `edkvm_ocrc_lambda_expansions_total`, `edkvm_hit_only_precision`, `edkvm_namespace_*`, `edkvm_knowledge_epoch`, and `edkvm_fail_open_fallbacks_total`.
 
@@ -235,8 +227,6 @@ Prometheus metrics at `GET /metrics` export `edkvm_requests_total`, `edkvm_cache
 ```bash
 python3 scripts/audit_zero_lexicon.py
 cargo fmt --check --manifest-path backend/Cargo.toml
-npm run backend:clippy
-npm test
-npm run lint
-npm run build
+cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path backend/Cargo.toml
 ```

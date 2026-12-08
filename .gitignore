@@ -1,11 +1,5 @@
-# Node / Frontend build artifacts
+# Node build/cache artifacts (local ONNX services in benchmarks/)
 node_modules/
-build/
-dist/
-coverage/
-.vite/
-*.tsbuildinfo
-server.js
 
 # Rust backend build artifacts
 backend/target/

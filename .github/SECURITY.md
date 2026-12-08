@@ -9,11 +9,11 @@
 
 - **联系邮箱 / Contact**: `t44589622@gmail.com`
 - **提交信息建议包含 / Please Include**:
-  1. 受影响模块（`backend/` Rust 引擎、`server.ts` 代理网关或 `frontend/` 工作台）
+  1. 受影响模块（`backend/` Rust 引擎或 `benchmarks/` 本地推理服务）
   2. 复现步骤与最小触发载荷（请脱敏所有 API Key）
   3. 潜在影响范围评估（如路由穿透、保形风险门控绕过、SSE 缓冲泄漏等）
 
 ## 安全工程基线 / Security Baseline
 
-- **密钥隔离**：所有上游 LLM 与本地解码器凭据（`OPENAI_API_KEY`、`GEMINI_API_KEY`、`ANTHROPIC_API_KEY`）仅通过服务端环境变量注入，严禁硬编码或暴露至前端包内。
+- **密钥隔离**：所有上游 LLM 与本地解码器凭据（`OPENAI_API_KEY`、`GEMINI_API_KEY`、`ANTHROPIC_API_KEY`）仅通过服务端环境变量注入，严禁硬编码或明文提交至代码库。
 - **冷启动安全锁**：分布无关在线保形控制强制执行 $n_0 = \lceil 1/\alpha \rceil$ 冷启动全穿透锁，防止未校准阶段发生误命中。

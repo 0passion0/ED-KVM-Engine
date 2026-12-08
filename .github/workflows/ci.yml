@@ -40,27 +40,8 @@ jobs:
       - name: Run unit and integration tests (incl. >=94% benchmark gates)
         run: cargo test --manifest-path backend/Cargo.toml
 
+      - name: Run zero-lexicon static audit
+        run: python3 scripts/audit_zero_lexicon.py
+
       - name: Build release binary
         run: cargo build --release --manifest-path backend/Cargo.toml
-
-  frontend-gateway:
-    name: Frontend SPA & Gateway Check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: TypeScript typecheck
-        run: npm run lint
-
-      - name: Production Vite build
-        run: npm run build

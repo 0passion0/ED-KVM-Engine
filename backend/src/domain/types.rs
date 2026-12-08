@@ -904,13 +904,44 @@ impl Default for EdkvmConfig {
 }
 
 impl EdkvmConfig {
-    /// Production runtime configuration used by `edkvm-server`: loads all env overrides and
-    /// automatically infers `OracleProvider` from configured API keys when `EDKVM_ORACLE_PROVIDER` is unset.
+    /// Production runtime configuration used by `edkvm-server` in strongest mode:
+    /// - Defaults embedding (`BAAI/bge-m3`) and reranker (`BAAI/bge-reranker-v2-m3`) to local
+    ///   endpoints (`http://127.0.0.1:18090/v1` and `http://127.0.0.1:18091`) unless overridden
+    ///   with remote URLs via `EMBEDDING_BASE_URL` / `RERANKER_BASE_URL`.
+    /// - Enables full-capability pipeline features (HybridDenseSymbolic, L2 global sharing,
+    ///   Causal DAG partial hits, Semantic Singleflight, Cost-Aware VoI ROI Gate, Counterfactual
+    ///   Near-Miss OCRC Audit, bidirectional Cross-Encoder verification, WAL persistence).
+    /// - Automatically infers `OracleProvider` from configured API keys when unset.
     pub fn from_env_production() -> Self {
         let mut cfg = Self::default();
         if parse_oracle_provider_env().is_none() {
             cfg.oracle_provider = infer_oracle_provider_from_keys();
         }
+        cfg.embedding_base_url = env_nonempty("EMBEDDING_BASE_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:18090/v1".to_string());
+        cfg.embed_model_id =
+            env_nonempty("EDKVM_EMBED_MODEL_ID").unwrap_or_else(|| "bge-m3-1024".to_string());
+        if env_parse::<usize>("EDKVM_EMBED_VECTOR_DIM").is_none() {
+            cfg.embed_vector_dim = 1024;
+        }
+        cfg.reranker_base_url = env_nonempty("RERANKER_BASE_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:18091".to_string());
+        cfg.reranker_bidirectional = env_bool_opt("EDKVM_RERANKER_BIDIRECTIONAL").or(Some(true));
+        cfg.enable_wal = env_bool("EDKVM_ENABLE_WAL", true);
+        cfg.encoding_mode = EncodingMode::HybridDenseSymbolic;
+        cfg.enable_l2_global_sharing = env_bool("EDKVM_ENABLE_L2_SHARING", true);
+        cfg.enable_dag_partial_hit = env_bool("EDKVM_ENABLE_DAG_PARTIAL_HIT", true);
+        cfg.enable_semantic_singleflight = env_bool("EDKVM_ENABLE_SEMANTIC_SINGLEFLIGHT", true);
+        cfg.enable_cost_aware_roi_gate = env_bool("EDKVM_ENABLE_COST_AWARE_ROI_GATE", true);
+        cfg.enable_counterfactual_near_miss_audit =
+            env_bool("EDKVM_ENABLE_COUNTERFACTUAL_NEAR_MISS_AUDIT", true);
+        cfg.l2_similarity_threshold = env_parse("EDKVM_L2_SIMILARITY_THRESHOLD").unwrap_or(0.78);
+        cfg.reranker_grey_low = env_parse("EDKVM_RERANKER_GREY_LOW").unwrap_or(0.78);
+        cfg.reranker_grey_high = env_parse("EDKVM_RERANKER_GREY_HIGH").unwrap_or(0.96);
+        cfg.reranker_timeout_ms = env_parse("EDKVM_RERANKER_TIMEOUT_MS").unwrap_or(500);
+        cfg.crc_risk_threshold = env_parse("EDKVM_CRC_RISK_THRESHOLD").unwrap_or(0.22);
+        cfg.crc_fast_risk_threshold = env_parse("EDKVM_CRC_FAST_RISK_THRESHOLD").unwrap_or(0.12);
+        cfg.clamp_invariants();
         cfg
     }
     /// Canonical active embedding model identifier used to isolate L1/WAL/pgvector spaces.

@@ -9,7 +9,7 @@
 ![License](https://img.shields.io/badge/License-Proprietary%20%2F%20Closed%20Source-b91c1c)
 ![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Axum%20%2B%20Tokio-0f766e)
 ![Zero Lexicon](https://img.shields.io/badge/Architecture-Zero--Lexicon%20Purified-7c3aed)
-![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript%20%2B%20Tailwind%20v4-2563eb)
+![Headless Backend](https://img.shields.io/badge/Mode-Pure%20Rust%20Backend-2563eb)
 ![Hit Precision](https://img.shields.io/badge/Hit--Only%20Precision-97.58%25%20EN%20%7C%20100.00%25%20ZH-15803d)
 
 </div>
@@ -49,18 +49,13 @@
 
 ```text
 +======================================================================================+
-|                        Clients / OpenAI SDK / React 19 Console                       |
+|                        Clients / OpenAI SDK / API Consumers                          |
 +==========================================+===========================================+
-                                           | HTTP / SSE (:3000)
-                                           v
-+======================================================================================+
-|                    Port 3000 Thin Gateway Supervisor (server.ts)                     |
-|         Transparent /v1/*, /metrics, /healthz proxy -> Rust (:8080 / :18080)         |
-+==========================================+===========================================+
-                                           |
+                                           | HTTP / SSE (:8080)
                                            v
 +======================================================================================+
 |                    Rust ED-KVM Engine (backend/ Axum + Tokio Core)                   |
+|    启动时先行校验/拉起 BGE-M3 (:18090) & BGE-Reranker-v2-m3 (:18091) -> 最强模式服务    |
 |                                                                                      |
 |  [Stage 0] P0 协议契约与零词典安全门控 (guard.rs / latent_probes.rs / epistemic.rs)   |
 |    ├─ 协议分区: SHA-256(tenant, user, sys, response_format, tools, tool_choice)      |
@@ -180,13 +175,11 @@ ED-KVM 的各个阶段均建立在可证明的数学理论与系统工程原语�
 │   └── tests/                # integration_tests (10) / production_gateway_test (4) / redis_streams_sync_test (2)
 ├── benchmarks/               # 公开数据集评测套件与本地 ONNX 微服务
 │   ├── download_datasets.py & download_zh_datasets.py
-│   ├── local_bge_m3_server.mjs & local_onnx_reranker_server.mjs (支持 nli_only / cascade_dual)
+│   ├── local_bge_m3_server.mjs & local_onnx_reranker_server.mjs (默认 ce_only: bge-reranker-v2-m3，支持 nli_only / cascade_dual)
 │   ├── run_pareto_eval.py & run_zh_lodo_eval.py & run_phase65_ablation.py & test_agent_deep.py
 │   └── reports/              # JSON/Markdown 验收报表（pareto_report / zh_lodo_report / phase65_dev_ablation）
 ├── models/                   # 12 KB 二进制浮点 Latent Probes (`latent_probes.bin` + meta)
 ├── scripts/                  # 零词典静态审计 (`audit_zero_lexicon.py`) 与探针训练 (`train_latent_probes.py`)
-├── frontend/                 # 纯 API 驱动的 React 19 + TypeScript 工作台（零引擎数学耦合）
-├── server.ts                 # 端口 3000 轻量网关与 Rust 进程守护（透明代理 /v1/*、/metrics、/healthz）
 ├── LICENSE                   # 专有闭源版权声明（All Rights Reserved）
 ├── README.md                 # 中文首页文档
 ├── README.en.md              # English Documentation
@@ -240,26 +233,32 @@ ED-KVM 的各个阶段均建立在可证明的数学理论与系统工程原语�
 ### 前置依赖
 
 - **Rust Toolchain**: `rustc` / `cargo`（Edition 2021，推荐 1.80+，需安装 `rustfmt` 与 `clippy`）
-- **Node.js**: Node.js `20+`（推荐 `22`）与 `npm`
+- **Node.js**: Node.js `20+`（仅用于运行 `benchmarks/` 下的本地 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3` ONNX 服务；若使用远程模型服务则无需本地运行）
 - **Python 3**（可选）：运行 `benchmarks/` 公开数据集压测与 `scripts/audit_zero_lexicon.py` 审计时需要
 
 ### 安装与启动
 
 ```bash
-# 1. 复制环境变量模板（默认 Mock Oracle 零密钥即可运行）
+# 1. 复制环境变量模板（默认 Mock Oracle + 本地 BAAI/bge-m3 + BAAI/bge-reranker-v2-m3）
 cp .env.example .env
 
-# 2. 安装前端与网关依赖
-npm install
+# 2. 若尚未安装 benchmarks/ 下的 ONNX 运行时依赖，安装一次即可
+npm --prefix benchmarks install
 
-# 3. 编译 Rust 后端 Release 二进制
-npm run backend:build
-
-# 4. 启动端口 3000 统一网关（自动拉起 Rust 后端与 Vite SPA）
-npm run dev
+# 3. 直接编译并启动纯 Rust 后端（默认监听 127.0.0.1:8080）
+#    后端启动时会自动先拉起并等待 BAAI/bge-m3 (:18090) 与 BAAI/bge-reranker-v2-m3 (:18091) 就绪，
+#    若 .env 中已替换为远程 URL，则跳过本地拉起并直接校验远程连通性，随后以最强模式提供服务。
+cargo run --release --manifest-path backend/Cargo.toml
 ```
 
-启动后访问：`http://localhost:3000`
+如需手动先启动两个本地模型服务（例如调试或 `EDKVM_AUTO_START_MODELS=false`），可分别执行：
+
+```bash
+node benchmarks/local_bge_m3_server.mjs
+node benchmarks/local_onnx_reranker_server.mjs
+```
+
+启动后服务入口：`http://127.0.0.1:8080`（纯后端 API 网关；`EMBEDDING_BASE_URL` / `RERANKER_BASE_URL` 可随时替换为远程服务地址）。
 
 ### 关键环境变量（`.env.example`）
 
@@ -268,14 +267,14 @@ npm run dev
 | `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `OPENAI_MODEL` | 上游 OpenAI-Compatible 模型配置 | 空（使用内建评估/Mock Oracle） |
 | `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` | 可选 Gemini / Anthropic 上游适配器密钥 | 空 / 占位符 |
 | `LOCAL_DECODER_BASE_URL` / `LOCAL_DECODER_MODEL` | 本地 Ollama / vLLM 解码器地址 | 空 |
-| `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EDKVM_EMBED_MODEL_ID` | 向量服务（如 `BAAI/bge-m3` `/v1/embeddings/hybrid`）与维度隔离 ID | `BAAI/bge-m3` / `bge-m3-1024` |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EDKVM_EMBED_MODEL_ID` | 默认本地 `BAAI/bge-m3`（可改为远程端点） | `http://127.0.0.1:18090/v1` / `BAAI/bge-m3` / `bge-m3-1024` |
 | `EDKVM_HNSW_STORAGE_FP16` | L2 HNSW 向量 FP16 压缩存储开关 | `true` |
-| `RERANKER_BASE_URL` / `RERANKER_MODEL` | Stage-2 灰区 ONNX 推理服务地址与模型（推荐 `nli_only` 模式 `mDeBERTa`） | 空 / `BAAI/bge-reranker-v2-m3` |
-| `EDKVM_RERANKER_TIMEOUT_MS` / `EDKVM_RERANKER_TOP_K` / `EDKVM_RERANKER_MAX_LENGTH` | 灰区超时 Fail-Open 阈值、Top-K 与最大 pair token 长度 | `150` / `2` / `160` |
-| `EDKVM_STAGE2_EARLY_EXIT_CONTRA` / `EDKVM_STAGE2_EARLY_EXIT_ENTAIL` / `EDKVM_STAGE2_TOP2_MARGIN` | 前向 NLI 早退阈值（高矛盾 / 低蕴含）与边际 Top-2 触发分差 | `0.35` / `0.40` / `0.04` |
+| `RERANKER_BASE_URL` / `RERANKER_MODEL` / `RERANKER_MODE` | 默认本地 `BAAI/bge-reranker-v2-m3`（可改为远程端点） | `http://127.0.0.1:18091` / `BAAI/bge-reranker-v2-m3` / `ce_only` |
+| `EDKVM_RERANKER_TIMEOUT_MS` / `EDKVM_RERANKER_TOP_K` / `EDKVM_RERANKER_MAX_LENGTH` | 灰区超时 Fail-Open 阈值、Top-K 与最大 pair token 长度 | `500` / `2` / `160` |
+| `EDKVM_STAGE2_EARLY_EXIT_CONTRA` / `EDKVM_STAGE2_EARLY_EXIT_ENTAIL` / `EDKVM_STAGE2_TOP2_MARGIN` | 前向早退阈值与边际 Top-2 触发分差 | `0.35` / `0.40` / `0.04` |
 | `EDKVM_LATENT_PROBES_PATH` / `EDKVM_NLI_CONTRA_THRESHOLD` | 12 KB 二进制潜空间探针权重文件与 NLI 矛盾阈值 | `./models/latent_probes.bin` / `0.48` |
 | `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M` / `EDKVM_RERANK_COST_PER_1M` / `EDKVM_ROI_SAFETY_MULTIPLIER` | Cost-Aware VoI 动态门控经济学参数 | `2.50` / `10.00` / `45.0` / `1.5` |
-| `EDKVM_ENABLE_L2_SHARING` | 是否开启跨用户 L2 共享与因果 DAG 部分命中 | `false` |
+| `EDKVM_ENABLE_L2_SHARING` | 是否开启跨用户 L2 共享与因果 DAG 部分命中 | `true` |
 | `DATABASE_URL` / `REDIS_URL` | PostgreSQL（pgvector）持久化与 Redis Streams 跨实例同步 | 空（单机模式） |
 | `EDKVM_API_KEYS` / `EDKVM_RATE_LIMIT_RPS` | 鉴权 API Keys（逗号分隔）与单调用方限流 RPS | 空 / `200` |
 | `EDKVM_MAX_CACHE_TEMPERATURE` / `EDKVM_CACHE_TOOL_CALLS` / `EDKVM_NEAR_MISS_AUDIT_DELTA` | 最大可缓存温度、工具调用缓存开关与反事实近失审计窗口增量 | `0.7` / `false` / `0.35` |
@@ -286,10 +285,10 @@ npm run dev
 
 ### OpenAI 兼容接入
 
-客户端只需将 `base_url` 指向 `http://localhost:3000/v1`，即可无感使用（支持非流式 JSON、流式 SSE `stream: true` 及 `stream_options.include_usage`）：
+客户端只需将 `base_url` 指向 `http://127.0.0.1:8080/v1`，即可无感使用（支持非流式 JSON、流式 SSE `stream: true` 及 `stream_options.include_usage`）：
 
 ```bash
-curl -X POST http://localhost:3000/v1/chat/completions \
+curl -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4o",
@@ -332,21 +331,17 @@ python3 scripts/audit_zero_lexicon.py
 
 # 2. Rust 代码格式化与零警告 Clippy 静态检查
 cargo fmt --check --manifest-path backend/Cargo.toml
-npm run backend:clippy
+cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
 
 # 3. 运行全部 66 项 Rust 单元测试与集成测试
-npm test
-
-# 4. 前端 TypeScript 静态检查与生产构建
-npm run lint
-npm run build
+cargo test --manifest-path backend/Cargo.toml
 ```
 
 ---
 
 ## 9. English Overview
 
-**ED-KVM Manifold Engine** is a **closed-source, model-agnostic, zero-lexicon enterprise KV cache & semantic safety gateway** implemented with a decoupled **Rust (`Axum` + `Tokio`) core backend**, a **React 19 + TypeScript SPA console**, and a **thin Port 3000 streaming proxy supervisor**.
+**ED-KVM Manifold Engine** is a **closed-source, model-agnostic, zero-lexicon, pure-Rust enterprise KV cache & semantic safety gateway** (`Axum` + `Tokio`), defaulting to local `BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3` ONNX services (started & verified prior to serving, or overridable via remote URLs) and running in strongest mode out of the box.
 
 Following **Phase 6 (Zero-Lexicon Purification)** and **Phase 6.5 (Stage-2 CPU Latency Slimming & Single-Model Ablation)**, all hardcoded natural-language wordlists and `jieba-rs` were completely removed (`scripts/audit_zero_lexicon.py`: **0 violations**). By uniting **pure Unicode math/lexer primitives**, **12 KB binary floating-point Latent Probes (`models/latent_probes.bin`)**, **Causal Semantic DAG decomposition**, **FP16 Ring-LSH + HNSW (`bge-m3` dense+sparse)**, **single-model INT8 `mDeBERTa-v3-base-xnli` with Forward NLI Early-Exit Cascade, Top-1 priority + L1/L2 dedup & compact Diff-Window (`max_length=160`)**, **per-namespace Conditional-on-Hit CRC**, and **Detached `SemanticSingleflight` + `WriteAdmissionGuard`**, ED-KVM passes **66/66 Rust tests** and **7/7 `test_agent_deep.py` E2E scenarios**, cutting Stage-2 CPU INT8 P95 latency by **5.1x–5.5x** (`142.05 ms` EN / `124.51 ms` ZH) and Stage-2 RSS by **64.5%** (`971.5 MB`) while achieving **97.58% EN** and **100.00% ZH Hit-Only Precision**.
 
