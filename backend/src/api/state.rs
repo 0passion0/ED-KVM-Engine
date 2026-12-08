@@ -6,7 +6,9 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::adapters::{AtomicJsonCheckpointStore, CompositeOracleAdapter, ReqwestSlmRenderer};
+use crate::adapters::{
+    AtomicJsonCheckpointStore, CompositeOracleAdapter, ReqwestSlmRenderer, SqliteAuditStore,
+};
 use crate::domain::{BenchmarkReport, EdkvmConfig};
 use crate::pipeline::{DeferredEvolutionJob, EdkvmEngine, IntelligenceJudge, SharedKvGateway};
 use crate::ports::{OraclePort, OracleRuntimeConfig};
@@ -22,6 +24,7 @@ const MAX_CONCURRENT_BACKGROUND_AUDITS: usize = 16;
 pub struct AppState {
     pub engine: Arc<RwLock<EdkvmEngine>>,
     pub shared_gateway: Arc<SharedKvGateway>,
+    pub audit_store: Arc<SqliteAuditStore>,
     pub last_benchmark: Arc<RwLock<Option<BenchmarkReport>>>,
     pub oracle: Arc<dyn OraclePort>,
     pub evolution_tx: mpsc::UnboundedSender<DeferredEvolutionJob>,
@@ -42,6 +45,13 @@ impl AppState {
     ) -> (Self, JoinHandle<()>) {
         let slm = Arc::new(ReqwestSlmRenderer::new());
         let store = Arc::new(AtomicJsonCheckpointStore);
+        let audit_store = Arc::new(match SqliteAuditStore::open(&config.sqlite_path) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, "failed to open SQLite audit store; falling back to disabled");
+                SqliteAuditStore::noop()
+            }
+        });
         let shared_gateway = Arc::new(SharedKvGateway::new(
             &config,
             Arc::clone(&oracle),
@@ -65,6 +75,7 @@ impl AppState {
         let state = Self {
             engine,
             shared_gateway,
+            audit_store,
             last_benchmark,
             oracle,
             evolution_tx: tx,

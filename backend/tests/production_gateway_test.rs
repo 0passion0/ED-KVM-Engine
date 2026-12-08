@@ -946,3 +946,129 @@ async fn phase5_detached_singleflight_leader_drop_mid_stream_does_not_kill_follo
     server_handle.abort();
     worker.abort();
 }
+
+#[tokio::test]
+async fn sqlite_audit_persists_all_requests_and_supports_sql_queries() {
+    let dir = std::env::temp_dir().join(format!(
+        "edkvm_pg_sqlite_{}_{}",
+        std::process::id(),
+        edkvm_engine::domain::current_epoch_ms()
+    ));
+    let db_path = dir.join("edkvm_audit.db");
+    let db_path_str = db_path.to_string_lossy().into_owned();
+
+    let cfg = EdkvmConfig {
+        openai_model: "gpt-4o".to_string(),
+        enable_l2_global_sharing: true,
+        enable_dag_partial_hit: true,
+        enable_semantic_singleflight: true,
+        sqlite_path: db_path_str.clone(),
+        ..Default::default()
+    };
+    let (state, worker) = AppState::new(cfg, false);
+    assert!(state.audit_store.is_enabled());
+    let audit_store = std::sync::Arc::clone(&state.audit_store);
+    let app = build_router(state);
+
+    let (reg_status, _, _) = json_post(
+        &app,
+        "/v1/admin/eval-oracle",
+        json!({
+            "clear": true,
+            "entries": [{
+                "question": "Explain how SQLite WAL mode improves concurrency.",
+                "answer": "SQLite WAL mode lets concurrent readers continue without blocking a single writer."
+            }]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::OK);
+
+    // 1. Cold miss (FULL_ORACLE)
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-edkvm-account", "acct-main")
+                .header("x-edkvm-tenant", "tenant-x")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": "Explain how SQLite WAL mode improves concurrency."}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    // 2. Warm L2 hit (LOCAL_DIRECT)
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-edkvm-account", "acct-main")
+                .header("x-edkvm-tenant", "tenant-y")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": "Explain how SQLite WAL mode improves concurrency."}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let r1_bytes = to_bytes(resp1.into_body(), usize::MAX).await.unwrap();
+    let r2_bytes = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let r1_json: Value = serde_json::from_slice(&r1_bytes).unwrap();
+    let r2_json: Value = serde_json::from_slice(&r2_bytes).unwrap();
+    assert_eq!(
+        r2_json["edkvm"]["route"], "LOCAL_DIRECT",
+        "r1={r1_json} r2={r2_json}"
+    );
+
+    // 3. Query via GET /v1/admin/request-logs
+    let logs_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/admin/request-logs?account=acct-main&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logs_resp.status(), StatusCode::OK);
+    let logs_bytes = to_bytes(logs_resp.into_body(), usize::MAX).await.unwrap();
+    let logs_json: Value = serde_json::from_slice(&logs_bytes).unwrap();
+    assert_eq!(logs_json["ok"], true);
+    assert_eq!(logs_json["sqliteEnabled"], true);
+    assert_eq!(logs_json["count"], 2);
+    assert_eq!(logs_json["logs"][0]["route"], "LOCAL_DIRECT");
+    assert_eq!(logs_json["logs"][0]["account"], "acct-main");
+    assert_eq!(logs_json["logs"][0]["realModel"], "gpt-4o");
+    assert!(logs_json["logs"][0]["cachedTokens"].as_u64().unwrap() > 0);
+    assert_eq!(logs_json["logs"][1]["route"], "FULL_ORACLE");
+    assert!(
+        logs_json["logs"][1]["upstreamOutputTokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    drop(audit_store);
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

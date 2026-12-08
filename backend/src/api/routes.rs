@@ -1,6 +1,7 @@
 //! Axum HTTP router implementing the OpenAI-compatible proxy and ED-KVM control plane.
 
 use std::convert::Infallible;
+use std::time::Instant;
 
 use axum::{
     extract::{Query, State},
@@ -15,6 +16,9 @@ use axum::{
 use futures::stream;
 use tower_http::cors::{Any, CorsLayer};
 
+use crate::adapters::{
+    estimate_cost_and_savings_usd, ApiRequestLogRecord, RequestLogQuery, SqliteAuditStore,
+};
 use crate::api::dto::{
     AnalogyRequest, AnalogyResponse, ChatChoice, ChatChunkChoice, ChatChunkDelta,
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatResponseMessage,
@@ -62,6 +66,7 @@ const HEADER_OUTPUT_SAVED: HeaderName = HeaderName::from_static("x-edkvm-output-
 const HEADER_DAG_DECISION: HeaderName = HeaderName::from_static("x-edkvm-dag-decision");
 const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
 const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
+const HEADER_ACCOUNT_REQ: HeaderName = HeaderName::from_static("x-edkvm-account");
 const HEADER_MODE_REQ: HeaderName = HeaderName::from_static("x-edkvm-mode");
 const HEADER_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
@@ -168,6 +173,7 @@ pub fn build_router(state: AppState) -> Router {
             HEADER_API_KEY,
             HEADER_TENANT_REQ,
             HEADER_USER_REQ,
+            HEADER_ACCOUNT_REQ,
             HEADER_MODE_REQ,
         ])
         .expose_headers([
@@ -191,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/admin/stats", get(get_admin_stats))
+        .route("/v1/admin/request-logs", get(get_admin_request_logs))
         .route("/v1/admin/invalidate", post(admin_invalidate))
         .route("/v1/admin/eval-oracle", post(admin_register_eval_oracle))
         .route("/v1/admin/shadow-audit", post(admin_shadow_audit))
@@ -340,6 +347,171 @@ fn build_sse_response(
         .into_response()
 }
 
+struct ChatAuditBase {
+    audit_store: std::sync::Arc<SqliteAuditStore>,
+    request_id: String,
+    created_at_ms: i64,
+    started_at: Instant,
+    stream: bool,
+    requested_model: String,
+    real_model: String,
+    account: String,
+    tenant_id: String,
+    user_id: String,
+    input_price_per_1m: f64,
+    output_price_per_1m: f64,
+}
+
+fn resolve_account_name(
+    headers: &HeaderMap,
+    caller_id: &str,
+    user: Option<&str>,
+    tenant: Option<&str>,
+) -> String {
+    if let Some(acc) = headers
+        .get(&HEADER_ACCOUNT_REQ)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return acc.to_string();
+    }
+    if caller_id.starts_with("key:") {
+        return caller_id.to_string();
+    }
+    if let Some(u) = user.map(str::trim).filter(|s| !s.is_empty()) {
+        return u.to_string();
+    }
+    if let Some(t) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    "default".to_string()
+}
+
+fn record_shared_outcome_audit(
+    base: &ChatAuditBase,
+    outcome: &crate::pipeline::SharedGatewayOutcome,
+    finish_reason: Option<&str>,
+    ttft_ms: f64,
+) {
+    if !base.audit_store.is_enabled() {
+        return;
+    }
+    let (cost_usd, savings_usd) = estimate_cost_and_savings_usd(
+        outcome.upstream_prompt_tokens,
+        outcome.upstream_output_tokens,
+        outcome.tokens_saved_est,
+        outcome.output_tokens_saved_est,
+        base.input_price_per_1m,
+        base.output_price_per_1m,
+    );
+    base.audit_store.record(ApiRequestLogRecord {
+        id: 0,
+        request_id: base.request_id.clone(),
+        created_at_ms: base.created_at_ms,
+        method: "POST".to_string(),
+        endpoint: "/v1/chat/completions".to_string(),
+        protocol: "openai".to_string(),
+        status_code: 200,
+        stream: base.stream,
+        requested_model: base.requested_model.clone(),
+        real_model: base.real_model.clone(),
+        account: base.account.clone(),
+        tenant_id: base.tenant_id.clone(),
+        user_id: base.user_id.clone(),
+        namespace: outcome.namespace.clone(),
+        prompt_tokens: outcome.prompt_tokens_est,
+        completion_tokens: outcome.output_tokens_est,
+        cached_tokens: outcome.tokens_saved_est,
+        output_tokens_saved: outcome.output_tokens_saved_est,
+        upstream_prompt_tokens: outcome.upstream_prompt_tokens,
+        upstream_output_tokens: outcome.upstream_output_tokens,
+        path_b_anchor_tokens: outcome.path_b_anchor_tokens,
+        total_tokens: outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
+        latency_ms: base.started_at.elapsed().as_secs_f64() * 1000.0,
+        ttft_ms,
+        route: route_wire_str(outcome.route).to_string(),
+        cache_tier: outcome.cache_tier.as_str().to_string(),
+        decision_stage: outcome.decision_stage.to_string(),
+        guard_reason: outcome.guard_reason.as_str().to_string(),
+        writeback_skipped: outcome.writeback_skipped,
+        was_partial_hit: outcome.was_partial_hit,
+        was_coalesced: outcome.was_coalesced,
+        was_decontextualized: outcome.was_decontextualized,
+        fail_open_triggered: outcome.fail_open_triggered,
+        roi_gate_bypassed: outcome.roi_gate_bypassed,
+        reranker_triggered: outcome.reranker_triggered,
+        reranker_score: outcome.reranker_score,
+        similarity_score: outcome.similarity_score,
+        risk_score: outcome.risk_score,
+        lambda_t: outcome.lambda_t,
+        dag_node_count: outcome.dag_node_count,
+        dag_cached_nodes: outcome.dag_cached_nodes,
+        dag_miss_nodes: outcome.dag_miss_nodes,
+        dag_decision: outcome.dag_decision.map(str::to_string),
+        finish_reason: finish_reason.map(str::to_string),
+        error_message: None,
+        estimated_cost_usd: cost_usd,
+        estimated_savings_usd: savings_usd,
+    });
+}
+
+fn record_error_audit(base: &ChatAuditBase, status_code: u16, error_message: String) {
+    if !base.audit_store.is_enabled() {
+        return;
+    }
+    let elapsed_ms = base.started_at.elapsed().as_secs_f64() * 1000.0;
+    base.audit_store.record(ApiRequestLogRecord {
+        id: 0,
+        request_id: base.request_id.clone(),
+        created_at_ms: base.created_at_ms,
+        method: "POST".to_string(),
+        endpoint: "/v1/chat/completions".to_string(),
+        protocol: "openai".to_string(),
+        status_code,
+        stream: base.stream,
+        requested_model: base.requested_model.clone(),
+        real_model: base.real_model.clone(),
+        account: base.account.clone(),
+        tenant_id: base.tenant_id.clone(),
+        user_id: base.user_id.clone(),
+        namespace: "error".to_string(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        output_tokens_saved: 0,
+        upstream_prompt_tokens: 0,
+        upstream_output_tokens: 0,
+        path_b_anchor_tokens: 0,
+        total_tokens: 0,
+        latency_ms: elapsed_ms,
+        ttft_ms: elapsed_ms,
+        route: "ERROR".to_string(),
+        cache_tier: "none".to_string(),
+        decision_stage: "error".to_string(),
+        guard_reason: "NONE".to_string(),
+        writeback_skipped: true,
+        was_partial_hit: false,
+        was_coalesced: false,
+        was_decontextualized: false,
+        fail_open_triggered: false,
+        roi_gate_bypassed: false,
+        reranker_triggered: false,
+        reranker_score: None,
+        similarity_score: 0.0,
+        risk_score: 1.0,
+        lambda_t: 0.0,
+        dag_node_count: 0,
+        dag_cached_nodes: 0,
+        dag_miss_nodes: 0,
+        dag_decision: None,
+        finish_reason: Some("error".to_string()),
+        error_message: Some(error_message),
+        estimated_cost_usd: 0.0,
+        estimated_savings_usd: 0.0,
+    });
+}
+
 /// Live SSE response subscribed to a detached `SemanticSingleflight` Leader broadcast channel.
 ///
 /// Dropping this HTTP response mid-stream cleanly drops only this subscriber's `broadcast::Receiver`,
@@ -349,20 +521,32 @@ fn build_live_singleflight_sse_response(
     created: u64,
     model_id: String,
     sub: SharedStreamSubscription,
+    audit_base: ChatAuditBase,
 ) -> Response {
     struct LiveSseState {
         rx: tokio::sync::broadcast::Receiver<SingleflightEvent>,
         pending_tail: VecDeque<Event>,
         done: bool,
+        audit_recorded: bool,
+        first_chunk_ms: Option<f64>,
         completion_id: String,
         created: u64,
         model_id: String,
         include_usage: bool,
         was_coalesced: bool,
+        route: RouteTier,
+        cache_tier: crate::pipeline::CacheTier,
+        namespace: String,
+        guard_reason: BypassReason,
+        risk_score: f64,
+        lambda_t: f64,
+        prompt_tokens_est: usize,
         singleflight: std::sync::Arc<crate::pipeline::SemanticSingleflight>,
+        audit_base: ChatAuditBase,
     }
 
     let mut pending_tail = VecDeque::new();
+    let has_prefill = !sub.prefill_chunks.is_empty();
     for piece in sub.prefill_chunks {
         let chunk = ChatCompletionChunk {
             id: completion_id.clone(),
@@ -382,17 +566,29 @@ fn build_live_singleflight_sse_response(
             pending_tail.push_back(Event::default().data(json));
         }
     }
+    let first_chunk_ms =
+        has_prefill.then(|| audit_base.started_at.elapsed().as_secs_f64() * 1000.0);
 
     let init_state = LiveSseState {
         rx: sub.rx,
         pending_tail,
         done: false,
+        audit_recorded: false,
+        first_chunk_ms,
         completion_id,
         created,
         model_id,
         include_usage: sub.include_usage,
         was_coalesced: sub.was_coalesced,
+        route: sub.route,
+        cache_tier: sub.cache_tier,
+        namespace: sub.namespace,
+        guard_reason: sub.guard_reason,
+        risk_score: sub.risk_score,
+        lambda_t: sub.lambda_t,
+        prompt_tokens_est: sub.prompt_tokens_est,
         singleflight: sub.singleflight,
+        audit_base,
     };
 
     let event_stream = stream::unfold(init_state, |mut st| async move {
@@ -405,6 +601,10 @@ fn build_live_singleflight_sse_response(
             }
             match st.rx.recv().await {
                 Ok(SingleflightEvent::Chunk(piece)) => {
+                    if st.first_chunk_ms.is_none() {
+                        st.first_chunk_ms =
+                            Some(st.audit_base.started_at.elapsed().as_secs_f64() * 1000.0);
+                    }
                     let chunk = ChatCompletionChunk {
                         id: st.completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -429,13 +629,92 @@ fn build_live_singleflight_sse_response(
                         st.singleflight
                             .record_saved_tokens(payload.prompt_tokens + payload.output_tokens);
                     }
-                    let finish_reason = payload.finish_reason.unwrap_or_else(|| {
+                    let finish_reason = payload.finish_reason.clone().unwrap_or_else(|| {
                         if payload.tool_calls.is_some() {
                             "tool_calls".to_string()
                         } else {
                             "stop".to_string()
                         }
                     });
+                    if !st.audit_recorded && st.audit_base.audit_store.is_enabled() {
+                        st.audit_recorded = true;
+                        let latency_ms = st.audit_base.started_at.elapsed().as_secs_f64() * 1000.0;
+                        let ttft_ms = st.first_chunk_ms.unwrap_or(latency_ms);
+                        let (up_in, up_out, cached, out_saved, stage) = if st.was_coalesced {
+                            (
+                                0,
+                                0,
+                                payload.prompt_tokens + payload.output_tokens,
+                                payload.output_tokens,
+                                "singleflight_coalesced",
+                            )
+                        } else {
+                            (
+                                payload.prompt_tokens,
+                                payload.output_tokens,
+                                0,
+                                0,
+                                "singleflight_leader",
+                            )
+                        };
+                        let (cost_usd, savings_usd) = estimate_cost_and_savings_usd(
+                            up_in,
+                            up_out,
+                            cached,
+                            out_saved,
+                            st.audit_base.input_price_per_1m,
+                            st.audit_base.output_price_per_1m,
+                        );
+                        st.audit_base.audit_store.record(ApiRequestLogRecord {
+                            id: 0,
+                            request_id: st.audit_base.request_id.clone(),
+                            created_at_ms: st.audit_base.created_at_ms,
+                            method: "POST".to_string(),
+                            endpoint: "/v1/chat/completions".to_string(),
+                            protocol: "openai".to_string(),
+                            status_code: 200,
+                            stream: true,
+                            requested_model: st.audit_base.requested_model.clone(),
+                            real_model: st.audit_base.real_model.clone(),
+                            account: st.audit_base.account.clone(),
+                            tenant_id: st.audit_base.tenant_id.clone(),
+                            user_id: st.audit_base.user_id.clone(),
+                            namespace: st.namespace.clone(),
+                            prompt_tokens: st.prompt_tokens_est.max(payload.prompt_tokens),
+                            completion_tokens: payload.output_tokens,
+                            cached_tokens: cached,
+                            output_tokens_saved: out_saved,
+                            upstream_prompt_tokens: up_in,
+                            upstream_output_tokens: up_out,
+                            path_b_anchor_tokens: 0,
+                            total_tokens: up_in + up_out,
+                            latency_ms,
+                            ttft_ms,
+                            route: route_wire_str(st.route).to_string(),
+                            cache_tier: st.cache_tier.as_str().to_string(),
+                            decision_stage: stage.to_string(),
+                            guard_reason: st.guard_reason.as_str().to_string(),
+                            writeback_skipped: false,
+                            was_partial_hit: false,
+                            was_coalesced: st.was_coalesced,
+                            was_decontextualized: false,
+                            fail_open_triggered: false,
+                            roi_gate_bypassed: false,
+                            reranker_triggered: false,
+                            reranker_score: None,
+                            similarity_score: 0.0,
+                            risk_score: st.risk_score,
+                            lambda_t: st.lambda_t,
+                            dag_node_count: 0,
+                            dag_cached_nodes: 0,
+                            dag_miss_nodes: 0,
+                            dag_decision: None,
+                            finish_reason: Some(finish_reason.clone()),
+                            error_message: None,
+                            estimated_cost_usd: cost_usd,
+                            estimated_savings_usd: savings_usd,
+                        });
+                    }
                     let stop_chunk = ChatCompletionChunk {
                         id: st.completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -472,6 +751,10 @@ fn build_live_singleflight_sse_response(
                 }
                 Ok(SingleflightEvent::Error(err_msg)) => {
                     st.done = true;
+                    if !st.audit_recorded {
+                        st.audit_recorded = true;
+                        record_error_audit(&st.audit_base, 502, err_msg.clone());
+                    }
                     let err_json = serde_json::json!({
                         "error": {
                             "message": err_msg,
@@ -487,6 +770,14 @@ fn build_live_singleflight_sse_response(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     st.done = true;
+                    if !st.audit_recorded {
+                        st.audit_recorded = true;
+                        record_error_audit(
+                            &st.audit_base,
+                            499,
+                            "singleflight broadcast stream closed".to_string(),
+                        );
+                    }
                     st.pending_tail.push_back(Event::default().data("[DONE]"));
                 }
             }
@@ -503,12 +794,79 @@ async fn chat_completions(
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> EdkvmResult<Response> {
+    let req_start = Instant::now();
+    let req_now_ms = current_epoch_ms();
+    let req_stream = req.stream.unwrap_or(false);
+    let raw_req_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("edkvm-manifold-proxy")
+        .to_string();
+
     // 1. Optional API Key auth & per-caller token-bucket rate limiter.
     let caller_id = match verify_api_key_if_enforced(&state, &headers) {
         Ok(id) => id,
-        Err(resp) => return Ok(resp),
+        Err(resp) => {
+            let err_base = ChatAuditBase {
+                audit_store: std::sync::Arc::clone(&state.audit_store),
+                request_id: format!("chatcmpl-err-{req_now_ms}"),
+                created_at_ms: req_now_ms as i64,
+                started_at: req_start,
+                stream: req_stream,
+                requested_model: raw_req_model.clone(),
+                real_model: raw_req_model,
+                account: resolve_account_name(
+                    &headers,
+                    "anonymous",
+                    req.user.as_deref(),
+                    req.tenant_id.as_deref(),
+                ),
+                tenant_id: req
+                    .tenant_id
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+                user_id: req.user.clone().unwrap_or_else(|| "default".to_string()),
+                input_price_per_1m: 0.0,
+                output_price_per_1m: 0.0,
+            };
+            record_error_audit(
+                &err_base,
+                StatusCode::UNAUTHORIZED.as_u16(),
+                "authentication_error".to_string(),
+            );
+            return Ok(resp);
+        }
     };
     if !state.shared_gateway.rate_limiter.allow(&caller_id) {
+        let err_base = ChatAuditBase {
+            audit_store: std::sync::Arc::clone(&state.audit_store),
+            request_id: format!("chatcmpl-err-{req_now_ms}"),
+            created_at_ms: req_now_ms as i64,
+            started_at: req_start,
+            stream: req_stream,
+            requested_model: raw_req_model.clone(),
+            real_model: raw_req_model,
+            account: resolve_account_name(
+                &headers,
+                &caller_id,
+                req.user.as_deref(),
+                req.tenant_id.as_deref(),
+            ),
+            tenant_id: req
+                .tenant_id
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            user_id: req.user.clone().unwrap_or_else(|| "default".to_string()),
+            input_price_per_1m: 0.0,
+            output_price_per_1m: 0.0,
+        };
+        record_error_audit(
+            &err_base,
+            StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            "rate limit exceeded".to_string(),
+        );
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({
@@ -653,7 +1011,7 @@ async fn chat_completions(
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
     let upstream_context = Some(UpstreamChatContext {
-        model: Some(effective_upstream_model),
+        model: Some(effective_upstream_model.clone()),
         messages: raw_messages,
         tools: req.tools.clone(),
         tool_choice: req.tool_choice.clone(),
@@ -682,6 +1040,10 @@ async fn chat_completions(
         query_text.trim()
     };
 
+    let account_name = resolve_account_name(&headers, &caller_id, user, tenant);
+    let tenant_label = tenant.unwrap_or("default").to_string();
+    let user_label = user.unwrap_or("default").to_string();
+
     // Route through Enterprise SharedKvGateway (L1/L2 + Causal DAG + Semantic Singleflight)
     // whenever L2 global sharing is enabled or caller passes `X-EDKVM-Mode: shared`.
     if cfg_snapshot.enable_l2_global_sharing || header_shared_mode {
@@ -692,9 +1054,23 @@ async fn chat_completions(
         let now_ms = current_epoch_ms();
         let completion_id = format!("chatcmpl-l2-{now_ms}");
         let created = now_ms / 1000;
+        let audit_base = ChatAuditBase {
+            audit_store: std::sync::Arc::clone(&state.audit_store),
+            request_id: completion_id.clone(),
+            created_at_ms: now_ms as i64,
+            started_at: req_start,
+            stream: req_stream,
+            requested_model: raw_req_model.clone(),
+            real_model: effective_upstream_model.clone(),
+            account: account_name.clone(),
+            tenant_id: tenant_label.clone(),
+            user_id: user_label.clone(),
+            input_price_per_1m: eff_cfg.input_price_per_1m,
+            output_price_per_1m: eff_cfg.output_price_per_1m,
+        };
 
-        if req.stream.unwrap_or(false) {
-            match state
+        if req_stream {
+            let plan = match state
                 .shared_gateway
                 .handle_chat_query_stream(
                     effective_query,
@@ -704,8 +1080,15 @@ async fn chat_completions(
                     &eff_cfg,
                     &ref_qa,
                 )
-                .await?
+                .await
             {
+                Ok(p) => p,
+                Err(err) => {
+                    record_error_audit(&audit_base, 502, err.to_string());
+                    return Err(err);
+                }
+            };
+            match plan {
                 SharedStreamPlan::Immediate(outcome) => {
                     let finish_reason = outcome.finish_reason.clone().unwrap_or_else(|| {
                         if outcome.tool_calls.is_some() {
@@ -714,6 +1097,13 @@ async fn chat_completions(
                             "stop".to_string()
                         }
                     });
+                    let ttft_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+                    record_shared_outcome_audit(
+                        &audit_base,
+                        &outcome,
+                        Some(&finish_reason),
+                        ttft_ms,
+                    );
                     let usage_opt = include_usage.then_some(ChatUsage {
                         prompt_tokens: outcome.prompt_tokens_est,
                         completion_tokens: outcome.output_tokens_est.max(4),
@@ -753,8 +1143,13 @@ async fn chat_completions(
                     let guard_reason = sub.guard_reason;
                     let cache_tier = sub.cache_tier;
                     let was_coalesced = sub.was_coalesced;
-                    let mut response =
-                        build_live_singleflight_sse_response(completion_id, created, model_id, sub);
+                    let mut response = build_live_singleflight_sse_response(
+                        completion_id,
+                        created,
+                        model_id,
+                        sub,
+                        audit_base,
+                    );
                     attach_shared_gateway_headers(
                         response.headers_mut(),
                         route,
@@ -775,7 +1170,7 @@ async fn chat_completions(
             }
         }
 
-        let outcome = state
+        let outcome = match state
             .shared_gateway
             .handle_chat_query(
                 effective_query,
@@ -784,15 +1179,24 @@ async fn chat_completions(
                 &eff_cfg,
                 &ref_qa,
             )
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                record_error_audit(&audit_base, 502, err.to_string());
+                return Err(err);
+            }
+        };
 
-        let finish_reason = outcome.finish_reason.unwrap_or_else(|| {
+        let finish_reason = outcome.finish_reason.clone().unwrap_or_else(|| {
             if outcome.tool_calls.is_some() {
                 "tool_calls".to_string()
             } else {
                 "stop".to_string()
             }
         });
+        let ttft_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+        record_shared_outcome_audit(&audit_base, &outcome, Some(&finish_reason), ttft_ms);
         let payload = ChatCompletionResponse {
             id: completion_id,
             object: "chat.completion",
@@ -857,7 +1261,7 @@ async fn chat_completions(
         return Ok(response);
     }
 
-    let (trace, deferred) = process_query_decoupled(
+    let (trace, deferred) = match process_query_decoupled(
         &state.engine,
         effective_query,
         ProcessQueryOptions {
@@ -867,19 +1271,104 @@ async fn chat_completions(
             ..Default::default()
         },
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let err_base = ChatAuditBase {
+                audit_store: std::sync::Arc::clone(&state.audit_store),
+                request_id: format!("chatcmpl-err-{req_now_ms}"),
+                created_at_ms: req_now_ms as i64,
+                started_at: req_start,
+                stream: req_stream,
+                requested_model: raw_req_model.clone(),
+                real_model: effective_upstream_model,
+                account: account_name,
+                tenant_id: tenant_label,
+                user_id: user_label,
+                input_price_per_1m: cfg_snapshot.input_price_per_1m,
+                output_price_per_1m: cfg_snapshot.output_price_per_1m,
+            };
+            record_error_audit(&err_base, 502, err.to_string());
+            return Err(err);
+        }
+    };
     state.dispatch_evolution(deferred);
 
     let completion_id = format!("chatcmpl-{}", trace.trace_id);
     let created = trace.timestamp / 1000;
     let completion_tokens = crate::adapters::estimate_tokens(&trace.response_text);
+    let finish_reason = if trace.tool_calls.is_some() {
+        "tool_calls".to_string()
+    } else {
+        "stop".to_string()
+    };
+    if state.audit_store.is_enabled() {
+        let elapsed_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+        let is_hit = matches!(trace.route, RouteTier::LocalDirect);
+        let up_in = if is_hit { 0 } else { trace.tokens_prompt_est };
+        let up_out = if is_hit { 0 } else { completion_tokens };
+        let out_saved = if is_hit { completion_tokens } else { 0 };
+        let (cost_usd, savings_usd) = estimate_cost_and_savings_usd(
+            up_in,
+            up_out,
+            trace.tokens_saved_est,
+            out_saved,
+            cfg_snapshot.input_price_per_1m,
+            cfg_snapshot.output_price_per_1m,
+        );
+        state.audit_store.record(ApiRequestLogRecord {
+            id: 0,
+            request_id: completion_id.clone(),
+            created_at_ms: trace.timestamp as i64,
+            method: "POST".to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            protocol: "openai".to_string(),
+            status_code: 200,
+            stream: req_stream,
+            requested_model: raw_req_model,
+            real_model: effective_upstream_model,
+            account: account_name,
+            tenant_id: tenant_label,
+            user_id: user_label,
+            namespace: trace.namespace.clone(),
+            prompt_tokens: trace.tokens_prompt_est,
+            completion_tokens,
+            cached_tokens: trace.tokens_saved_est,
+            output_tokens_saved: out_saved,
+            upstream_prompt_tokens: up_in,
+            upstream_output_tokens: up_out,
+            path_b_anchor_tokens: 0,
+            total_tokens: trace.tokens_oracle_used,
+            latency_ms: elapsed_ms,
+            ttft_ms: elapsed_ms,
+            route: route_wire_str(trace.route).to_string(),
+            cache_tier: "l1_private".to_string(),
+            decision_stage: "legacy_engine".to_string(),
+            guard_reason: trace.guard_reason.as_str().to_string(),
+            writeback_skipped: trace.writeback_skipped,
+            was_partial_hit: false,
+            was_coalesced: false,
+            was_decontextualized: false,
+            fail_open_triggered: false,
+            roi_gate_bypassed: false,
+            reranker_triggered: false,
+            reranker_score: None,
+            similarity_score: 0.0,
+            risk_score: trace.risk_score,
+            lambda_t: trace.lambda_at_decision,
+            dag_node_count: 1,
+            dag_cached_nodes: usize::from(is_hit),
+            dag_miss_nodes: usize::from(!is_hit),
+            dag_decision: None,
+            finish_reason: Some(finish_reason.clone()),
+            error_message: None,
+            estimated_cost_usd: cost_usd,
+            estimated_savings_usd: savings_usd,
+        });
+    }
 
-    if req.stream.unwrap_or(false) {
-        let finish_reason = if trace.tool_calls.is_some() {
-            "tool_calls"
-        } else {
-            "stop"
-        };
+    if req_stream {
         let usage_opt = include_usage.then_some(ChatUsage {
             prompt_tokens: trace.tokens_prompt_est,
             completion_tokens: completion_tokens.max(4),
@@ -890,7 +1379,7 @@ async fn chat_completions(
             created,
             model_id,
             &trace.response_text,
-            finish_reason,
+            &finish_reason,
             usage_opt,
         );
         attach_edkvm_headers(
@@ -906,11 +1395,6 @@ async fn chat_completions(
         return Ok(response);
     }
 
-    let finish_reason = if trace.tool_calls.is_some() {
-        "tool_calls".to_string()
-    } else {
-        "stop".to_string()
-    };
     let payload = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",
@@ -987,6 +1471,37 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
 
 async fn get_admin_stats(State(state): State<AppState>) -> Json<AdminStatsSnapshot> {
     Json(state.shared_gateway.admin_stats())
+}
+
+async fn get_admin_request_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RequestLogQuery>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    match state.audit_store.query_logs(&query) {
+        Ok(logs) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "sqliteEnabled": state.audit_store.is_enabled(),
+                "dbPath": state.audit_store.db_path(),
+                "count": logs.len(),
+                "logs": logs,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn admin_invalidate(

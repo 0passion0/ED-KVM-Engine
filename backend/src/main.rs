@@ -370,6 +370,7 @@ async fn async_main() {
         embedding_base_url = %config.embedding_base_url,
         reranker_model = %config.reranker_model,
         reranker_base_url = %config.reranker_base_url,
+        sqlite_path = %config.sqlite_path,
         "initializing ED-KVM Rust backend (strongest mode)"
     );
     let (state, _worker) = AppState::new(config, true);

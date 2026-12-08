@@ -533,6 +533,8 @@ pub struct EdkvmConfig {
     pub postgres_url: String,
     #[serde(default)]
     pub redis_url: String,
+    #[serde(default)]
+    pub sqlite_path: String,
     #[serde(default = "default_rate_limit_rps")]
     pub rate_limit_rps: u32,
     #[serde(default)]
@@ -833,6 +835,7 @@ impl Default for EdkvmConfig {
                 .unwrap_or_else(default_l2_similarity_threshold),
             postgres_url: std::env::var("DATABASE_URL").unwrap_or_default(),
             redis_url: std::env::var("REDIS_URL").unwrap_or_default(),
+            sqlite_path: std::env::var("EDKVM_SQLITE_PATH").unwrap_or_default(),
             rate_limit_rps: env_parse("EDKVM_RATE_LIMIT_RPS")
                 .unwrap_or_else(default_rate_limit_rps),
             reranker_base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
@@ -941,6 +944,12 @@ impl EdkvmConfig {
         cfg.reranker_timeout_ms = env_parse("EDKVM_RERANKER_TIMEOUT_MS").unwrap_or(500);
         cfg.crc_risk_threshold = env_parse("EDKVM_CRC_RISK_THRESHOLD").unwrap_or(0.22);
         cfg.crc_fast_risk_threshold = env_parse("EDKVM_CRC_FAST_RISK_THRESHOLD").unwrap_or(0.12);
+        cfg.sqlite_path = env_nonempty("EDKVM_SQLITE_PATH").unwrap_or_else(|| {
+            format!(
+                "{}/edkvm_audit.db",
+                cfg.data_dir.trim_end_matches(['/', '\\'])
+            )
+        });
         cfg.clamp_invariants();
         cfg
     }

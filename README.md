@@ -275,6 +275,7 @@ node benchmarks/local_onnx_reranker_server.mjs
 | `EDKVM_LATENT_PROBES_PATH` / `EDKVM_NLI_CONTRA_THRESHOLD` | 12 KB 二进制潜空间探针权重文件与 NLI 矛盾阈值 | `./models/latent_probes.bin` / `0.48` |
 | `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M` / `EDKVM_RERANK_COST_PER_1M` / `EDKVM_ROI_SAFETY_MULTIPLIER` | Cost-Aware VoI 动态门控经济学参数 | `2.50` / `10.00` / `45.0` / `1.5` |
 | `EDKVM_ENABLE_L2_SHARING` | 是否开启跨用户 L2 共享与因果 DAG 部分命中 | `true` |
+| `EDKVM_SQLITE_PATH` | SQLite 原始请求与遥测审计库路径（`api_request_logs` 表，WAL 模式） | `./data/edkvm/edkvm_audit.db` |
 | `DATABASE_URL` / `REDIS_URL` | PostgreSQL（pgvector）持久化与 Redis Streams 跨实例同步 | 空（单机模式） |
 | `EDKVM_API_KEYS` / `EDKVM_RATE_LIMIT_RPS` | 鉴权 API Keys（逗号分隔）与单调用方限流 RPS | 空 / `200` |
 | `EDKVM_MAX_CACHE_TEMPERATURE` / `EDKVM_CACHE_TOOL_CALLS` / `EDKVM_NEAR_MISS_AUDIT_DELTA` | 最大可缓存温度、工具调用缓存开关与反事实近失审计窗口增量 | `0.7` / `false` / `0.35` |
@@ -308,6 +309,7 @@ curl -X POST http://127.0.0.1:8080/v1/chat/completions \
 | `GET /v1/models` | 列出网关模型描述 |
 | `POST /v1/chat/completions` | OpenAI 兼容对话推理与流式 SSE 代理 |
 | `GET /v1/admin/stats` | 实时聚合统计（命中分层、Conditional-CRC 状态、Stage-2 分位延迟与早退率、VoI Gate、Bypass 与拒写明细） |
+| `GET /v1/admin/request-logs` | 查询 SQLite（`api_request_logs`）持久化的逐条 API 请求明细与全量遥测参数 |
 | `POST /v1/admin/invalidate` | 推进全局/命名空间 `knowledge_epoch` 实现 O(1) 缓存失效并通过 Redis Streams 广播 |
 | `POST /v1/admin/shadow-audit` | 写入影子审计或在线校准损失反馈（更新对应命名空间 OCRC 与 E-Process） |
 | `POST /v1/admin/eval-oracle` | 注册离线评估或压测 Reference Oracle |

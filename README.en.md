@@ -216,7 +216,7 @@ Backend entrypoint: `http://127.0.0.1:8080` (automatically ensures local `BAAI/b
 
 ## 7. OpenAI-Compatible API, Control Plane & Prometheus Metrics
 
-Point any OpenAI SDK client to `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/models`, `/healthz`, `/metrics`, `/v1/admin/stats`, `/v1/admin/invalidate`, `/v1/admin/shadow-audit`, `/v1/admin/eval-oracle`, and `/v1/edkvm/*`).
+Point any OpenAI SDK client to `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/models`, `/healthz`, `/metrics`, `/v1/admin/stats`, `/v1/admin/request-logs`, `/v1/admin/invalidate`, `/v1/admin/shadow-audit`, `/v1/admin/eval-oracle`, and `/v1/edkvm/*`). Raw per-request API logs and ED-KVM telemetry are persisted to SQLite (`EDKVM_SQLITE_PATH`, default `./data/edkvm/edkvm_audit.db`, table `api_request_logs`).
 
 Prometheus metrics at `GET /metrics` export `edkvm_requests_total`, `edkvm_cache_hits_total`, `edkvm_hard_veto_total`, `edkvm_crc_rejections_total`, `edkvm_bypass_reason_total`, `edkvm_l2_write_rejected_total`, `edkvm_rerank_duration_seconds_bucket`, `edkvm_stage2_early_exit_total`, `edkvm_stage2_reverse_pass_total`, `edkvm_near_miss_audits_total`, `edkvm_ocrc_lambda_expansions_total`, `edkvm_hit_only_precision`, `edkvm_namespace_*`, `edkvm_knowledge_epoch`, and `edkvm_fail_open_fallbacks_total`.
 

@@ -13,8 +13,17 @@ backend/target/
 *.key
 *.crt
 
-# Runtime checkpoints, local data & test outputs
+# Runtime checkpoints, local data, SQLite databases & test outputs
 data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 .aistudio/
 .playwright-cli/
 *.log
