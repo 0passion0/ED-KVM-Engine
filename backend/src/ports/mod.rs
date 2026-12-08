@@ -20,6 +20,7 @@ pub struct OracleResult {
     pub finish_reason: Option<String>,
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
+    pub upstream_cached_tokens: usize,
 }
 
 /// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle passthrough.
@@ -72,6 +73,24 @@ pub trait OraclePort: Send + Sync {
         reference_qa: &BTreeMap<String, String>,
     ) -> EdkvmResult<OracleResult> {
         self.call(query_text, config, reference_qa).await
+    }
+
+    /// Stream incremental text chunks while returning the complete terminal `OracleResult`.
+    async fn call_with_context_stream(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        config: &OracleRuntimeConfig,
+        reference_qa: &BTreeMap<String, String>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> EdkvmResult<OracleResult> {
+        let res = self
+            .call_with_context(query_text, chat_ctx, config, reference_qa)
+            .await?;
+        if !res.text.is_empty() {
+            let _ = chunk_tx.send(res.text.clone());
+        }
+        Ok(res)
     }
 
     /// Deterministically resolve query logic offline without external network calls.

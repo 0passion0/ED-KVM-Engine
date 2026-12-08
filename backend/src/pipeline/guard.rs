@@ -238,6 +238,134 @@ pub fn canonical_json_string(value: &serde_json::Value) -> String {
     }
 }
 
+/// Recursively canonicalize JSON objects with sorted keys for deterministic upstream prefix KV caching.
+pub fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(canonicalize_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json_value(&map[k]));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Rebind cached `tool_calls` with fresh unique `id`s per replay so multi-turn Agent loops never collide.
+pub fn rebind_fresh_tool_call_ids(
+    tool_calls: &[serde_json::Value],
+    nonce: u64,
+) -> Vec<serde_json::Value> {
+    tool_calls
+        .iter()
+        .enumerate()
+        .map(|(idx, tc)| {
+            let mut cloned = tc.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.insert(
+                    "id".to_string(),
+                    serde_json::Value::String(format!("call_edkvm_{nonce}_{idx}")),
+                );
+                if !obj.contains_key("type") {
+                    obj.insert(
+                        "type".to_string(),
+                        serde_json::Value::String("function".to_string()),
+                    );
+                }
+            }
+            cloned
+        })
+        .collect()
+}
+
+/// Compute an exact canonical trajectory key over system prompt, tool definitions, and message history,
+/// stripping ephemeral `id` / `tool_call_id` tokens so identical tool observation loops share cache hits.
+pub fn compute_canonical_trajectory_key(
+    messages: &[serde_json::Value],
+    tools_fp: Option<&str>,
+    sys_fp: &str,
+) -> String {
+    let normalized_msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|msg| {
+            let role = msg
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let name = msg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let content = msg
+                .get("content")
+                .map(canonicalize_json_value)
+                .unwrap_or(serde_json::Value::Null);
+            let tool_calls = msg
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let norm_tcs: Vec<serde_json::Value> = arr
+                        .iter()
+                        .map(|tc| {
+                            let typ = tc
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("function");
+                            let func = tc.get("function");
+                            let fname = func
+                                .and_then(|f| f.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let args_val = func
+                                .and_then(|f| f.get("arguments"))
+                                .map(|a| {
+                                    if let Some(s) = a.as_str() {
+                                        serde_json::from_str::<serde_json::Value>(s)
+                                            .map(|parsed| canonicalize_json_value(&parsed))
+                                            .unwrap_or_else(|_| {
+                                                serde_json::Value::String(s.trim().to_string())
+                                            })
+                                    } else {
+                                        canonicalize_json_value(a)
+                                    }
+                                })
+                                .unwrap_or(serde_json::Value::Null);
+                            serde_json::json!({
+                                "type": typ,
+                                "name": fname,
+                                "arguments": args_val
+                            })
+                        })
+                        .collect();
+                    serde_json::Value::Array(norm_tcs)
+                })
+                .unwrap_or(serde_json::Value::Null);
+            serde_json::json!({
+                "role": role,
+                "name": name,
+                "content": content,
+                "tool_calls": tool_calls
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "sys": sys_fp,
+        "tools": tools_fp.unwrap_or("none"),
+        "messages": normalized_msgs
+    });
+    let canon = canonical_json_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+    format!("traj_{}", &digest[..32])
+}
+
 /// Pure-Rust FIPS 180-4 SHA-256 hex digest for cryptographic protocol-contract partitioning.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -463,13 +591,16 @@ impl WriteAdmissionGuard {
             }
         }
         let trimmed = response_text.trim();
-        if trimmed.is_empty() {
-            return WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::EmptyOrWhitespace);
+        let allow_empty_for_tools = has_tool_calls && config.cache_tool_calls;
+        if !allow_empty_for_tools {
+            if trimmed.is_empty() {
+                return WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::EmptyOrWhitespace);
+            }
+            if trimmed.chars().count() < 2 {
+                return WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::TooShort);
+            }
         }
-        if trimmed.chars().count() < 2 {
-            return WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::TooShort);
-        }
-        if latent_probe_refusal {
+        if latent_probe_refusal && !trimmed.is_empty() {
             return WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::RefusalOrErrorTemplate);
         }
         if expects_json && serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
@@ -640,6 +771,15 @@ pub struct SoftRiskVector {
     pub nli_min_entailment: Option<f64>,
     /// True when any high-salience subword differs (strips Fast-Path -> forces NLI).
     pub has_salient_perturbation: bool,
+    /// Fraction of query A's salient sparse weight absent from query B in `[0, 1]`.
+    #[serde(default)]
+    pub uncovered_mass_a: f64,
+    /// Fraction of query B's salient sparse weight absent from query A in `[0, 1]`.
+    #[serde(default)]
+    pub uncovered_mass_b: f64,
+    /// True when Stage 2 score comes from a symmetric relevance reranker without NLI.
+    #[serde(default)]
+    pub is_symmetric_relevance_ce: bool,
 }
 
 impl SoftRiskVector {
@@ -697,10 +837,11 @@ impl SoftRiskVector {
         forward_entailment: f64,
         backward_entailment: f64,
         max_contradiction: f64,
-        _is_symmetric_relevance: bool,
+        is_symmetric_relevance: bool,
     ) -> f64 {
         let bi = forward_entailment.min(backward_entailment).clamp(0.0, 1.0);
         self.cross_encoder_risk = Some((1.0 - bi).clamp(0.0, 1.0));
+        self.is_symmetric_relevance_ce = is_symmetric_relevance;
         if self.nli_max_contradiction.is_none() {
             self.nli_max_contradiction = Some(max_contradiction.clamp(0.0, 1.0));
         }
@@ -803,6 +944,19 @@ impl SoftRiskVector {
                         r += 0.38 * non_entail;
                     }
                 }
+                if self.nli_min_entailment.is_none() {
+                    let containment_asym = (self.uncovered_mass_a - self.uncovered_mass_b).max(0.0);
+                    let novel_info_risk = if self.uncovered_mass_a >= 0.45
+                        && self.cosine_distance >= 0.10
+                    {
+                        (0.65 * self.uncovered_mass_a + 1.10 * self.cosine_distance).clamp(0.0, 1.0)
+                    } else if containment_asym >= 0.35 && self.cosine_distance >= 0.11 {
+                        (0.60 * containment_asym + 1.05 * self.cosine_distance).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    r = r.max(novel_info_risk);
+                }
                 if self.numeric_order_risk > 0.0 {
                     r = r.max(0.65);
                 }
@@ -845,6 +999,9 @@ pub fn compute_soft_risk_vector(
         nli_max_contradiction: None,
         nli_min_entailment: None,
         has_salient_perturbation: diff.has_salient_perturbation,
+        uncovered_mass_a: diff.uncovered_mass_a,
+        uncovered_mass_b: diff.uncovered_mass_b,
+        is_symmetric_relevance_ce: false,
     }
 }
 
@@ -968,5 +1125,115 @@ mod tests {
             ),
             WriteAdmissionVerdict::Rejected(L2WriteRejectionReason::ContainsPii)
         );
+    }
+
+    #[test]
+    fn asymmetric_superset_containment_blocks_relevance_ce_false_hit() {
+        let weights = RiskFusionWeights::default();
+
+        let mut compound = SoftRiskVector {
+            cosine_distance: 0.1978,
+            sparse_salient_diff: 0.552,
+            uncovered_mass_a: 0.57,
+            uncovered_mass_b: 0.0,
+            ..Default::default()
+        };
+        compound.apply_cross_encoder_score(0.9989, 0.9963, 0.0037, true);
+        let compound_risk = compound.fused_risk(&weights);
+        assert!(
+            compound_risk > 0.50,
+            "compound superset query should be rejected (got risk={compound_risk})"
+        );
+
+        let mut paraphrase = SoftRiskVector {
+            cosine_distance: 0.047,
+            sparse_salient_diff: 0.434,
+            uncovered_mass_a: 0.30,
+            uncovered_mass_b: 0.27,
+            ..Default::default()
+        };
+        paraphrase.apply_cross_encoder_score(0.9996, 0.9996, 0.0004, true);
+        let paraphrase_risk = paraphrase.fused_risk(&weights);
+        assert!(
+            paraphrase_risk < 0.22,
+            "true paraphrase should remain hit (got risk={paraphrase_risk})"
+        );
+
+        let mut polite_paraphrase = SoftRiskVector {
+            cosine_distance: 0.083,
+            sparse_salient_diff: 0.389,
+            uncovered_mass_a: 0.41,
+            uncovered_mass_b: 0.0,
+            ..Default::default()
+        };
+        polite_paraphrase.apply_cross_encoder_score(0.9995, 0.9995, 0.0005, true);
+        let polite_risk = polite_paraphrase.fused_risk(&weights);
+        assert!(
+            polite_risk < 0.22,
+            "polite paraphrase should remain hit (got risk={polite_risk})"
+        );
+    }
+
+    #[test]
+    fn trajectory_key_tool_id_rebind_and_canonical_json_work() {
+        let msgs_a = vec![
+            serde_json::json!({ "role": "user", "content": "check weather" }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_ephemeral_111",
+                    "type": "function",
+                    "function": { "name": "weather", "arguments": "{\"city\":\"Shanghai\",\"unit\":\"C\"}" }
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_ephemeral_111",
+                "content": "22C sunny"
+            }),
+        ];
+        let msgs_b = vec![
+            serde_json::json!({ "role": "user", "content": "check weather" }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_ephemeral_999",
+                    "type": "function",
+                    "function": { "name": "weather", "arguments": "{\"unit\": \"C\", \"city\": \"Shanghai\"}" }
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_ephemeral_999",
+                "content": "22C sunny"
+            }),
+        ];
+        let mut msgs_diff = msgs_b.clone();
+        msgs_diff[2] = serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "call_ephemeral_999",
+            "content": "14C heavy rain"
+        });
+
+        let ka = compute_canonical_trajectory_key(&msgs_a, Some("tools_abc"), "sys_1");
+        let kb = compute_canonical_trajectory_key(&msgs_b, Some("tools_abc"), "sys_1");
+        let kc = compute_canonical_trajectory_key(&msgs_diff, Some("tools_abc"), "sys_1");
+        assert_eq!(
+            ka, kb,
+            "ephemeral tool call IDs and JSON whitespace must not alter key"
+        );
+        assert_ne!(
+            ka, kc,
+            "changed tool observation must produce distinct trajectory key"
+        );
+
+        let rebound = rebind_fresh_tool_call_ids(
+            &[serde_json::json!({"id": "call_old", "function": {"name": "f", "arguments": "{}"}})],
+            4242,
+        );
+        assert_eq!(rebound[0]["id"], "call_edkvm_4242_0");
+        assert_eq!(rebound[0]["type"], "function");
     }
 }

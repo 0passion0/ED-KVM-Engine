@@ -32,8 +32,9 @@ pub use epistemic::{
 };
 pub use fusion::{DualTrackFusionEngine, FusedAnswer};
 pub use guard::{
-    canonical_json_string, compute_soft_risk_vector, evaluate_hard_vetoes,
-    extract_symbolic_fingerprint, sha256_hex, verify_symbolic_equivalence, HardVetoReason,
+    canonical_json_string, canonicalize_json_value, compute_canonical_trajectory_key,
+    compute_soft_risk_vector, evaluate_hard_vetoes, extract_symbolic_fingerprint,
+    rebind_fresh_tool_call_ids, sha256_hex, verify_symbolic_equivalence, HardVetoReason,
     L2WriteRejectionReason, RequestScope, RiskFusionWeights, SecurityGuard, SoftRiskVector,
     SymbolicFingerprint, SymbolicGuardVerdict, WriteAdmissionGuard, WriteAdmissionVerdict,
 };

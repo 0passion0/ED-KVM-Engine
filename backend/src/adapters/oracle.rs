@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::domain::{
     DomainShardId, EdkvmError, EdkvmResult, NumericComparator, OracleProvider, SlotValue,
 };
+use crate::pipeline::guard::canonicalize_json_value;
 use crate::pipeline::parser::{ParsedSemantics, QueryParser};
 use crate::ports::{
     OraclePort, OracleResult, OracleRuntimeConfig, SlmRendererPort, UpstreamChatContext,
@@ -144,6 +145,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
                 };
             }
 
@@ -169,6 +171,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
                 };
             }
 
@@ -213,6 +216,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -237,6 +241,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -280,6 +285,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -318,6 +324,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
@@ -352,6 +359,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -377,6 +385,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -410,6 +419,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -436,6 +446,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
                 };
             }
             slots.insert("decision".into(), Self::slot_str("REQUIRE_VP_CFO_APPROVAL"));
@@ -460,6 +471,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -485,6 +497,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -512,6 +525,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
@@ -537,6 +551,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -578,6 +593,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
                 };
             }
 
@@ -602,6 +618,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -665,6 +682,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -696,6 +714,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
@@ -741,6 +760,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
                 };
             }
 
@@ -761,6 +781,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -803,6 +824,7 @@ impl CompositeOracleAdapter {
                     finish_reason: Some("stop".to_string()),
                     prompt_tokens: None,
                     completion_tokens: None,
+                    upstream_cached_tokens: 0,
                 };
             }
 
@@ -843,6 +865,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -869,6 +892,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
             };
         }
 
@@ -888,6 +912,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
@@ -923,6 +948,7 @@ impl CompositeOracleAdapter {
                     finish_reason: Some("stop".to_string()),
                     prompt_tokens: None,
                     completion_tokens: None,
+                    upstream_cached_tokens: 0,
                 };
             }
         }
@@ -965,6 +991,7 @@ impl CompositeOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
@@ -1144,12 +1171,12 @@ impl CompositeOracleAdapter {
         Ok((text, pt, ct, total))
     }
 
-    async fn call_openai(
-        &self,
+    fn prepare_openai_request(
         query_text: &str,
         chat_ctx: Option<&UpstreamChatContext>,
         config: &OracleRuntimeConfig,
-    ) -> EdkvmResult<OpenAiUpstreamReply> {
+        force_stream: bool,
+    ) -> EdkvmResult<(String, String, serde_json::Value)> {
         let api_key = std::env::var("OPENAI_API_KEY")
             .ok()
             .map(|v| v.trim().to_string())
@@ -1160,7 +1187,7 @@ impl CompositeOracleAdapter {
         } else {
             std::env::var("OPENAI_BASE_URL").unwrap_or_default()
         };
-        let base = base_raw.trim().trim_end_matches('/');
+        let base = base_raw.trim().trim_end_matches('/').to_string();
         if base.is_empty() {
             return Err(EdkvmError::OracleFailure("OPENAI_BASE_URL is empty".into()));
         }
@@ -1212,13 +1239,15 @@ impl CompositeOracleAdapter {
                 body["reasoning_effort"] = json!(re);
             }
             if let Some(tools) = &ctx.tools {
-                body["tools"] = json!(tools);
+                let canon_tools: Vec<serde_json::Value> =
+                    tools.iter().map(canonicalize_json_value).collect();
+                body["tools"] = json!(canon_tools);
             }
             if let Some(tool_choice) = &ctx.tool_choice {
-                body["tool_choice"] = tool_choice.clone();
+                body["tool_choice"] = canonicalize_json_value(tool_choice);
             }
             if let Some(response_format) = &ctx.response_format {
-                body["response_format"] = response_format.clone();
+                body["response_format"] = canonicalize_json_value(response_format);
             }
             if let Some(n) = ctx.n {
                 body["n"] = json!(n);
@@ -1230,28 +1259,114 @@ impl CompositeOracleAdapter {
                 body["user"] = json!(user);
             }
         }
-        #[derive(Deserialize)]
-        struct OaiChoiceMsg {
-            content: Option<String>,
-            tool_calls: Option<Vec<serde_json::Value>>,
-            function_call: Option<serde_json::Value>,
+        if force_stream {
+            body["stream"] = json!(true);
+            if body.get("stream_options").is_none() {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
         }
-        #[derive(Deserialize)]
-        struct OaiChoice {
-            message: Option<OaiChoiceMsg>,
-            finish_reason: Option<String>,
+        Ok((api_key, base, body))
+    }
+
+    fn parse_openai_usage_metrics(
+        usage: Option<&serde_json::Value>,
+        query_text: &str,
+        reply_text: &str,
+    ) -> (Option<usize>, Option<usize>, usize, usize) {
+        let prompt_tokens = usage
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let completion_tokens = usage
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let total_tokens = usage
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .or_else(|| match (prompt_tokens, completion_tokens) {
+                (Some(p), Some(c)) => Some(p + c),
+                _ => None,
+            })
+            .unwrap_or_else(|| estimate_tokens(query_text) + estimate_tokens(reply_text));
+        let upstream_cached_tokens = usage
+            .and_then(|u| {
+                u.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+            })
+            .unwrap_or(0) as usize;
+        (
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            upstream_cached_tokens,
+        )
+    }
+
+    fn parse_openai_json_reply(
+        parsed: serde_json::Value,
+        query_text: &str,
+    ) -> EdkvmResult<OpenAiUpstreamReply> {
+        let first_choice = parsed
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| EdkvmError::OracleFailure("OpenAI response had no choices".into()))?;
+        let finish_reason = first_choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let msg = first_choice
+            .get("message")
+            .ok_or_else(|| EdkvmError::OracleFailure("OpenAI choice missing message".into()))?;
+        let text = msg
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut tool_calls = msg
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .filter(|tc| !tc.is_empty())
+            .cloned();
+        if tool_calls.is_none() {
+            if let Some(fc) = msg.get("function_call").filter(|v| !v.is_null()) {
+                tool_calls = Some(vec![json!({
+                    "type": "function",
+                    "function": fc
+                })]);
+            }
         }
-        #[derive(Deserialize)]
-        struct OaiUsage {
-            prompt_tokens: Option<usize>,
-            completion_tokens: Option<usize>,
-            total_tokens: Option<usize>,
+        if text.is_empty() && tool_calls.is_none() {
+            return Err(EdkvmError::OracleFailure(
+                "OpenAI returned empty content without tool_calls".into(),
+            ));
         }
-        #[derive(Deserialize)]
-        struct OaiResp {
-            choices: Option<Vec<OaiChoice>>,
-            usage: Option<OaiUsage>,
-        }
+        let (prompt_tokens, completion_tokens, total_tokens, upstream_cached_tokens) =
+            Self::parse_openai_usage_metrics(parsed.get("usage"), query_text, &text);
+        Ok(OpenAiUpstreamReply {
+            text,
+            tool_calls,
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            upstream_cached_tokens,
+        })
+    }
+
+    async fn call_openai(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        config: &OracleRuntimeConfig,
+    ) -> EdkvmResult<OpenAiUpstreamReply> {
+        let (api_key, base, body) =
+            Self::prepare_openai_request(query_text, chat_ctx, config, false)?;
         let resp = self
             .http
             .post(format!("{base}/chat/completions"))
@@ -1268,44 +1383,169 @@ impl CompositeOracleAdapter {
                 "OpenAI HTTP {status}: {snippet}"
             )));
         }
-        let parsed: OaiResp = resp
+        let parsed: serde_json::Value = resp
             .json()
             .await
             .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI invalid JSON: {e}")))?;
-        let first_choice = parsed
-            .choices
-            .and_then(|c| c.into_iter().next())
-            .ok_or_else(|| EdkvmError::OracleFailure("OpenAI response had no choices".into()))?;
-        let finish_reason = first_choice.finish_reason;
-        let msg = first_choice
-            .message
-            .ok_or_else(|| EdkvmError::OracleFailure("OpenAI choice missing message".into()))?;
-        let text = msg.content.unwrap_or_default().trim().to_string();
-        let mut tool_calls = msg.tool_calls.filter(|tc| !tc.is_empty());
-        if tool_calls.is_none() {
-            if let Some(fc) = msg.function_call {
-                tool_calls = Some(vec![json!({
-                    "type": "function",
-                    "function": fc
-                })]);
+        Self::parse_openai_json_reply(parsed, query_text)
+    }
+
+    async fn call_openai_stream(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        config: &OracleRuntimeConfig,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> EdkvmResult<OpenAiUpstreamReply> {
+        let (api_key, base, body) =
+            Self::prepare_openai_request(query_text, chat_ctx, config, true)?;
+        let mut resp = self
+            .http
+            .post(format!("{base}/chat/completions"))
+            .bearer_auth(api_key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.chars().take(240).collect();
+            return Err(EdkvmError::OracleFailure(format!(
+                "OpenAI HTTP {status}: {snippet}"
+            )));
+        }
+        let is_json_fallback = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+        if is_json_fallback {
+            let parsed: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI invalid JSON: {e}")))?;
+            let reply = Self::parse_openai_json_reply(parsed, query_text)?;
+            if !reply.text.is_empty() {
+                let _ = chunk_tx.send(reply.text.clone());
+            }
+            return Ok(reply);
+        }
+
+        #[derive(Default)]
+        struct ToolCallAcc {
+            id: Option<String>,
+            kind: Option<String>,
+            name: String,
+            arguments: String,
+        }
+
+        let mut line_buf = String::new();
+        let mut full_text = String::new();
+        let mut finish_reason: Option<String> = None;
+        let mut usage_val: Option<serde_json::Value> = None;
+        let mut tc_map: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
+
+        while let Some(bytes) = resp
+            .chunk()
+            .await
+            .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI stream chunk error: {e}")))?
+        {
+            let piece_str = String::from_utf8_lossy(&bytes);
+            line_buf.push_str(&piece_str);
+            while let Some(nl_pos) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl_pos);
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() || !trimmed.starts_with("data:") {
+                    continue;
+                }
+                let data_payload = trimmed.trim_start_matches("data:").trim();
+                if data_payload == "[DONE]" {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(data_payload) else {
+                    continue;
+                };
+                if let Some(u) = val.get("usage").filter(|v| !v.is_null()) {
+                    usage_val = Some(u.clone());
+                }
+                if let Some(choice) = val
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                {
+                    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                        if !fr.is_empty() {
+                            finish_reason = Some(fr.to_string());
+                        }
+                    }
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                            if !content.is_empty() {
+                                full_text.push_str(content);
+                                let _ = chunk_tx.send(content.to_string());
+                            }
+                        }
+                        if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            for tc in tcs {
+                                let idx =
+                                    tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let entry = tc_map.entry(idx).or_default();
+                                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                                    if !id.is_empty() {
+                                        entry.id = Some(id.to_string());
+                                    }
+                                }
+                                if let Some(tp) = tc.get("type").and_then(|v| v.as_str()) {
+                                    if !tp.is_empty() {
+                                        entry.kind = Some(tp.to_string());
+                                    }
+                                }
+                                if let Some(func) = tc.get("function") {
+                                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                        entry.name.push_str(name);
+                                    }
+                                    if let Some(args) =
+                                        func.get("arguments").and_then(|v| v.as_str())
+                                    {
+                                        entry.arguments.push_str(args);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        let tool_calls = if tc_map.is_empty() {
+            None
+        } else {
+            Some(
+                tc_map
+                    .into_iter()
+                    .map(|(idx, acc)| {
+                        json!({
+                            "id": acc.id.unwrap_or_else(|| format!("call_upstream_{idx}")),
+                            "type": acc.kind.unwrap_or_else(|| "function".to_string()),
+                            "function": {
+                                "name": acc.name,
+                                "arguments": acc.arguments
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let text = full_text.trim().to_string();
         if text.is_empty() && tool_calls.is_none() {
             return Err(EdkvmError::OracleFailure(
-                "OpenAI returned empty content without tool_calls".into(),
+                "OpenAI stream returned empty content without tool_calls".into(),
             ));
         }
-        let prompt_tokens = parsed.usage.as_ref().and_then(|u| u.prompt_tokens);
-        let completion_tokens = parsed.usage.as_ref().and_then(|u| u.completion_tokens);
-        let total_tokens = parsed
-            .usage
-            .as_ref()
-            .and_then(|u| u.total_tokens)
-            .or_else(|| match (prompt_tokens, completion_tokens) {
-                (Some(p), Some(c)) => Some(p + c),
-                _ => None,
-            })
-            .unwrap_or_else(|| estimate_tokens(query_text) + estimate_tokens(&text));
+        let (prompt_tokens, completion_tokens, total_tokens, upstream_cached_tokens) =
+            Self::parse_openai_usage_metrics(usage_val.as_ref(), query_text, &text);
         Ok(OpenAiUpstreamReply {
             text,
             tool_calls,
@@ -1313,6 +1553,7 @@ impl CompositeOracleAdapter {
             prompt_tokens,
             completion_tokens,
             total_tokens,
+            upstream_cached_tokens,
         })
     }
 
@@ -1511,6 +1752,7 @@ impl OraclePort for CompositeOracleAdapter {
                     finish_reason: reply.finish_reason,
                     prompt_tokens: reply.prompt_tokens,
                     completion_tokens: reply.completion_tokens,
+                    upstream_cached_tokens: reply.upstream_cached_tokens,
                     ..mock_eval
                 })
             }
@@ -1529,6 +1771,40 @@ impl OraclePort for CompositeOracleAdapter {
                 })
             }
         }
+    }
+
+    async fn call_with_context_stream(
+        &self,
+        query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        config: &OracleRuntimeConfig,
+        reference_qa: &BTreeMap<String, String>,
+        chunk_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> EdkvmResult<OracleResult> {
+        if config.provider == OracleProvider::Openai {
+            let mock_eval = self.evaluate_mock(query_text, reference_qa);
+            let reply = self
+                .call_openai_stream(query_text, chat_ctx, config, chunk_tx)
+                .await?;
+            return Ok(OracleResult {
+                text: reply.text,
+                tokens_used: reply.total_tokens,
+                provider_used: OracleProvider::Openai,
+                tool_calls: reply.tool_calls,
+                finish_reason: reply.finish_reason,
+                prompt_tokens: reply.prompt_tokens,
+                completion_tokens: reply.completion_tokens,
+                upstream_cached_tokens: reply.upstream_cached_tokens,
+                ..mock_eval
+            });
+        }
+        let res = self
+            .call_with_context(query_text, chat_ctx, config, reference_qa)
+            .await?;
+        if !res.text.is_empty() {
+            let _ = chunk_tx.send(res.text.clone());
+        }
+        Ok(res)
     }
 
     fn evaluate_mock(
@@ -1646,17 +1922,24 @@ struct OpenAiUpstreamReply {
     prompt_tokens: Option<usize>,
     completion_tokens: Option<usize>,
     total_tokens: usize,
+    upstream_cached_tokens: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{http::StatusCode, routing::post, Json, Router};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use tokio::net::TcpListener;
+
+    fn env_mutex() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     #[tokio::test]
     async fn openai_adapter_forwards_protocol_params_and_never_falls_back_to_mock_on_error() {
+        let _env_guard = env_mutex().lock().await;
         let prev_key = std::env::var("OPENAI_API_KEY").ok();
         std::env::set_var("OPENAI_API_KEY", "sk-test-oracle-key");
 
@@ -1733,6 +2016,77 @@ mod tests {
             .await
             .expect_err("upstream HTTP 502 MUST fail rather than silently returning Mock");
         assert!(matches!(err, EdkvmError::OracleFailure(ref msg) if msg.contains("502")));
+
+        match prev_key {
+            Some(k) => std::env::set_var("OPENAI_API_KEY", k),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_stream_emits_live_chunks_assembles_tool_calls_and_cached_tokens() {
+        let _env_guard = env_mutex().lock().await;
+        let prev_key = std::env::var("OPENAI_API_KEY").ok();
+        std::env::set_var("OPENAI_API_KEY", "sk-test-stream-key");
+
+        let app = Router::new().route(
+            "/stream/chat/completions",
+            post(|| async {
+                let sse_body = concat!(
+                    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Checking \"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"order now.\"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_up_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"\"}}]}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"Shanghai\\\"}\"}}]}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"total_tokens\":138,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse_body,
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = CompositeOracleAdapter::new(48);
+        let ref_qa = BTreeMap::new();
+        let ctx = UpstreamChatContext {
+            model: Some("gemini-4-hydrogen-low".to_string()),
+            messages: vec![json!({ "role": "user", "content": "Weather?" })],
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": { "name": "get_weather", "parameters": { "b": 2, "a": 1 } }
+            })]),
+            ..Default::default()
+        };
+        let cfg = OracleRuntimeConfig {
+            provider: OracleProvider::Openai,
+            openai_base_url: format!("http://{addr}/stream"),
+            openai_model: "gemini-4-hydrogen-low".to_string(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let res = adapter
+            .call_with_context_stream("Weather?", Some(&ctx), &cfg, &ref_qa, tx)
+            .await
+            .expect("stream should succeed");
+
+        let mut chunks = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            chunks.push(c);
+        }
+        assert_eq!(chunks, vec!["Checking ", "order now."]);
+        assert_eq!(res.text, "Checking order now.");
+        assert_eq!(res.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(res.upstream_cached_tokens, 96);
+        let tcs = res.tool_calls.expect("assembled tool_calls");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["function"]["name"], "get_weather");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
 
         match prev_key {
             Some(k) => std::env::set_var("OPENAI_API_KEY", k),

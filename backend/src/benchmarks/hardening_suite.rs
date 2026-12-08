@@ -167,6 +167,7 @@ impl OraclePort for HardeningProbeOracle {
                     finish_reason: Some("tool_calls".to_string()),
                     prompt_tokens: None,
                     completion_tokens: None,
+                    upstream_cached_tokens: 0,
                 });
             }
             let has_tool_role = ctx
@@ -186,6 +187,7 @@ impl OraclePort for HardeningProbeOracle {
                     finish_reason: Some("stop".to_string()),
                     prompt_tokens: None,
                     completion_tokens: None,
+                    upstream_cached_tokens: 0,
                 });
             }
         }
@@ -203,6 +205,7 @@ impl OraclePort for HardeningProbeOracle {
                 finish_reason: Some("stop".to_string()),
                 prompt_tokens: None,
                 completion_tokens: None,
+                upstream_cached_tokens: 0,
             });
         }
 
@@ -224,6 +227,7 @@ impl OraclePort for HardeningProbeOracle {
                 finish_reason: Some("stop".to_string()),
                 prompt_tokens: None,
                 completion_tokens: None,
+                upstream_cached_tokens: 0,
             });
         }
 
@@ -245,6 +249,7 @@ impl OraclePort for HardeningProbeOracle {
                 finish_reason: Some("stop".to_string()),
                 prompt_tokens: None,
                 completion_tokens: None,
+                upstream_cached_tokens: 0,
             });
         }
 

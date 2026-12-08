@@ -1072,3 +1072,191 @@ async fn sqlite_audit_persists_all_requests_and_supports_sql_queries() {
     worker.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn agent_tool_calls_cache_replay_trajectory_and_sse_streaming() {
+    let dir = std::env::temp_dir().join(format!(
+        "edkvm_tool_cache_test_{}_{}",
+        std::process::id(),
+        edkvm_engine::domain::current_epoch_ms()
+    ));
+    let db_path = dir.join("tool_audit.db");
+    let cfg = EdkvmConfig {
+        openai_model: "gpt-4o".to_string(),
+        data_dir: dir.to_string_lossy().to_string(),
+        sqlite_path: db_path.to_string_lossy().to_string(),
+        cache_tool_calls: true,
+        enable_l2_global_sharing: true,
+        enable_semantic_singleflight: true,
+        reranker_base_url: String::new(),
+        embedding_base_url: String::new(),
+        ..EdkvmConfig::default()
+    };
+    let (state, worker) = AppState::new(cfg, false);
+    let audit_store = std::sync::Arc::clone(&state.audit_store);
+    let app = build_router(state);
+
+    let (reg_status, _, _) = json_post(
+        &app,
+        "/v1/admin/eval-oracle",
+        json!({
+            "clear": true,
+            "entries": [{
+                "question": "Check live status for ORD-2026-881",
+                "answer": "",
+                "finishReason": "tool_calls",
+                "toolCalls": [{
+                    "id": "call_oracle_raw_1",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup_live_record",
+                        "arguments": "{\"order_id\":\"ORD-2026-881\"}"
+                    }
+                }]
+            }]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::OK);
+
+    let tools_schema = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup_live_record",
+            "description": "Lookup order status",
+            "parameters": { "type": "object", "properties": { "order_id": { "type": "string" } } }
+        }
+    }]);
+
+    // 1. Streaming request with tools -> Oracle emits tool_calls -> SSE includes delta.tool_calls + finish_reason="tool_calls"
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o",
+                        "stream": true,
+                        "tools": tools_schema,
+                        "messages": [{"role": "user", "content": "Check live status for ORD-2026-881"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let r1_route = r1
+        .headers()
+        .get("x-edkvm-route")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(r1_route, "FULL_ORACLE");
+    let r1_sse =
+        String::from_utf8(to_bytes(r1.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(
+        r1_sse.contains("lookup_live_record") && r1_sse.contains("\"tool_calls\""),
+        "first SSE must include tool_calls delta: {r1_sse}"
+    );
+
+    // 2. Repeat exact tool-producing request -> hits LOCAL_DIRECT and replays SSE delta.tool_calls with fresh call_edkvm_* ID!
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-4o",
+                        "stream": true,
+                        "tools": tools_schema,
+                        "messages": [{"role": "user", "content": "Check live status for ORD-2026-881"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let r2_route = r2
+        .headers()
+        .get("x-edkvm-route")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(r2_route, "LOCAL_DIRECT");
+    let r2_sse =
+        String::from_utf8(to_bytes(r2.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(
+        r2_sse.contains("call_edkvm_") && r2_sse.contains("lookup_live_record"),
+        "cached SSE must replay fresh call_edkvm_* tool_calls: {r2_sse}"
+    );
+
+    // 3. Tool observation loop (`role: "tool"`) uses exact canonical trajectory cache:
+    //    - 1st call misses (`FULL_ORACLE`, `MISS_TRAJECTORY`)
+    //    - 2nd call with different ephemeral call_id & identical tool content hits (`LOCAL_DIRECT`, `HIT_TRAJECTORY_EXACT`)
+    //    - 3rd call with modified tool content misses (`FULL_ORACLE`, `MISS_TRAJECTORY`)
+    let obs_body = |call_id: &str, tool_content: &str| {
+        json!({
+            "model": "gpt-4o",
+            "tools": tools_schema,
+            "messages": [
+                {"role": "user", "content": "Check live status for ORD-2026-881"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "lookup_live_record", "arguments": "{\"order_id\":\"ORD-2026-881\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": call_id, "content": tool_content}
+            ]
+        })
+    };
+
+    let (st3, j3, _) = json_post(
+        &app,
+        "/v1/chat/completions",
+        obs_body("call_run_1", "status=DELIVERED"),
+        &[],
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(j3["edkvm"]["route"], "FULL_ORACLE");
+    assert_eq!(j3["edkvm"]["decision_stage"], "MISS_TRAJECTORY");
+
+    let (st4, j4, _) = json_post(
+        &app,
+        "/v1/chat/completions",
+        obs_body("call_run_2", "status=DELIVERED"),
+        &[],
+    )
+    .await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(j4["edkvm"]["route"], "LOCAL_DIRECT");
+    assert_eq!(j4["edkvm"]["decision_stage"], "HIT_TRAJECTORY_EXACT");
+
+    let (st5, j5, _) = json_post(
+        &app,
+        "/v1/chat/completions",
+        obs_body("call_run_3", "status=CANCELLED"),
+        &[],
+    )
+    .await;
+    assert_eq!(st5, StatusCode::OK);
+    assert_eq!(j5["edkvm"]["route"], "FULL_ORACLE");
+    assert_eq!(j5["edkvm"]["decision_stage"], "MISS_TRAJECTORY");
+
+    drop(audit_store);
+    worker.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

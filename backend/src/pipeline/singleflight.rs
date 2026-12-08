@@ -27,6 +27,7 @@ pub struct SingleflightPayload {
     pub finish_reason: Option<String>,
     pub tool_calls: Option<Vec<serde_json::Value>>,
     pub writeback_admitted: bool,
+    pub upstream_cached_tokens: usize,
 }
 
 /// Real-time streaming or terminal event emitted by a detached Singleflight Leader task.
@@ -335,6 +336,7 @@ mod tests {
                                 finish_reason: Some("stop".to_string()),
                                 tool_calls: None,
                                 writeback_admitted: true,
+                                upstream_cached_tokens: 0,
                             });
                         });
                         await_singleflight_completion(rx)
@@ -418,6 +420,7 @@ mod tests {
                 finish_reason: Some("stop".to_string()),
                 tool_calls: None,
                 writeback_admitted: true,
+                upstream_cached_tokens: 0,
             });
         });
 

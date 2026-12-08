@@ -59,6 +59,10 @@ pub struct CacheEntryRecord {
     pub prompt_tokens: usize,
     pub output_tokens: usize,
     pub symbolic_json: String,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 /// Candidate match returned by a `StorageBackend` vector search.
@@ -733,6 +737,8 @@ impl StorageBackend for PostgresPgVectorBackend {
             prompt_tokens: row.get::<_, i32>(13).max(0) as usize,
             output_tokens: row.get::<_, i32>(14).max(0) as usize,
             symbolic_json: row.get(15),
+            tool_calls: None,
+            finish_reason: None,
         };
         self.hot_l1.put(rec.clone()).await;
         Some(rec)
@@ -829,6 +835,8 @@ impl StorageBackend for PostgresPgVectorBackend {
                 prompt_tokens: row.get::<_, i32>(14).max(0) as usize,
                 output_tokens: row.get::<_, i32>(15).max(0) as usize,
                 symbolic_json: row.get(16),
+                tool_calls: None,
+                finish_reason: None,
             };
             hits.push(StorageSearchHit {
                 record: rec,
@@ -1487,6 +1495,8 @@ mod tests {
             prompt_tokens: 10,
             output_tokens: 5,
             symbolic_json: "{}".to_string(),
+            tool_calls: None,
+            finish_reason: None,
         };
         assert!(store.put(rec).await);
 
@@ -1546,6 +1556,8 @@ mod tests {
             prompt_tokens: 10,
             output_tokens: 10,
             symbolic_json: "{}".to_string(),
+            tool_calls: None,
+            finish_reason: None,
         };
         assert!(
             !store.put(legacy_rec).await,
@@ -1578,6 +1590,8 @@ mod tests {
             prompt_tokens: 10,
             output_tokens: 12,
             symbolic_json: "{}".to_string(),
+            tool_calls: None,
+            finish_reason: None,
         };
         assert!(store.put(m3_rec).await);
 

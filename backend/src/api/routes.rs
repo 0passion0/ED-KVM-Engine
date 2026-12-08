@@ -64,6 +64,8 @@ const HEADER_PARTIAL_HIT: HeaderName = HeaderName::from_static("x-edkvm-partial-
 const HEADER_COALESCED: HeaderName = HeaderName::from_static("x-edkvm-coalesced");
 const HEADER_OUTPUT_SAVED: HeaderName = HeaderName::from_static("x-edkvm-output-tokens-saved");
 const HEADER_DAG_DECISION: HeaderName = HeaderName::from_static("x-edkvm-dag-decision");
+const HEADER_UPSTREAM_CACHED: HeaderName =
+    HeaderName::from_static("x-edkvm-upstream-cached-tokens");
 const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
 const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
 const HEADER_ACCOUNT_REQ: HeaderName = HeaderName::from_static("x-edkvm-account");
@@ -132,6 +134,7 @@ fn attach_shared_gateway_headers(
     was_coalesced: bool,
     output_tokens_saved_est: usize,
     dag_decision: Option<&str>,
+    upstream_cached_tokens: usize,
 ) {
     attach_edkvm_headers(
         headers,
@@ -158,6 +161,11 @@ fn attach_shared_gateway_headers(
     if let Some(dd) = dag_decision {
         if let Ok(v) = HeaderValue::from_str(dd) {
             headers.insert(HEADER_DAG_DECISION, v);
+        }
+    }
+    if upstream_cached_tokens > 0 {
+        if let Ok(v) = HeaderValue::from_str(&upstream_cached_tokens.to_string()) {
+            headers.insert(HEADER_UPSTREAM_CACHED, v);
         }
     }
 }
@@ -189,6 +197,7 @@ pub fn build_router(state: AppState) -> Router {
             HEADER_COALESCED,
             HEADER_OUTPUT_SAVED,
             HEADER_DAG_DECISION,
+            HEADER_UPSTREAM_CACHED,
         ]);
 
     Router::new()
@@ -263,17 +272,45 @@ fn verify_api_key_if_enforced(state: &AppState, headers: &HeaderMap) -> Result<S
     }
 }
 
+fn format_tool_calls_sse_deltas(tool_calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tool_calls
+        .iter()
+        .enumerate()
+        .map(|(idx, tc)| {
+            let mut obj = tc.as_object().cloned().unwrap_or_default();
+            obj.insert("index".to_string(), serde_json::json!(idx));
+            if !obj.contains_key("type") {
+                obj.insert(
+                    "type".to_string(),
+                    serde_json::Value::String("function".to_string()),
+                );
+            }
+            if !obj.contains_key("id") {
+                obj.insert(
+                    "id".to_string(),
+                    serde_json::Value::String(format!("call_edkvm_sse_{idx}")),
+                );
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect()
+}
+
 fn build_sse_response(
     completion_id: String,
     created: u64,
     model_id: String,
     text: &str,
+    tool_calls: Option<&[serde_json::Value]>,
     finish_reason: &str,
     usage: Option<ChatUsage>,
 ) -> Response {
     let chars: Vec<char> = text.chars().collect();
+    let has_tools = tool_calls.is_some_and(|tcs| !tcs.is_empty());
     let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-    if chars.is_empty() {
+    let mut role_sent = false;
+    if chars.is_empty() && !has_tools {
+        role_sent = true;
         let chunk = ChatCompletionChunk {
             id: completion_id.clone(),
             object: "chat.completion.chunk",
@@ -282,7 +319,9 @@ fn build_sse_response(
             choices: vec![ChatChunkChoice {
                 index: 0,
                 delta: ChatChunkDelta {
+                    role: Some("assistant".to_string()),
                     content: Some(String::new()),
+                    tool_calls: None,
                 },
                 finish_reason: None,
             }],
@@ -291,9 +330,15 @@ fn build_sse_response(
         if let Ok(json) = serde_json::to_string(&chunk) {
             events.push(Ok(Event::default().data(json)));
         }
-    } else {
-        for part in chars.chunks(16) {
+    } else if !chars.is_empty() {
+        for (idx, part) in chars.chunks(16).enumerate() {
             let piece: String = part.iter().collect();
+            let role = if idx == 0 {
+                role_sent = true;
+                Some("assistant".to_string())
+            } else {
+                None
+            };
             let chunk = ChatCompletionChunk {
                 id: completion_id.clone(),
                 object: "chat.completion.chunk",
@@ -302,7 +347,9 @@ fn build_sse_response(
                 choices: vec![ChatChunkChoice {
                     index: 0,
                     delta: ChatChunkDelta {
+                        role,
                         content: Some(piece),
+                        tool_calls: None,
                     },
                     finish_reason: None,
                 }],
@@ -313,6 +360,28 @@ fn build_sse_response(
             }
         }
     }
+    if let Some(tcs) = tool_calls.filter(|t| !t.is_empty()) {
+        let role = (!role_sent).then(|| "assistant".to_string());
+        let tc_chunk = ChatCompletionChunk {
+            id: completion_id.clone(),
+            object: "chat.completion.chunk",
+            created,
+            model: model_id.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    role,
+                    content: None,
+                    tool_calls: Some(format_tool_calls_sse_deltas(tcs)),
+                },
+                finish_reason: None,
+            }],
+            usage: None,
+        };
+        if let Ok(json) = serde_json::to_string(&tc_chunk) {
+            events.push(Ok(Event::default().data(json)));
+        }
+    }
     let stop_chunk = ChatCompletionChunk {
         id: completion_id.clone(),
         object: "chat.completion.chunk",
@@ -320,7 +389,7 @@ fn build_sse_response(
         model: model_id.clone(),
         choices: vec![ChatChunkChoice {
             index: 0,
-            delta: ChatChunkDelta { content: None },
+            delta: ChatChunkDelta::default(),
             finish_reason: Some(finish_reason.to_string()),
         }],
         usage: None,
@@ -422,7 +491,7 @@ fn record_shared_outcome_audit(
         namespace: outcome.namespace.clone(),
         prompt_tokens: outcome.prompt_tokens_est,
         completion_tokens: outcome.output_tokens_est,
-        cached_tokens: outcome.tokens_saved_est,
+        cached_tokens: outcome.tokens_saved_est.max(outcome.upstream_cached_tokens),
         output_tokens_saved: outcome.output_tokens_saved_est,
         upstream_prompt_tokens: outcome.upstream_prompt_tokens,
         upstream_output_tokens: outcome.upstream_output_tokens,
@@ -557,6 +626,7 @@ fn build_live_singleflight_sse_response(
                 index: 0,
                 delta: ChatChunkDelta {
                     content: Some(piece),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -614,6 +684,7 @@ fn build_live_singleflight_sse_response(
                             index: 0,
                             delta: ChatChunkDelta {
                                 content: Some(piece),
+                                ..Default::default()
                             },
                             finish_reason: None,
                         }],
@@ -636,6 +707,31 @@ fn build_live_singleflight_sse_response(
                             "stop".to_string()
                         }
                     });
+                    if let Some(tcs) = payload.tool_calls.as_ref().filter(|v| !v.is_empty()) {
+                        let tc_chunk = ChatCompletionChunk {
+                            id: st.completion_id.clone(),
+                            object: "chat.completion.chunk",
+                            created: st.created,
+                            model: st.model_id.clone(),
+                            choices: vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatChunkDelta {
+                                    role: payload
+                                        .answer
+                                        .trim()
+                                        .is_empty()
+                                        .then(|| "assistant".to_string()),
+                                    content: None,
+                                    tool_calls: Some(format_tool_calls_sse_deltas(tcs)),
+                                },
+                                finish_reason: None,
+                            }],
+                            usage: None,
+                        };
+                        if let Ok(json) = serde_json::to_string(&tc_chunk) {
+                            st.pending_tail.push_back(Event::default().data(json));
+                        }
+                    }
                     if !st.audit_recorded && st.audit_base.audit_store.is_enabled() {
                         st.audit_recorded = true;
                         let latency_ms = st.audit_base.started_at.elapsed().as_secs_f64() * 1000.0;
@@ -652,7 +748,7 @@ fn build_live_singleflight_sse_response(
                             (
                                 payload.prompt_tokens,
                                 payload.output_tokens,
-                                0,
+                                payload.upstream_cached_tokens,
                                 0,
                                 "singleflight_leader",
                             )
@@ -722,7 +818,7 @@ fn build_live_singleflight_sse_response(
                         model: st.model_id.clone(),
                         choices: vec![ChatChunkChoice {
                             index: 0,
-                            delta: ChatChunkDelta { content: None },
+                            delta: ChatChunkDelta::default(),
                             finish_reason: Some(finish_reason),
                         }],
                         usage: None,
@@ -1115,6 +1211,7 @@ async fn chat_completions(
                         created,
                         model_id,
                         &outcome.response_text,
+                        outcome.tool_calls.as_deref(),
                         &finish_reason,
                         usage_opt,
                     );
@@ -1132,6 +1229,7 @@ async fn chat_completions(
                         outcome.was_coalesced,
                         outcome.output_tokens_saved_est,
                         outcome.dag_decision,
+                        outcome.upstream_cached_tokens,
                     );
                     return Ok(response);
                 }
@@ -1164,6 +1262,7 @@ async fn chat_completions(
                         was_coalesced,
                         0,
                         None,
+                        0,
                     );
                     return Ok(response);
                 }
@@ -1257,6 +1356,7 @@ async fn chat_completions(
             outcome.was_coalesced,
             outcome.output_tokens_saved_est,
             outcome.dag_decision,
+            outcome.upstream_cached_tokens,
         );
         return Ok(response);
     }
@@ -1379,6 +1479,7 @@ async fn chat_completions(
             created,
             model_id,
             &trace.response_text,
+            trace.tool_calls.as_deref(),
             &finish_reason,
             usage_opt,
         );

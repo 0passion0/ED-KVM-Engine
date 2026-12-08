@@ -46,6 +46,12 @@ pub struct SparseSalientDiff {
     pub diff_token_count: usize,
     /// True when any genuinely salient subword differs (strips Fast-Path -> forces NLI).
     pub has_salient_perturbation: bool,
+    /// Fraction of query A's salient sparse weight absent from query B in `[0, 1]`.
+    #[serde(default)]
+    pub uncovered_mass_a: f64,
+    /// Fraction of query B's salient sparse weight absent from query A in `[0, 1]`.
+    #[serde(default)]
+    pub uncovered_mass_b: f64,
 }
 
 /// Extracted pure mathematical symbols from text (zero natural-language words).
@@ -261,6 +267,8 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
             mean_weight_b: 0.0,
             diff_token_count: 0,
             has_salient_perturbation: false,
+            uncovered_mass_a: 0.0,
+            uncovered_mass_b: 0.0,
         };
     }
 
@@ -312,9 +320,14 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
     let mut sym_diff_sum = 0.0_f64;
     let mut max_unmatched_a = 0.0_f64;
     let mut max_unmatched_b = 0.0_f64;
+    let mut sum_a = 0.0_f64;
+    let mut unmatched_sum_a = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut unmatched_sum_b = 0.0_f64;
     let mut diff_token_count = 0usize;
 
     for (&id, &wa) in &map_a {
+        sum_a += wa;
         if let Some(&wb) = map_b.get(&id) {
             union_sum += wa.max(wb);
             union_count += 1;
@@ -322,6 +335,7 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
             union_sum += wa;
             union_count += 1;
             sym_diff_sum += wa;
+            unmatched_sum_a += wa;
             diff_token_count += 1;
             if wa > max_unmatched_a {
                 max_unmatched_a = wa;
@@ -329,10 +343,12 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
         }
     }
     for (&id, &wb) in &map_b {
+        sum_b += wb;
         if !map_a.contains_key(&id) {
             union_sum += wb;
             union_count += 1;
             sym_diff_sum += wb;
+            unmatched_sum_b += wb;
             diff_token_count += 1;
             if wb > max_unmatched_b {
                 max_unmatched_b = wb;
@@ -368,6 +384,16 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
     // is a genuine semantic/micro-perturbation that MUST strip Fast-Path and invoke NLI.
     let has_salient_perturbation =
         diff_token_count > 0 && (rho_max >= 0.72 || salient_diff >= 0.04);
+    let uncovered_mass_a = if sum_a > 1e-9 {
+        (unmatched_sum_a / sum_a).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let uncovered_mass_b = if sum_b > 1e-9 {
+        (unmatched_sum_b / sum_b).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     SparseSalientDiff {
         salient_diff,
@@ -378,6 +404,8 @@ pub fn compute_sparse_salient_diff(a: &[SparseToken], b: &[SparseToken]) -> Spar
         mean_weight_b,
         diff_token_count,
         has_salient_perturbation,
+        uncovered_mass_a,
+        uncovered_mass_b,
     }
 }
 

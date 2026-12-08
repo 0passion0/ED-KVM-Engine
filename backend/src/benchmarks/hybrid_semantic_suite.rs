@@ -198,6 +198,7 @@ impl OraclePort for HybridOracleAdapter {
             finish_reason: Some("stop".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
+            upstream_cached_tokens: 0,
         }
     }
 
