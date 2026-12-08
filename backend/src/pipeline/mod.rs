@@ -1,4 +1,4 @@
-//! Core 5-stage ED-KVM query processing pipeline modules.
+//! Core ED-KVM query processing pipeline modules (Phase 6: Zero-Lexicon Pure Math & Neural Kernel).
 
 pub mod dag;
 pub mod decoder;
@@ -7,6 +7,7 @@ pub mod epistemic;
 pub mod fusion;
 pub mod guard;
 pub mod judge;
+pub mod latent_probes;
 pub mod neuro_symbolic;
 pub mod parser;
 pub mod reranker;
@@ -14,8 +15,7 @@ pub mod resilience;
 pub mod roi_gate;
 pub mod shared_cache;
 pub mod singleflight;
-pub mod tech_qa;
-pub mod zh_nlp;
+pub mod subword_math;
 
 pub use dag::{
     atomize_full_response, CausalDagDecomposer, CausalDagEdge, CausalDagNode, CausalQueryDag,
@@ -34,12 +34,12 @@ pub use fusion::{DualTrackFusionEngine, FusedAnswer};
 pub use guard::{
     canonical_json_string, compute_soft_risk_vector, evaluate_hard_vetoes,
     extract_symbolic_fingerprint, sha256_hex, verify_symbolic_equivalence, HardVetoReason,
-    InterrogativeType, L2WriteRejectionReason, RequestScope, RiskFusionWeights, SecurityGuard,
-    SoftRiskVector, SymbolicFingerprint, SymbolicGuardVerdict, WriteAdmissionGuard,
-    WriteAdmissionVerdict,
+    L2WriteRejectionReason, RequestScope, RiskFusionWeights, SecurityGuard, SoftRiskVector,
+    SymbolicFingerprint, SymbolicGuardVerdict, WriteAdmissionGuard, WriteAdmissionVerdict,
 };
 pub use judge::IntelligenceJudge;
-pub use parser::{ParsedSemantics, QueryParser};
+pub use latent_probes::{LatentProbeScores, LatentProbes, OnlineDriftHalfLifeTracker};
+pub use parser::{ParsedSemantics, QueryParser, TopicAtom};
 pub use reranker::{CrossEncoderScore, GreyZoneReranker, RerankerConfig, RerankerStats};
 pub use resilience::{
     retry_with_backoff, ApiKeyAuthenticator, BreakerState, CircuitBreaker, CircuitBreakerSnapshot,
@@ -58,3 +58,4 @@ pub use singleflight::{
     FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightEvent, SingleflightPayload,
     SingleflightStats,
 };
+pub use subword_math::SparseToken;

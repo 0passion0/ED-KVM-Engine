@@ -19,12 +19,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::pipeline::resilience::{CircuitBreaker, CircuitBreakerSnapshot};
@@ -49,7 +50,7 @@ pub struct RerankerConfig {
     pub top_k: usize,
     /// Hard latency timeout per reranker call in milliseconds (default: 60ms, Fail-Open).
     pub timeout_ms: u64,
-    /// Maximum sequence length passed to the Cross-Encoder tokenizer (default: 256).
+    /// Maximum sequence length passed to the Cross-Encoder tokenizer (default: 160).
     pub max_length: usize,
     /// Optional dev-calibrated Platt scaling bias (never hardcoded across languages/models).
     pub platt_bias: Option<f64>,
@@ -58,6 +59,20 @@ pub struct RerankerConfig {
     /// Explicit bidirectional override (`None` infers from model name).
     #[serde(default)]
     pub bidirectional: Option<bool>,
+    /// Forward NLI contradiction early-exit threshold (`P_contra_fwd > tau_contra_early`).
+    #[serde(default = "default_early_exit_contra")]
+    pub early_exit_contra: f64,
+    /// Forward NLI minimum entailment floor (`P_entail_fwd < tau_entail_floor` early-exits).
+    #[serde(default = "default_early_exit_entail")]
+    pub early_exit_entail: f64,
+}
+
+fn default_early_exit_contra() -> f64 {
+    0.35
+}
+
+fn default_early_exit_entail() -> f64 {
+    0.40
 }
 
 impl Default for RerankerConfig {
@@ -75,7 +90,7 @@ impl Default for RerankerConfig {
         let max_length = std::env::var("EDKVM_RERANKER_MAX_LENGTH")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(256)
+            .unwrap_or(160)
             .clamp(64, 512);
         let bidirectional =
             std::env::var("EDKVM_RERANKER_BIDIRECTIONAL")
@@ -85,6 +100,16 @@ impl Default for RerankerConfig {
                     "0" | "false" | "no" | "off" => Some(false),
                     _ => None,
                 });
+        let early_exit_contra = std::env::var("EDKVM_STAGE2_EARLY_EXIT_CONTRA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or_else(default_early_exit_contra)
+            .clamp(0.10, 0.95);
+        let early_exit_entail = std::env::var("EDKVM_STAGE2_EARLY_EXIT_ENTAIL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or_else(default_early_exit_entail)
+            .clamp(0.01, 0.85);
         Self {
             base_url: std::env::var("RERANKER_BASE_URL").unwrap_or_default(),
             onnx_model_path: std::env::var("EDKVM_ONNX_MODEL_PATH").unwrap_or_default(),
@@ -109,6 +134,8 @@ impl Default for RerankerConfig {
                 .ok()
                 .and_then(|v| v.trim().parse::<f64>().ok()),
             bidirectional,
+            early_exit_contra,
+            early_exit_entail,
         }
     }
 }
@@ -125,12 +152,24 @@ pub struct CrossEncoderScore {
     pub backward_entailment: f64,
     /// Maximum contradiction probability across both directions in `[0, 1]`.
     pub max_contradiction: f64,
+    /// Dedicated multilingual NLI bidirectional max contradiction probability (when NLI runs).
+    #[serde(default)]
+    pub nli_contra_max: Option<f64>,
+    /// Dedicated multilingual NLI bidirectional min entailment probability (when NLI runs).
+    #[serde(default)]
+    pub nli_entail_min: Option<f64>,
     /// Optional raw pre-sigmoid Cross-Encoder logit `min(logit_fwd, logit_bwd)` for per-namespace Platt shift.
     #[serde(default)]
     pub raw_logit: Option<f64>,
     /// True when produced by a symmetric relevance Cross-Encoder (e.g. `Xenova/bge-reranker-base`).
     #[serde(default)]
     pub is_symmetric_relevance: bool,
+    /// Optional forward early-exit reason (`"contra_fwd"` or `"low_entail_fwd"`).
+    #[serde(default)]
+    pub early_exit: Option<String>,
+    /// True when the candidate passed forward NLI and executed reverse NLI verification.
+    #[serde(default)]
+    pub reverse_ran: bool,
     /// End-to-end inference latency in milliseconds.
     pub latency_ms: f64,
 }
@@ -149,6 +188,10 @@ pub struct RerankerStats {
     pub pairs_scored_total: u64,
     pub timeouts_total: u64,
     pub errors_total: u64,
+    pub early_exit_contra_fwd_total: u64,
+    pub early_exit_low_entail_fwd_total: u64,
+    pub reverse_pass_total: u64,
+    pub early_exit_rate: f64,
     pub avg_latency_ms: f64,
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
@@ -162,7 +205,14 @@ struct BatchRerankRequest<'a> {
     query: &'a str,
     candidates: &'a [&'a str],
     bidirectional: bool,
+    force_nli: bool,
     max_length: usize,
+    early_exit_contra: f64,
+    early_exit_entail: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_queries: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff_candidates: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     platt_bias: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,7 +237,15 @@ struct RerankItemResponse {
     #[serde(default)]
     max_contradiction: Option<f64>,
     #[serde(default)]
+    nli_contra_max: Option<f64>,
+    #[serde(default)]
+    nli_entail_min: Option<f64>,
+    #[serde(default)]
     is_symmetric_relevance: Option<bool>,
+    #[serde(default)]
+    early_exit: Option<String>,
+    #[serde(default)]
+    reverse_ran: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,15 +254,19 @@ struct TeiRerankItem {
     score: f64,
 }
 
-/// Production grey-zone ONNX Cross-Encoder client with concurrent Top-K scoring,
-/// strict latency timeout, Prometheus duration histogram, and Fail-Open circuit breaker.
+/// Production grey-zone ONNX Cross-Encoder client with Top-1 priority scoring,
+/// forward early-exit telemetry, concurrency limiting, Prometheus histogram, and Fail-Open circuit breaker.
 pub struct GreyZoneReranker {
     http: Client,
     breaker: CircuitBreaker,
+    concurrency_limiter: Arc<Semaphore>,
     calls_total: AtomicU64,
     pairs_scored_total: AtomicU64,
     timeouts_total: AtomicU64,
     errors_total: AtomicU64,
+    early_exit_contra_fwd_total: AtomicU64,
+    early_exit_low_entail_fwd_total: AtomicU64,
+    reverse_pass_total: AtomicU64,
     total_latency_us: AtomicU64,
     /// Non-cumulative histogram bucket counters for `edkvm_rerank_duration_seconds` (+1 for `+Inf`).
     duration_bucket_counts: [AtomicU64; 10],
@@ -220,20 +282,30 @@ impl Default for GreyZoneReranker {
 }
 
 impl GreyZoneReranker {
-    /// Create a new grey-zone reranker with HTTP keep-alive connection pooling and circuit breaker.
+    /// Create a new grey-zone reranker with HTTP keep-alive connection pooling,
+    /// concurrency semaphore, and circuit breaker.
     pub fn new() -> Self {
         let http = Client::builder()
             .pool_max_idle_per_host(16)
             .tcp_nodelay(true)
             .build()
             .expect("reqwest reranker client");
+        let max_conc = std::env::var("EDKVM_STAGE2_MAX_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 16);
         Self {
             http,
             breaker: CircuitBreaker::new(5, Duration::from_secs(15)),
+            concurrency_limiter: Arc::new(Semaphore::new(max_conc)),
             calls_total: AtomicU64::new(0),
             pairs_scored_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
+            early_exit_contra_fwd_total: AtomicU64::new(0),
+            early_exit_low_entail_fwd_total: AtomicU64::new(0),
+            reverse_pass_total: AtomicU64::new(0),
             total_latency_us: AtomicU64::new(0),
             duration_bucket_counts: std::array::from_fn(|_| AtomicU64::new(0)),
             duration_observations: AtomicU64::new(0),
@@ -327,6 +399,31 @@ impl GreyZoneReranker {
         cfg: &RerankerConfig,
         bidirectional: bool,
     ) -> Option<Vec<CrossEncoderScore>> {
+        self.score_top_k_detailed(
+            query,
+            candidate_queries,
+            cfg,
+            bidirectional,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Full Phase 6 Stage 2 scoring entry point supporting forced Bidirectional Multilingual NLI
+    /// (`force_nli`) and per-candidate pure-codepoint Diff-Windows (`diff_queries` / `diff_candidates`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn score_top_k_detailed(
+        &self,
+        query: &str,
+        candidate_queries: &[&str],
+        cfg: &RerankerConfig,
+        bidirectional: bool,
+        force_nli: bool,
+        diff_queries: Option<&[String]>,
+        diff_candidates: Option<&[String]>,
+    ) -> Option<Vec<CrossEncoderScore>> {
         if candidate_queries.is_empty() || !Self::is_configured(cfg) {
             return None;
         }
@@ -336,9 +433,13 @@ impl GreyZoneReranker {
 
         let limit = candidate_queries.len().min(cfg.top_k.max(1));
         let slice = &candidate_queries[..limit];
+        let dq_slice = diff_queries.map(|v| &v[..v.len().min(limit)]);
+        let dc_slice = diff_candidates.map(|v| &v[..v.len().min(limit)]);
         self.calls_total.fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        let timeout_dur = Duration::from_millis(cfg.timeout_ms.clamp(5, 5_000));
+        // Allow slightly more budget when forced NLI runs bidirectional dual-model verification.
+        let effective_timeout_ms = cfg.timeout_ms.clamp(5, 5_000);
+        let timeout_dur = Duration::from_millis(effective_timeout_ms);
 
         // 1. Native ONNX Runtime path when compiled with `--features onnx` and model path configured.
         #[cfg(feature = "onnx")]
@@ -358,22 +459,47 @@ impl GreyZoneReranker {
             return None;
         }
 
-        let fut = self.score_http_with_mode(
-            base,
-            &cfg.model_name,
-            query,
-            slice,
-            bidirectional,
-            cfg.max_length.clamp(64, 512),
-            cfg.platt_bias,
-            cfg.platt_temp,
-            t0,
-        );
+        let fut = async {
+            let _permit = self.concurrency_limiter.acquire().await.ok()?;
+            self.score_http_with_mode(
+                base,
+                &cfg.model_name,
+                query,
+                slice,
+                bidirectional,
+                force_nli,
+                dq_slice,
+                dc_slice,
+                cfg.max_length.clamp(64, 512),
+                cfg.early_exit_contra,
+                cfg.early_exit_entail,
+                cfg.platt_bias,
+                cfg.platt_temp,
+                t0,
+            )
+            .await
+        };
         match tokio::time::timeout(timeout_dur, fut).await {
             Ok(Some(scores)) => {
                 self.breaker.record_success();
                 self.pairs_scored_total
                     .fetch_add(scores.len() as u64, Ordering::Relaxed);
+                for sc in &scores {
+                    match sc.early_exit.as_deref() {
+                        Some("contra_fwd") => {
+                            self.early_exit_contra_fwd_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some("low_entail_fwd") => {
+                            self.early_exit_low_entail_fwd_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    if sc.reverse_ran {
+                        self.reverse_pass_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.record_duration_observation(t0.elapsed());
                 Some(scores)
             }
@@ -388,7 +514,7 @@ impl GreyZoneReranker {
                 self.breaker.record_failure();
                 self.record_duration_observation(t0.elapsed());
                 warn!(
-                    timeout_ms = cfg.timeout_ms,
+                    timeout_ms = effective_timeout_ms,
                     candidates = slice.len(),
                     "grey-zone Cross-Encoder timed out (Fail-Open to conservative risk)"
                 );
@@ -405,7 +531,12 @@ impl GreyZoneReranker {
         query: &str,
         candidates: &[&str],
         bidirectional: bool,
+        force_nli: bool,
+        diff_queries: Option<&[String]>,
+        diff_candidates: Option<&[String]>,
         max_length: usize,
+        early_exit_contra: f64,
+        early_exit_entail: f64,
         platt_bias: Option<f64>,
         platt_temp: Option<f64>,
         t0: Instant,
@@ -421,13 +552,18 @@ impl GreyZoneReranker {
             m.contains("bge-reranker") || m.contains("quora") || m.contains("ms-marco")
         };
 
-        // Preferred path: batch request (`/rerank` with adaptive `bidirectional` mode & max_length<=256).
+        // Preferred path: batch request (`/rerank` with forward early-exit cascade + diff windows).
         let payload = BatchRerankRequest {
             model: model_name,
             query,
             candidates,
             bidirectional,
+            force_nli,
             max_length,
+            early_exit_contra,
+            early_exit_entail,
+            diff_queries,
+            diff_candidates,
             platt_bias,
             platt_temp,
         };
@@ -446,8 +582,12 @@ impl GreyZoneReranker {
                     forward_entailment: 0.0,
                     backward_entailment: 0.0,
                     max_contradiction: 1.0,
+                    nli_contra_max: None,
+                    nli_entail_min: None,
                     raw_logit: None,
                     is_symmetric_relevance: inferred_sym,
+                    early_exit: None,
+                    reverse_ran: false,
                     latency_ms: lat_ms,
                 };
                 candidates.len()
@@ -463,15 +603,28 @@ impl GreyZoneReranker {
                         .unwrap_or(item.score)
                         .clamp(0.0, 1.0);
                     let bi = item.score.clamp(0.0, 1.0).min(fwd.min(bwd));
-                    let contra = item.max_contradiction.unwrap_or(1.0 - bi).clamp(0.0, 1.0);
+                    let nli_contra = item.nli_contra_max.map(|v| v.clamp(0.0, 1.0));
+                    let nli_entail = item.nli_entail_min.map(|v| v.clamp(0.0, 1.0));
+                    let contra = item
+                        .max_contradiction
+                        .or(nli_contra)
+                        .unwrap_or(1.0 - bi)
+                        .clamp(0.0, 1.0);
                     let is_sym = item.is_symmetric_relevance.unwrap_or(inferred_sym);
+                    let reverse_ran = item
+                        .reverse_ran
+                        .unwrap_or(bidirectional && item.early_exit.is_none());
                     out[item.index] = CrossEncoderScore {
                         bidirectional_score: bi,
                         forward_entailment: fwd,
                         backward_entailment: bwd,
                         max_contradiction: contra,
+                        nli_contra_max: nli_contra,
+                        nli_entail_min: nli_entail,
                         raw_logit: item.raw_logit,
                         is_symmetric_relevance: is_sym,
+                        early_exit: item.early_exit,
+                        reverse_ran,
                         latency_ms: lat_ms,
                     };
                 }
@@ -516,8 +669,12 @@ impl GreyZoneReranker {
                     forward_entailment: fwd,
                     backward_entailment: bwd,
                     max_contradiction: (1.0 - bi).clamp(0.0, 1.0),
+                    nli_contra_max: None,
+                    nli_entail_min: None,
                     raw_logit: None,
                     is_symmetric_relevance: inferred_sym,
+                    early_exit: None,
+                    reverse_ran: bidirectional,
                     latency_ms: total_lat,
                 });
             }
@@ -577,13 +734,26 @@ impl GreyZoneReranker {
         } else {
             "disabled"
         };
+        let pairs = self.pairs_scored_total.load(Ordering::Relaxed);
+        let ee_contra = self.early_exit_contra_fwd_total.load(Ordering::Relaxed);
+        let ee_low = self.early_exit_low_entail_fwd_total.load(Ordering::Relaxed);
+        let rev_pass = self.reverse_pass_total.load(Ordering::Relaxed);
+        let ee_rate = if pairs > 0 {
+            (((ee_contra + ee_low) as f64 / pairs as f64) * 10000.0).round() / 10000.0
+        } else {
+            0.0
+        };
         RerankerStats {
             enabled: Self::is_configured(cfg),
             backend: backend.to_string(),
             calls_total: calls,
-            pairs_scored_total: self.pairs_scored_total.load(Ordering::Relaxed),
+            pairs_scored_total: pairs,
             timeouts_total: self.timeouts_total.load(Ordering::Relaxed),
             errors_total: self.errors_total.load(Ordering::Relaxed),
+            early_exit_contra_fwd_total: ee_contra,
+            early_exit_low_entail_fwd_total: ee_low,
+            reverse_pass_total: rev_pass,
+            early_exit_rate: ee_rate,
             avg_latency_ms: (avg_ms * 100.0).round() / 100.0,
             p50_latency_ms: p50,
             p95_latency_ms: p95,
@@ -592,7 +762,8 @@ impl GreyZoneReranker {
         }
     }
 
-    /// Render Prometheus histogram `edkvm_rerank_duration_seconds` in standard exposition format.
+    /// Render Prometheus histogram `edkvm_rerank_duration_seconds` and Phase 6.5
+    /// forward early-exit / reverse-pass counters in standard exposition format.
     pub fn render_prometheus_histogram(&self) -> String {
         let mut out = String::from(
             "# HELP edkvm_rerank_duration_seconds Grey-zone Cross-Encoder inference latency distribution in seconds\n\
@@ -611,9 +782,19 @@ impl GreyZoneReranker {
         ));
         let sum_sec = self.duration_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let count = self.duration_observations.load(Ordering::Relaxed);
+        let ee_contra = self.early_exit_contra_fwd_total.load(Ordering::Relaxed);
+        let ee_low = self.early_exit_low_entail_fwd_total.load(Ordering::Relaxed);
+        let rev_pass = self.reverse_pass_total.load(Ordering::Relaxed);
         out.push_str(&format!(
             "edkvm_rerank_duration_seconds_sum {sum_sec:.6}\n\
-             edkvm_rerank_duration_seconds_count {count}\n"
+             edkvm_rerank_duration_seconds_count {count}\n\
+             # HELP edkvm_stage2_early_exit_total Stage-2 forward NLI early-exit rejections grouped by reason\n\
+             # TYPE edkvm_stage2_early_exit_total counter\n\
+             edkvm_stage2_early_exit_total{{reason=\"contra_fwd\"}} {ee_contra}\n\
+             edkvm_stage2_early_exit_total{{reason=\"low_entail_fwd\"}} {ee_low}\n\
+             # HELP edkvm_stage2_reverse_pass_total Stage-2 candidates surviving forward NLI that ran reverse NLI verification\n\
+             # TYPE edkvm_stage2_reverse_pass_total counter\n\
+             edkvm_stage2_reverse_pass_total {rev_pass}\n"
         ));
         out
     }
@@ -624,6 +805,10 @@ impl GreyZoneReranker {
         self.pairs_scored_total.store(0, Ordering::Relaxed);
         self.timeouts_total.store(0, Ordering::Relaxed);
         self.errors_total.store(0, Ordering::Relaxed);
+        self.early_exit_contra_fwd_total.store(0, Ordering::Relaxed);
+        self.early_exit_low_entail_fwd_total
+            .store(0, Ordering::Relaxed);
+        self.reverse_pass_total.store(0, Ordering::Relaxed);
         self.total_latency_us.store(0, Ordering::Relaxed);
         for b in &self.duration_bucket_counts {
             b.store(0, Ordering::Relaxed);
@@ -742,5 +927,80 @@ mod tests {
         assert!(timed_out.is_none(), "timeout must fail open returning None");
         let st = reranker.stats(&slow_cfg);
         assert_eq!(st.timeouts_total, 1);
+    }
+
+    #[tokio::test]
+    async fn stage2_early_exit_and_reverse_pass_telemetry_exports_prometheus_metrics() {
+        let app = Router::new().route(
+            "/cascade/rerank",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let c = body["candidates"][0].as_str().unwrap_or("");
+                let item = if c.contains("contra") {
+                    serde_json::json!({
+                        "index": 0,
+                        "score": 0.02,
+                        "forward_entailment": 0.02,
+                        "backward_entailment": 0.02,
+                        "max_contradiction": 0.91,
+                        "nli_contra_max": 0.91,
+                        "nli_entail_min": 0.02,
+                        "early_exit": "contra_fwd",
+                        "reverse_ran": false
+                    })
+                } else if c.contains("low") {
+                    serde_json::json!({
+                        "index": 0,
+                        "score": 0.05,
+                        "forward_entailment": 0.05,
+                        "backward_entailment": 0.05,
+                        "max_contradiction": 0.10,
+                        "nli_contra_max": 0.10,
+                        "nli_entail_min": 0.05,
+                        "early_exit": "low_entail_fwd",
+                        "reverse_ran": false
+                    })
+                } else {
+                    serde_json::json!({
+                        "index": 0,
+                        "score": 0.94,
+                        "forward_entailment": 0.96,
+                        "backward_entailment": 0.94,
+                        "max_contradiction": 0.01,
+                        "nli_contra_max": 0.01,
+                        "nli_entail_min": 0.94,
+                        "early_exit": null,
+                        "reverse_ran": true
+                    })
+                };
+                Json(serde_json::json!({ "results": [item] }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let reranker = GreyZoneReranker::new();
+        let cfg = RerankerConfig {
+            base_url: format!("http://{addr}/cascade"),
+            timeout_ms: 500,
+            top_k: 1,
+            ..Default::default()
+        };
+        let _ = reranker.score_top_k("q", &["contra case"], &cfg).await;
+        let _ = reranker.score_top_k("q", &["low case"], &cfg).await;
+        let _ = reranker.score_top_k("q", &["match case"], &cfg).await;
+
+        let st = reranker.stats(&cfg);
+        assert_eq!(st.early_exit_contra_fwd_total, 1);
+        assert_eq!(st.early_exit_low_entail_fwd_total, 1);
+        assert_eq!(st.reverse_pass_total, 1);
+        assert!((st.early_exit_rate - 0.6667).abs() < 0.01);
+
+        let prom = reranker.render_prometheus_histogram();
+        assert!(prom.contains("edkvm_stage2_early_exit_total{reason=\"contra_fwd\"} 1"));
+        assert!(prom.contains("edkvm_stage2_early_exit_total{reason=\"low_entail_fwd\"} 1"));
+        assert!(prom.contains("edkvm_stage2_reverse_pass_total 1"));
     }
 }

@@ -1,9 +1,9 @@
-//! Composite Dense Semantic Embedder Adapter (Local Lightweight + Optional OpenAI/Ollama `/v1/embeddings`).
+//! Composite Dense + Sparse Semantic Embedder Adapter (Local Zero-Lexicon + Optional `bge-m3` `/v1/embeddings/hybrid`).
 //!
-//! Executes external HTTP embedding calls completely off the engine `RwLock` (preserving v5 lock
-//! decoupling), projects arbitrary dimensions (`384/768/1536`) into `S^{127}` via deterministic
-//! Johnson-Lindenstrauss projection, caches vectors in a bounded read-concurrent table, and
-//! seamlessly falls back to `LightweightDenseEmbedder` when unconfigured or offline.
+//! Executes external HTTP embedding calls completely off the engine `RwLock`, caches vectors in a
+//! bounded read-concurrent table, retrieves native `bge-m3` dense (1024-d) + ordered `sparse_tokens`
+//! (`[{ id, pos, weight }]`) for Phase 6 Salient Diff & Weighted Kendall-Tau geometry, and falls back
+//! cleanly to pure-math `fallback_sparse_tokens` when offline.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::core::dense_embedder::{
     project_external_embedding, LightweightDenseEmbedder, DENSE_EMBED_DIM,
 };
-use crate::pipeline::zh_nlp::compute_local_sparse_weights;
+use crate::pipeline::subword_math::{fallback_sparse_tokens, sparse_tokens_from_map, SparseToken};
 use crate::ports::{DenseEmbedderPort, EmbedderRuntimeConfig};
 
 const MAX_REMOTE_EMBED_CACHE: usize = 8192;
@@ -32,13 +32,16 @@ struct OpenAiEmbeddingItem {
     embedding: Vec<f32>,
     #[serde(default)]
     sparse: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    sparse_tokens: Option<Vec<SparseToken>>,
 }
 
-/// Phase 4 hybrid Dense + Sparse lexical embedding output.
+/// Hybrid Dense + Native Subword Sparse embedding output.
 #[derive(Debug, Clone)]
 pub struct HybridEmbeddingResult {
     pub dense: Vec<f32>,
     pub sparse: BTreeMap<String, f32>,
+    pub sparse_tokens: Vec<SparseToken>,
     pub embed_model_id: String,
     pub used_remote: bool,
     pub used_remote_sparse: bool,
@@ -58,9 +61,13 @@ fn l2_normalize_vec(mut v: Vec<f32>) -> Vec<f32> {
     v
 }
 
-type HybridCacheEntry = (Vec<f32>, Option<BTreeMap<String, f32>>);
+type HybridCacheEntry = (
+    Vec<f32>,
+    Option<BTreeMap<String, f32>>,
+    Option<Vec<SparseToken>>,
+);
 
-/// Production dense + sparse semantic embedder combining sub-100us local bilingual encoding
+/// Production dense + sparse semantic embedder combining sub-100us local zero-lexicon encoding
 /// with optional lock-free external `bge-m3` `/v1/embeddings/hybrid` or `/v1/embeddings` API.
 #[derive(Debug)]
 pub struct CompositeDenseEmbedder {
@@ -97,7 +104,7 @@ impl CompositeDenseEmbedder {
         &self,
         text: &str,
         config: &EmbedderRuntimeConfig,
-    ) -> Option<(Vec<f32>, Option<BTreeMap<String, f32>>)> {
+    ) -> Option<HybridCacheEntry> {
         let base = config.embedding_base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return None;
@@ -172,7 +179,8 @@ impl CompositeDenseEmbedder {
         }
         let normalized = l2_normalize_vec(item.embedding);
         let sparse = item.sparse.filter(|m| !m.is_empty());
-        let entry = (normalized, sparse);
+        let sparse_tokens = item.sparse_tokens.filter(|v| !v.is_empty());
+        let entry = (normalized, sparse, sparse_tokens);
         if let Ok(mut cache) = self.raw_remote_cache.write() {
             if cache.len() >= MAX_REMOTE_EMBED_CACHE {
                 if let Some(oldest) = cache.keys().next().cloned() {
@@ -191,27 +199,39 @@ impl CompositeDenseEmbedder {
     ) -> Option<Vec<f32>> {
         self.fetch_remote_raw_hybrid(text, config)
             .await
-            .map(|(dense, _)| dense)
+            .map(|(dense, _, _)| dense)
     }
 
-    /// Phase 4 Dense + Sparse hybrid embedding retrieval.
-    /// Automatically falls back to `jieba-rs` local lexical sparse weights whenever the remote
-    /// endpoint only returns Dense vectors or is offline.
+    /// Dense + Native Subword Sparse hybrid embedding retrieval.
+    /// Automatically falls back to pure-math `fallback_sparse_tokens` whenever remote sparse
+    /// tokens are unavailable (zero natural-language lexicons).
     pub async fn embed_hybrid_normalized(
         &self,
         text: &str,
         config: &EmbedderRuntimeConfig,
     ) -> HybridEmbeddingResult {
         if !config.embedding_base_url.trim().is_empty() {
-            if let Some((dense, remote_sparse)) = self.fetch_remote_raw_hybrid(text, config).await {
+            if let Some((dense, remote_sparse, remote_sparse_tokens)) =
+                self.fetch_remote_raw_hybrid(text, config).await
+            {
                 let dim = dense.len();
-                let (sparse, used_remote_sparse) = match remote_sparse {
-                    Some(sp) if !sp.is_empty() => (sp, true),
-                    _ => (compute_local_sparse_weights(text), false),
+                let (sparse_tokens, used_remote_sparse) = match remote_sparse_tokens {
+                    Some(toks) if !toks.is_empty() => (toks, true),
+                    _ => match remote_sparse.as_ref() {
+                        Some(sp) if !sp.is_empty() => (sparse_tokens_from_map(sp), true),
+                        _ => (fallback_sparse_tokens(text), false),
+                    },
                 };
+                let sparse = remote_sparse.unwrap_or_else(|| {
+                    sparse_tokens
+                        .iter()
+                        .map(|t| (t.id.to_string(), t.weight))
+                        .collect()
+                });
                 return HybridEmbeddingResult {
                     dense,
                     sparse,
+                    sparse_tokens,
                     embed_model_id: format!("{}-{}", config.embedding_model.trim(), dim),
                     used_remote: true,
                     used_remote_sparse,
@@ -219,10 +239,16 @@ impl CompositeDenseEmbedder {
             }
         }
         let dense = self.local.embed(text);
+        let sparse_tokens = fallback_sparse_tokens(text);
+        let sparse = sparse_tokens
+            .iter()
+            .map(|t| (t.id.to_string(), t.weight))
+            .collect();
         HybridEmbeddingResult {
             embed_model_id: format!("local-dense-{}", dense.len()),
             dense,
-            sparse: compute_local_sparse_weights(text),
+            sparse,
+            sparse_tokens,
             used_remote: false,
             used_remote_sparse: false,
         }
@@ -264,7 +290,7 @@ impl DenseEmbedderPort for CompositeDenseEmbedder {
     }
 
     fn backend_name(&self) -> &'static str {
-        "lightweight_bilingual_dense_128d"
+        "lightweight_zero_lexicon_dense_128d"
     }
 
     fn embed_local(&self, text: &str) -> Vec<f32> {

@@ -1,0 +1,58 @@
+{
+  "mode": "cascade_dual",
+  "rss_mb_before": 2093.3,
+  "rss_mb_after": 2486.5,
+  "nli_model": "onnx-community/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7-ONNX",
+  "ce_model": "onnx-community/bge-reranker-v2-m3-ONNX",
+  "en_dev": {
+    "requests": 225,
+    "hit_only_precision": 1.0,
+    "l2_hit_only_precision": 1.0,
+    "valid_recall": 0.64,
+    "paws_recall": 0.1111,
+    "qqp_recall": 0.0,
+    "paws_fp": 0.0,
+    "gsm8k_fp": 0.0,
+    "ce_only_p50_ms": 100.34,
+    "ce_only_p95_ms": 191.06,
+    "fast_path_p50_ms": 2.61,
+    "fast_path_p95_ms": 3.84,
+    "all_p50_ms": 2.7,
+    "all_p95_ms": 100.34,
+    "reranker_trigger_rate": 0.1067,
+    "early_exit_rate": 0.125,
+    "early_exit_contra_fwd": 0,
+    "early_exit_low_entail_fwd": 3,
+    "reverse_pass": 21,
+    "timeouts": 0,
+    "locked_params": {
+      "grey_low": 0.84,
+      "grey_high": 0.96,
+      "lambda_ce": 0.2,
+      "lambda_fast": 0.12
+    }
+  },
+  "zh_dev": {
+    "requests": 268,
+    "hit_only_precision": 1.0,
+    "valid_recall": 0.0541,
+    "pawsx_fp": 0.0,
+    "gsm8k_zh_fp": 0.0,
+    "ce_only_p50_ms": 128.28,
+    "ce_only_p95_ms": 280.17,
+    "fast_path_p50_ms": 2.56,
+    "fast_path_p95_ms": 5.18,
+    "all_p50_ms": 2.58,
+    "all_p95_ms": 5.86,
+    "reranker_trigger_rate": 0.0187,
+    "early_exit_rate": 0.2,
+    "early_exit_contra_fwd": 1,
+    "early_exit_low_entail_fwd": 0,
+    "reverse_pass": 4,
+    "timeouts": 0,
+    "locked_params": {
+      "lambda_ce": 0.05,
+      "lambda_fast": 0.02
+    }
+  }
+}

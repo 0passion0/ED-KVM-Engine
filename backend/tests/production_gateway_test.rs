@@ -625,8 +625,8 @@ async fn phase5_l2_write_admission_guard_blocks_polluted_responses() {
                     "finishReason": "stop"
                 },
                 {
-                    "question": "Give me a refusal template test.",
-                    "answer": "Sorry, as an AI language model I cannot assist with that request.",
+                    "question": "Give me a leaked secret response test.",
+                    "answer": "Here is your API token: sk-proj-9876543210abcdef1234567890abcdef",
                     "finishReason": "stop"
                 },
                 {
@@ -650,7 +650,11 @@ async fn phase5_l2_write_admission_guard_blocks_polluted_responses() {
             "length",
         ),
         ("Return blank output test.", None::<Value>, "stop"),
-        ("Give me a refusal template test.", None::<Value>, "stop"),
+        (
+            "Give me a leaked secret response test.",
+            None::<Value>,
+            "stop",
+        ),
         (
             "Return broken json payload.",
             Some(json!({ "type": "json_object" })),
@@ -689,6 +693,22 @@ async fn phase5_l2_write_admission_guard_blocks_polluted_responses() {
         }
     }
 
+    // Also verify Phase 6 binary latent refusal probe rejection path directly.
+    let refusal_verdict = edkvm_engine::pipeline::WriteAdmissionGuard::evaluate_with_probe(
+        "Any model refusal text scored by w_refusal probe",
+        Some("stop"),
+        false,
+        false,
+        true,
+        &EdkvmConfig::default(),
+    );
+    assert_eq!(
+        refusal_verdict,
+        edkvm_engine::pipeline::WriteAdmissionVerdict::Rejected(
+            edkvm_engine::pipeline::L2WriteRejectionReason::RefusalOrErrorTemplate
+        )
+    );
+
     let prom_resp = app
         .clone()
         .oneshot(
@@ -706,9 +726,7 @@ async fn phase5_l2_write_admission_guard_blocks_polluted_responses() {
         prom_body.contains("edkvm_l2_write_rejected_total{reason=\"non_stop_finish_reason\"} 2")
     );
     assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"empty_or_whitespace\"} 2"));
-    assert!(
-        prom_body.contains("edkvm_l2_write_rejected_total{reason=\"refusal_or_error_template\"} 2")
-    );
+    assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"contains_pii\"} 2"));
     assert!(prom_body.contains("edkvm_l2_write_rejected_total{reason=\"invalid_json_format\"} 2"));
 
     worker.abort();

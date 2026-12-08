@@ -1,0 +1,61 @@
+{
+  "embed_url": "http://127.0.0.1:18090/v1/embeddings",
+  "probes": {
+    "volatile": {
+      "bias": -1.163086,
+      "threshold": 0.68,
+      "train_n": 999,
+      "val_metrics": {
+        "threshold": 0.68,
+        "precision": 0.9211,
+        "recall": 0.5645,
+        "f1": 0.7,
+        "accuracy": 0.8795,
+        "auroc": 0.9669,
+        "val_n": 249,
+        "tp": 35,
+        "fp": 3,
+        "fn": 27,
+        "tn": 184
+      }
+    },
+    "pii": {
+      "bias": -1.273349,
+      "threshold": 0.67,
+      "train_n": 1068,
+      "val_metrics": {
+        "threshold": 0.67,
+        "precision": 0.9865,
+        "recall": 0.869,
+        "f1": 0.9241,
+        "accuracy": 0.9549,
+        "auroc": 0.9939,
+        "val_n": 266,
+        "tp": 73,
+        "fp": 1,
+        "fn": 11,
+        "tn": 181
+      }
+    },
+    "refusal": {
+      "bias": -1.438838,
+      "threshold": 0.45,
+      "train_n": 612,
+      "val_metrics": {
+        "threshold": 0.45,
+        "precision": 0.9851,
+        "recall": 1.0,
+        "f1": 0.9925,
+        "accuracy": 0.9934,
+        "auroc": 0.9996,
+        "val_n": 151,
+        "tp": 66,
+        "fp": 1,
+        "fn": 0,
+        "tn": 84
+      }
+    }
+  },
+  "dim": 1024,
+  "size_bytes": 12328
+}

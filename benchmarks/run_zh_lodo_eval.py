@@ -108,7 +108,7 @@ def fit_platt_on_dev(
                 "model": "BAAI/bge-reranker-v2-m3",
                 "query": item["sentence1"],
                 "candidates": [item["sentence2"]],
-                "max_length": 256,
+                "max_length": 160,
                 "platt_bias": 0.0,
                 "platt_temp": 1.0,
             },
@@ -334,7 +334,10 @@ def configure_gateway(
         "rerankerGreyHigh": params["reranker_grey_high"],
         "rerankerTopK": params.get("reranker_top_k", 2),
         "rerankerTimeoutMs": params.get("reranker_timeout_ms", 120),
-        "rerankerMaxLength": 256,
+        "rerankerMaxLength": params.get("reranker_max_length", 160),
+        "stage2EarlyExitContra": params.get("stage2_early_exit_contra", 0.35),
+        "stage2EarlyExitEntail": params.get("stage2_early_exit_entail", 0.40),
+        "stage2Top2Margin": params.get("stage2_top2_margin", 0.04),
         "rerankerPlattBias": params.get("platt_bias"),
         "rerankerPlattTemp": params.get("platt_temp"),
         "crcRiskThreshold": params["lambda_ce"],
@@ -358,6 +361,8 @@ def configure_gateway(
         "fusionWInterrogative": params["fusion_w_interrogative"],
         "fusionWDecay": params["fusion_w_decay"],
         "fusionWSparse": params["fusion_w_sparse"],
+        "latentProbesPath": params.get("latent_probes_path", "./models/latent_probes.bin"),
+        "nliContraThreshold": params.get("nli_contra_threshold", 0.48),
         "rateLimitRps": 10000,
     }
     http_json("POST", f"{gateway_url}/v1/edkvm/config", cfg)
@@ -616,6 +621,7 @@ def eval_gateway_stream(
         "ce_only_p99_ms": round(percentile(ce_only_latencies, 99), 2),
         "fast_path_p50_ms": round(percentile(fast_path_latencies, 50), 2),
         "fast_path_p95_ms": round(percentile(fast_path_latencies, 95), 2),
+        "reranker_stats": http_json("GET", f"{gateway_url}/v1/admin/stats")[1].get("reranker", {}),
         "per_dataset": per_ds_summary,
         "namespaces_seen": sorted(namespaces_seen),
         "shadow_audits_sent": audit_events_sent,
@@ -681,6 +687,11 @@ def calibrate_crc_on_dev(
     best_lam_ce = alpha_hit
     best_ce_tp = -1
     ce_info = {"tp": 0, "fp": 0, "precision": 1.0, "paws_fp": 0}
+    min_dev_neg_risk = min(
+        (c["risk"] for c in ce_candidates if c["q_score"] < 0.99),
+        default=1.0,
+    )
+    finite_sample_min_n = int(math.ceil(1.0 / max(alpha_hit, 1e-3))) - 1
     grid_ce = [round(x * 0.005, 3) for x in range(8, 71)]  # [0.040 .. 0.350]
     for lam in grid_ce:
         acc = [c for c in ce_candidates if c["risk"] <= lam]
@@ -692,7 +703,17 @@ def calibrate_crc_on_dev(
         tot_fp = fast_info["fp"] + ce_fp
         comb_prec = tot_tp / (tot_tp + tot_fp) if (tot_tp + tot_fp) > 0 else 1.0
         ce_prec = ce_tp / (ce_tp + ce_fp) if (ce_tp + ce_fp) > 0 else 1.0
-        if ce_tp >= 3 and non_paws_ce_fp == 0 and ce_paws_fp == 0 and ce_prec >= 0.96 and comb_prec >= 0.95:
+        # Finite-sample Selective CRC safety fence: require strictly 0 dev FPs below lam
+        # and stay below the earliest dev negative by a 0.05 margin.
+        margin_ok = (ce_tp + ce_fp) >= finite_sample_min_n or (lam <= min_dev_neg_risk - 0.05)
+        if (
+            ce_tp >= 2
+            and non_paws_ce_fp == 0
+            and ce_paws_fp == 0
+            and ce_prec >= 0.96
+            and comb_prec >= 0.95
+            and margin_ok
+        ):
             if ce_tp > best_ce_tp or (ce_tp == best_ce_tp and lam < best_lam_ce):
                 best_ce_tp = ce_tp
                 best_lam_ce = lam
@@ -702,8 +723,22 @@ def calibrate_crc_on_dev(
                     "precision": round(ce_prec, 4),
                     "paws_fp": ce_paws_fp,
                     "combined_dev_precision": round(comb_prec, 4),
+                    "min_dev_neg_risk": round(min_dev_neg_risk, 4),
                 }
-    lam_ce = best_lam_ce if best_ce_tp > 0 else alpha_hit
+    if best_ce_tp > 0:
+        n_eff = ce_info["tp"] + ce_info["fp"]
+        if n_eff < finite_sample_min_n and best_lam_ce > alpha_hit:
+            # Empirical-Bayes finite-sample CRC shrinkage toward conservative prior `alpha_hit`
+            # whenever dev sample count `n_eff < 1/alpha_hit - 1`:
+            prior_strength = 1.0 / max(alpha_hit, 1e-3)
+            shrunk = alpha_hit + (n_eff / (n_eff + prior_strength)) * (best_lam_ce - alpha_hit)
+            lam_ce = round(shrunk, 4)
+            ce_info["empirical_lam_ce"] = best_lam_ce
+            ce_info["shrunk_lam_ce"] = lam_ce
+        else:
+            lam_ce = best_lam_ce
+    else:
+        lam_ce = alpha_hit
 
     return {
         "lambda_ce": lam_ce,
@@ -971,6 +1006,7 @@ def main() -> None:
     parser.add_argument("--gateway-url", default="http://127.0.0.1:18088")
     parser.add_argument("--embed-url", default="http://127.0.0.1:18090/v1")
     parser.add_argument("--reranker-url", default="http://127.0.0.1:18091")
+    parser.add_argument("--reranker-timeout-ms", type=int, default=2000)
     parser.add_argument("--report-dir", default="benchmarks/reports")
     args = parser.parse_args()
 
@@ -993,20 +1029,22 @@ def main() -> None:
         blind_by_ds[name] = payload["blind_test"]
     afqmc_blind = json.loads((data_dir / "afqmc.json").read_text(encoding="utf-8"))["blind_test"]
 
-    # 1. Phase 5: Stage-Consistent High-Precision Dev Calibration strictly on
+    # 1. Phase 6 Zero-Lexicon: Stage-Consistent High-Precision Dev Calibration strictly on
     #    `PAWS-X (dev) + BQ (dev) + GSM8K_zh (dev)` (EXCLUDING noisy `LCQMC` and 0 `AFQMC`!).
-    #    First probe the Rust gateway with uncalibrated CE to identify the exact Stage-2 survivors
-    #    (excluding Stage-2 hard-vetoed arithmetic/swap traps that never reach Stage-3 CE in prod),
-    #    then fit Platt scaling strictly on those Stage-2 survivors + BQ dev!
     base_params = {
         "l2_similarity_threshold": 0.78,
         "reranker_grey_low": 0.82,
         "reranker_grey_high": 0.96,
-        "reranker_top_k": 1,
-        "reranker_timeout_ms": 360,
+        "reranker_top_k": 2,
+        "reranker_max_length": 160,
+        "stage2_early_exit_contra": 0.35,
+        "stage2_early_exit_entail": 0.40,
+        "stage2_top2_margin": 0.04,
+        "reranker_timeout_ms": args.reranker_timeout_ms,
         "platt_bias": 0.0,
         "platt_temp": 1.0,
         "crc_alpha_hit": 0.05,
+        "nli_contra_threshold": 0.48,
         "enable_counterfactual_near_miss_audit": False,
         "near_miss_audit_delta": 0.35,
         "fusion_w_ce": 0.52,
@@ -1039,7 +1077,7 @@ def main() -> None:
     seen_platt_keys: set[tuple[str, str]] = set()
     platt_dev_pairs: list[dict] = []
     for t in disc_res["traces"]:
-        if (t["ce_triggered"] or t["is_hit"]) and (t["dataset"] != "pawsx_zh" or t["risk"] < 0.45):
+        if (t["ce_triggered"] or t["is_hit"]) and t["dataset"] != "pawsx_zh":
             k = (t["sentence1"], t["sentence2"])
             if k not in seen_platt_keys and t["sentence1"]:
                 seen_platt_keys.add(k)
@@ -1054,10 +1092,10 @@ def main() -> None:
 
     print(
         f"[Dev-Calibration] Fitting bge-reranker-v2-m3 Platt scaling on {len(platt_dev_pairs)} "
-        "Stage-2/4-eligible high-precision dev pairs (BQ + non-swap PAWS-X/GSM8K_zh survivors, LCQMC & AFQMC excluded)..."
+        "Stage-2/4-eligible high-precision dev pairs (BQ + GSM8K_zh survivors, PAWS-X swaps & LCQMC & AFQMC excluded)..."
     )
     platt_cal = fit_platt_on_dev(args.reranker_url, platt_dev_pairs)
-    platt_cal["calibration_datasets"] = ["pawsx_zh(stage2_survivors)", "bq", "gsm8k_zh(stage2_survivors)"]
+    platt_cal["calibration_datasets"] = ["bq", "gsm8k_zh(stage2_survivors)"]
     platt_cal["excluded_noisy_datasets"] = ["lcqmc"]
     (report_dir / "zh_platt_calibration.json").write_text(
         json.dumps(platt_cal, indent=2, ensure_ascii=False), encoding="utf-8"

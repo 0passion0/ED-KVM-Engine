@@ -21,9 +21,14 @@ backend/target/
 
 # Runtime checkpoints, local data & test outputs
 data/
+.aistudio/
 .playwright-cli/
 *.log
-benchmarks/.hf_cache/**/onnx/
+__pycache__/
+benchmarks/__pycache__/
+benchmarks/data/
+benchmarks/data_zh/
+benchmarks/.hf_cache/
 *.onnx
 *.onnx_data
 

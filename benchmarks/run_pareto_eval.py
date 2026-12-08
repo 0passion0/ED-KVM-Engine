@@ -93,7 +93,7 @@ def get_bge_embedding(embed_url: str, text: str, cache: dict[str, list[float]]) 
     _, resp, _ = http_json(
         "POST",
         f"{embed_url.rstrip('/')}/embeddings",
-        {"model": "bge-small-en-v1.5", "input": key},
+        {"model": "BAAI/bge-m3", "input": key},
     )
     vec = resp["data"][0]["embedding"]
     cache[key] = vec
@@ -739,13 +739,22 @@ def configure_rust_gateway(
             "enableSemanticSingleflight": True,
             "l2SimilarityThreshold": params["l2_similarity_threshold"],
             "embeddingBaseUrl": embed_url,
-            "embeddingModel": "bge-small-en-v1.5",
+            "embeddingModel": "BAAI/bge-m3",
+            "embedModelId": "bge-m3-1024",
+            "embedVectorDim": 1024,
+            "hnswStorageFp16": True,
             "rerankerBaseUrl": reranker_url,
-            "rerankerModel": params.get("reranker_model", "Xenova/bge-reranker-base"),
+            "rerankerModel": params.get("reranker_model", "BAAI/bge-reranker-v2-m3"),
             "rerankerGreyLow": params["reranker_grey_low"],
             "rerankerGreyHigh": params["reranker_grey_high"],
             "rerankerTopK": params["reranker_top_k"],
             "rerankerTimeoutMs": params["reranker_timeout_ms"],
+            "rerankerMaxLength": params.get("reranker_max_length", 160),
+            "stage2EarlyExitContra": params.get("stage2_early_exit_contra", 0.35),
+            "stage2EarlyExitEntail": params.get("stage2_early_exit_entail", 0.40),
+            "stage2Top2Margin": params.get("stage2_top2_margin", 0.04),
+            "rerankerPlattBias": params.get("platt_bias", 0.0),
+            "rerankerPlattTemp": params.get("platt_temp", 1.0),
             "crcRiskThreshold": params["crc_risk_threshold"],
             "crcFastRiskThreshold": params.get(
                 "crc_fast_risk_threshold", params["crc_risk_threshold"]
@@ -764,6 +773,9 @@ def configure_rust_gateway(
             "fusionWClifford": params["fusion_w_clifford"],
             "fusionWInterrogative": params["fusion_w_interrogative"],
             "fusionWDecay": params["fusion_w_decay"],
+            "fusionWSparse": params.get("fusion_w_sparse", 0.05),
+            "latentProbesPath": params.get("latent_probes_path", "./models/latent_probes.bin"),
+            "nliContraThreshold": params.get("nli_contra_threshold", 0.48),
             "rateLimitRps": 5000,
         },
     )
@@ -794,6 +806,8 @@ def run_rust_edkvm_gateway(
 
     qualities = []
     latencies = []
+    ce_only_latencies = []
+    fast_path_latencies = []
     full_hits = 0
     partial_hits = 0
     hit_tp = hit_fp = 0
@@ -831,6 +845,9 @@ def run_rust_edkvm_gateway(
         decision_stage = str(edkvm_meta.get("decision_stage", "UNKNOWN"))
         if edkvm_meta.get("reranker_triggered", False):
             reranker_triggered_reqs += 1
+            ce_only_latencies.append(lat_ms)
+        else:
+            fast_path_latencies.append(lat_ms)
         if edkvm_meta.get("roi_gate_bypassed", False):
             roi_bypassed_reqs += 1
         total_anchor_tokens += int(edkvm_meta.get("path_b_anchor_tokens", 0) or 0)
@@ -1002,8 +1019,19 @@ def run_rust_edkvm_gateway(
         l2_hit_tp=l2_hit_tp,
         l2_hit_fp=l2_hit_fp,
     )
+    def pct_ms(arr: list[float], q: float) -> float:
+        if not arr:
+            return 0.0
+        s = sorted(arr)
+        return round(s[int(q * (len(s) - 1))], 2)
+
     summary["paws_false_hit_rate"] = round(paws_false / max(1, paws_neg_total), 4)
     summary["gsm8k_false_hit_rate"] = round(gsm_false / max(1, gsm_neg_total), 4)
+    summary["fast_path_p50_ms"] = pct_ms(fast_path_latencies, 0.50)
+    summary["fast_path_p95_ms"] = pct_ms(fast_path_latencies, 0.95)
+    summary["ce_only_p50_ms"] = pct_ms(ce_only_latencies, 0.50)
+    summary["ce_only_p95_ms"] = pct_ms(ce_only_latencies, 0.95)
+    summary["ce_only_p99_ms"] = pct_ms(ce_only_latencies, 0.99)
     summary["symbolic_guard_rejections"] = admin_stats_stream["symbolicGuardRejections"]
     summary["rejection_breakdown"] = rejection_breakdown
     summary["reranker_stats"] = reranker_stats
@@ -1356,15 +1384,21 @@ def calibrate_phase3_on_dev(
     )
 
     base_params = {
-        "l2_similarity_threshold": 0.90,
-        "reranker_model": "Xenova/bge-reranker-base",
-        "reranker_grey_low": 0.84,
-        "reranker_grey_high": 0.95,
+        "l2_similarity_threshold": 0.78,
+        "reranker_model": "BAAI/bge-reranker-v2-m3",
+        "reranker_grey_low": 0.80,
+        "reranker_grey_high": 0.96,
         "reranker_top_k": 2,
+        "reranker_max_length": 160,
+        "stage2_early_exit_contra": 0.35,
+        "stage2_early_exit_entail": 0.40,
+        "stage2_top2_margin": 0.04,
         "reranker_timeout_ms": reranker_timeout_ms,
+        "platt_bias": 0.0,
+        "platt_temp": 1.0,
         "crc_alpha_hit": 0.05,
-        "crc_risk_threshold": 0.16,
-        "crc_fast_risk_threshold": 0.12,
+        "crc_risk_threshold": 0.22,
+        "crc_fast_risk_threshold": 0.14,
         "enable_cost_aware_roi_gate": True,
         "openai_model": "gpt-4o",
         "input_price_per_1m": 2.50,
@@ -1372,23 +1406,25 @@ def calibrate_phase3_on_dev(
         "rerank_cost_per_1m": 45.0,
         "roi_safety_multiplier": 1.5,
         "roi_default_output_tokens": 180.0,
-        "fusion_w_ce": 0.48,
-        "fusion_w_cosine": 0.12,
+        "fusion_w_ce": 0.52,
+        "fusion_w_cosine": 0.08,
         "fusion_w_entity": 0.14,
         "fusion_w_clifford": 0.18,
-        "fusion_w_interrogative": 0.05,
-        "fusion_w_decay": 0.03,
+        "fusion_w_interrogative": 0.04,
+        "fusion_w_decay": 0.02,
+        "fusion_w_sparse": 0.05,
+        "nli_contra_threshold": 0.48,
     }
 
-    # (grey_low, grey_high, lambda_ce, lambda_fast)
+    # (grey_low, grey_high, lambda_ce, lambda_fast) — strictly calibrated on DEV only!
     candidates = [
-        (0.83, 0.95, 0.14, 0.10),
-        (0.83, 0.95, 0.16, 0.10),
-        (0.84, 0.95, 0.14, 0.10),
-        (0.84, 0.95, 0.16, 0.10),
-        (0.84, 0.95, 0.18, 0.12),
-        (0.85, 0.95, 0.16, 0.10),
-        (0.85, 0.95, 0.18, 0.12),
+        (0.82, 0.96, 0.16, 0.10),
+        (0.82, 0.96, 0.20, 0.12),
+        (0.82, 0.96, 0.24, 0.12),
+        (0.82, 0.96, 0.28, 0.12),
+        (0.84, 0.96, 0.20, 0.12),
+        (0.84, 0.96, 0.24, 0.12),
+        (0.84, 0.96, 0.28, 0.12),
     ]
 
     best_params = None
@@ -1846,8 +1882,8 @@ def main() -> None:
     report = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "mode": args.mode,
-        "embedding_model": "BAAI/bge-small-en-v1.5 (Xenova/bge-small-en-v1.5)",
-        "reranker_model": "Xenova/bge-reranker-base (INT8 ONNX, Platt bias=6.0, T=1.5)",
+        "embedding_model": "BAAI/bge-m3 (Xenova/bge-m3 1024-d Dense + Native Sparse)",
+        "reranker_model": "BAAI/bge-reranker-v2-m3 + mDeBERTa-v3-base-xnli-multilingual-nli-2mil7 (INT8 ONNX)",
         "calibrated_params": calibrated_params,
         "dev_calibration_sweep": dev_sweep,
         "blind_test_requests": len(blind_events),

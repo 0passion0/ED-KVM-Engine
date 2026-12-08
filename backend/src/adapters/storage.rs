@@ -30,8 +30,9 @@ use tracing::{debug, info, warn};
 use crate::core::wtinylfu::{LifecycleStats, WTinyLfuPolicy};
 use crate::domain::current_epoch_ms;
 use crate::pipeline::epistemic::{temporal_decay_weight, CacheTier, TemporalHalfLife};
+use crate::pipeline::subword_math::SparseToken;
 
-/// Persisted L1/L2 semantic cache entry storing dense vector, sparse lexical weights,
+/// Persisted L1/L2 semantic cache entry storing dense vector, native sparse subword tokens,
 /// strict `embed_model_id` + `vector_dim` metadata, and symbolic guard fingerprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +49,8 @@ pub struct CacheEntryRecord {
     pub vector_dim: usize,
     #[serde(default)]
     pub sparse_weights: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub sparse_tokens: Vec<SparseToken>,
     pub half_life: TemporalHalfLife,
     pub half_life_secs: f64,
     pub created_at_ms: u64,
@@ -716,6 +719,7 @@ impl StorageBackend for PostgresPgVectorBackend {
             embedding,
             embed_model_id,
             sparse_weights,
+            sparse_tokens: Vec::new(),
             half_life: match row.get::<_, String>(8).as_str() {
                 "eternal_365d" => TemporalHalfLife::Eternal,
                 "short_24h" => TemporalHalfLife::Short,
@@ -816,6 +820,7 @@ impl StorageBackend for PostgresPgVectorBackend {
                 embedding,
                 embed_model_id,
                 sparse_weights,
+                sparse_tokens: Vec::new(),
                 half_life: TemporalHalfLife::Medium,
                 half_life_secs,
                 created_at_ms,
@@ -1473,6 +1478,7 @@ mod tests {
             embed_model_id: "bge-small-en-v1.5".to_string(),
             vector_dim: 3,
             sparse_weights: BTreeMap::new(),
+            sparse_tokens: Vec::new(),
             half_life: TemporalHalfLife::Eternal,
             half_life_secs: TemporalHalfLife::Eternal.half_life_secs(),
             created_at_ms: current_epoch_ms(),
@@ -1531,6 +1537,7 @@ mod tests {
             embed_model_id: "bge-small-en-v1.5".to_string(),
             vector_dim: 384,
             sparse_weights: BTreeMap::new(),
+            sparse_tokens: Vec::new(),
             half_life: TemporalHalfLife::Medium,
             half_life_secs: TemporalHalfLife::Medium.half_life_secs(),
             created_at_ms: current_epoch_ms(),
@@ -1562,6 +1569,7 @@ mod tests {
             embed_model_id: "bge-m3-1024".to_string(),
             vector_dim: 1024,
             sparse_weights: BTreeMap::from([("花呗".to_string(), 1.0), ("开通".to_string(), 0.8)]),
+            sparse_tokens: Vec::new(),
             half_life: TemporalHalfLife::Medium,
             half_life_secs: TemporalHalfLife::Medium.half_life_secs(),
             created_at_ms: current_epoch_ms(),

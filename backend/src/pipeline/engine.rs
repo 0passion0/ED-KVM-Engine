@@ -751,8 +751,20 @@ impl EdkvmEngine {
         if let Some(v) = partial.singleflight_keepalive_on_zero_receivers {
             self.config.singleflight_keepalive_on_zero_receivers = v;
         }
-        if let Some(v) = partial.refusal_templates {
-            self.config.refusal_templates = v;
+        if let Some(v) = partial.latent_probes_path {
+            self.config.latent_probes_path = v;
+        }
+        if let Some(v) = partial.nli_contra_threshold {
+            self.config.nli_contra_threshold = v;
+        }
+        if let Some(v) = partial.stage2_early_exit_contra {
+            self.config.stage2_early_exit_contra = v;
+        }
+        if let Some(v) = partial.stage2_early_exit_entail {
+            self.config.stage2_early_exit_entail = v;
+        }
+        if let Some(v) = partial.stage2_top2_margin {
+            self.config.stage2_top2_margin = v;
         }
 
         self.config.clamp_invariants();
@@ -1140,12 +1152,11 @@ impl EdkvmEngine {
                 let now_ms = current_epoch_ms();
                 let steps = vec![
                     format!(
-                        "安全/Agent 守卫触发直通旁路（原因：{}，命名空间：{}）",
+                        "Security/Agent guard bypass (reason={}, namespace={})",
                         done.guard_reason.as_str(),
                         done.namespace
                     ),
-                    "已跳过流形检索与 TTT/骨架写回（no-store），杜绝跨用户数据或实时状态污染"
-                        .into(),
+                    "Skipped manifold retrieval and TTT/skeleton write-back (no-store)".into(),
                 ];
                 let trace = QueryTrace {
                     trace_id: format!("tr_{now_ms}_{}", self.total_queries),
@@ -1769,8 +1780,11 @@ impl EdkvmEngine {
             conclusion_code: conclusion_code.clone(),
             slots,
             reasoning_steps: vec![
-                format!("已核验知识截面写入流形（域：{}）", graph.domain.as_str()),
-                format!("FHRR 概念原子签名：{}", semantics.entity),
+                format!(
+                    "Verified knowledge section stored (domain={})",
+                    graph.domain.as_str()
+                ),
+                format!("FHRR atomic signature: {}", semantics.entity),
             ],
             tokens_used: 0,
             provider_used: crate::domain::OracleProvider::Mock,

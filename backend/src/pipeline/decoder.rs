@@ -180,7 +180,7 @@ pub fn compute_numeric_regime(sem: &ParsedSemantics) -> Option<String> {
 fn live_template_num_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(<=|>=|<|>|==)\s*\d+(?:\.\d+)?\s*(元|天|ms|%|年|qps)?")
+        Regex::new(r"(?i)(<=|>=|<|>|==)\s*\d+(?:\.\d+)?\s*(ms|%|qps)?")
             .expect("valid template substitution regex")
     })
 }
@@ -457,8 +457,8 @@ impl LocalDualTrackDecoder {
                 text: patched.to_string(),
                 slots,
                 steps: vec![
-                    "局部拓扑裂缝已由上游神谕补丁钉扎".into(),
-                    "经胞腔层热扩散重整后直接合成输出".into(),
+                    "Local topological gap pinned by upstream Oracle patch".into(),
+                    "Synthesized via cellular sheaf heat-diffusion renormalization".into(),
                 ],
             };
         }
@@ -470,10 +470,10 @@ impl LocalDualTrackDecoder {
             slots.insert("verified".into(), json!(false));
             return RenderedOutput {
                 text: format!(
-                    "【本地流形草稿（低置信度）】尚未针对「{snippet}」建立已验证推理骨架。"
+                    "[LOW_CONFIDENCE_DRAFT] No verified reasoning skeleton for '{snippet}'."
                 ),
                 slots,
-                steps: vec!["当前区域尚未完成流形测绘".into()],
+                steps: vec!["Manifold chart not yet calibrated for this region".into()],
             };
         };
 
@@ -494,13 +494,7 @@ impl LocalDualTrackDecoder {
         let mut rendered = patched_text.unwrap_or(&skel.template_text).to_string();
         if patched_text.is_none() && sem.distilled_proto_id.is_none() {
             if let (Some(val), Some(cmp)) = (sem.numeric_value, sem.numeric_comparator) {
-                let unit_str = sem.numeric_unit.as_deref().unwrap_or(
-                    if sem.domain == DomainShardId::Finance {
-                        "元"
-                    } else {
-                        ""
-                    },
-                );
+                let unit_str = sem.numeric_unit.as_deref().unwrap_or("");
                 let replacement = if unit_str.is_empty() {
                     format!("{} {val}", cmp.as_str())
                 } else {

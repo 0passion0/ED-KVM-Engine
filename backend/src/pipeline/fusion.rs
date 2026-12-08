@@ -1,15 +1,11 @@
-//! Dual-Track Low-Entropy Fusion Engine for Causal DAG Partial Hits.
+//! Phase 6 Zero-Lexicon Dual-Track Fusion Engine for Causal DAG Partial Hits (`fusion.rs`).
 //!
-//! - Constructs compact delta prompts containing ONLY `V_miss` sub-questions plus read-only
-//!   evidence anchors `y_u` from cached `CorefPremise` predecessors, explicitly instructing the
-//!   upstream model NOT to repeat already-cached answers (maximizing Output Token savings).
-//! - Performs deterministic zero-LLM-cost structured alignment for independent sub-questions
-//!   (compatible with OpenAI SSE chunk streaming), with optional 1-pass SLM prose stitching.
+//! - Builds minimal delta prompts containing ONLY `V_miss` sub-questions plus read-only
+//!   evidence anchors `y_u` from cached `CorefPremise` predecessors.
+//! - Deterministically aligns resolved node outputs in original DAG order with zero hardcoded
+//!   conversational-opener word lists and zero extra LLM cost.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-
-use regex::Regex;
 
 use crate::pipeline::dag::CausalQueryDag;
 use crate::ports::SlmRendererPort;
@@ -36,7 +32,6 @@ impl DualTrackFusionEngine {
     ) -> String {
         let mut lines = Vec::new();
 
-        // Collect strictly needed read-only evidence anchors from cached predecessors.
         let mut injected_anchors: Vec<(usize, &str)> = Vec::new();
         for &m in miss_nodes {
             for pred in dag.premise_predecessors(m) {
@@ -49,20 +44,14 @@ impl DualTrackFusionEngine {
         }
 
         if !injected_anchors.is_empty() {
-            lines.push(
-                "[Read-Only Verified Context Anchors — DO NOT repeat these in your output]:"
-                    .to_string(),
-            );
+            lines.push("[Read-Only Context Anchors]:".to_string());
             for (pred_id, ans) in injected_anchors {
                 let q = dag
                     .nodes
                     .get(pred_id)
                     .map(|n| n.normalized_query.as_str())
                     .unwrap_or("");
-                lines.push(format!(
-                    "- Anchor #{}: Q=\"{q}\" => A=\"{ans}\"",
-                    pred_id + 1
-                ));
+                lines.push(format!("- #{}: Q=\"{q}\" => A=\"{ans}\"", pred_id + 1));
             }
             lines.push(String::new());
         }
@@ -72,16 +61,11 @@ impl DualTrackFusionEngine {
                 if lines.is_empty() {
                     return node.normalized_query.clone();
                 }
-                lines.push("Answer ONLY the following unanswered question concisely:".to_string());
                 lines.push(node.normalized_query.clone());
                 return lines.join("\n");
             }
         }
 
-        lines.push(
-            "Answer ONLY the following numbered sub-questions (do not repeat any cached anchors above), preserving numbering:"
-                .to_string(),
-        );
         for (pos, &node_id) in miss_nodes.iter().enumerate() {
             if let Some(node) = dag.nodes.get(node_id) {
                 lines.push(format!("{}. {}", pos + 1, node.normalized_query));
@@ -102,7 +86,6 @@ impl DualTrackFusionEngine {
             return out;
         }
 
-        // Split numbered lines `1. ... 2. ...`
         let mut current_idx: Option<usize> = None;
         let mut buckets: Vec<String> = vec![String::new(); miss_nodes.len()];
         for line in trimmed.lines() {
@@ -143,7 +126,6 @@ impl DualTrackFusionEngine {
             return out;
         }
 
-        // Paragraph fallback.
         let paras: Vec<&str> = trimmed
             .split("\n\n")
             .map(str::trim)
@@ -156,29 +138,8 @@ impl DualTrackFusionEngine {
             return out;
         }
 
-        // Safe fallback: attach combined delta response to first missed node so zero information is lost.
         out.insert(miss_nodes[0], trimmed.to_string());
         out
-    }
-
-    /// Strip redundant conversational filler openers ("好的，下面为你解释…", "Sure, here is...")
-    /// when assembling multiple independent answers so the merged output reads naturally.
-    fn strip_redundant_opener(ans: &str) -> String {
-        static OPENER_RE: OnceLock<Regex> = OnceLock::new();
-        let re = OPENER_RE.get_or_init(|| {
-            Regex::new(
-                r"(?i)^(?:(?:好的|当然|没问题|明白了|您好|你好)[，,！!。:\s]*(?:(?:下面|以下|接下来|现在)?(?:为您|为你|帮你|我来)?(?:简要|简单)?(?:解释|解答|回答|介绍|说明)(?:一下)?[：:。\n]+)?|^(?:sure|certainly|of\s+course|happy\s+to\s+help)[,!.\s]*(?:here\s+(?:is|are)\s+(?:a\s+)?(?:brief\s+)?(?:explanation|answer|overview)[^:\n]*[:.\n]+)?)",
-            )
-            .expect("valid opener strip regex")
-        });
-        let trimmed = ans.trim();
-        let replaced = re.replace(trimmed, "");
-        let stripped = replaced.trim();
-        if stripped.chars().count() >= 10 {
-            stripped.to_string()
-        } else {
-            trimmed.to_string()
-        }
     }
 
     fn clean_topic_heading(raw_query: &str) -> String {
@@ -215,7 +176,7 @@ impl DualTrackFusionEngine {
             .iter()
             .filter_map(|node| {
                 resolved_answers.get(&node.id).and_then(|ans| {
-                    let clean = Self::strip_redundant_opener(ans);
+                    let clean = ans.trim().to_string();
                     if clean.is_empty() {
                         None
                     } else {
@@ -245,7 +206,6 @@ impl DualTrackFusionEngine {
         let mut sections = Vec::with_capacity(cleaned_entries.len());
         for (node, clean) in cleaned_entries {
             let heading = Self::clean_topic_heading(&node.normalized_query);
-            // Avoid duplicating a top-level heading if the cached answer already begins with one.
             let body = if clean.starts_with('#') {
                 clean
             } else {
@@ -309,17 +269,14 @@ mod tests {
 
     #[test]
     fn delta_prompt_injects_only_needed_coref_anchor_and_fuses_in_order() {
-        let dag = CausalDagDecomposer::decompose(
-            "1. Who founded SpaceX? 2. Based on that, where was he born?",
-        );
+        let dag = CausalDagDecomposer::decompose("1. Who founded SpaceX? 2. Where was #1 born?");
         let mut cached = BTreeMap::new();
         cached.insert(0, "Elon Musk founded SpaceX.".to_string());
 
         let prompt = DualTrackFusionEngine::build_delta_prompt(&dag, &cached, &[1]);
-        assert!(prompt.contains("Anchor #1"));
+        assert!(prompt.contains("#1"));
         assert!(prompt.contains("Elon Musk"));
-        assert!(prompt.contains("DO NOT repeat"));
-        assert!(prompt.contains("where was he born"));
+        assert!(prompt.contains("Where was #1 born"));
 
         let mut resolved = cached;
         resolved.insert(1, "Pretoria, South Africa.".to_string());

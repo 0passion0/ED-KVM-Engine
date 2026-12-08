@@ -2,14 +2,15 @@
 
 # ED-KVM Manifold Engine（企业级跨用户高精度语义 KV 缓存网关）
 
-**模型无关的应用层外部动力学 KV 流形与符号风控网关 · 以数学边界严格守住 $\ge 95\%$ 命中精度红线**
+**零自然语言词典 · 纯数学几何不变量 + 神经探针内核 · 严格守住 $\ge 95\%$ Hit-Only Precision 红线**
 
 [**简体中文**](./README.md) · [**English**](./README.en.md)
 
 ![License](https://img.shields.io/badge/License-Proprietary%20%2F%20Closed%20Source-b91c1c)
 ![Rust Core](https://img.shields.io/badge/Core-Rust%20%2B%20Axum%20%2B%20Tokio-0f766e)
+![Zero Lexicon](https://img.shields.io/badge/Architecture-Zero--Lexicon%20Purified-7c3aed)
 ![Frontend](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript%20%2B%20Tailwind%20v4-2563eb)
-![Hit Precision](https://img.shields.io/badge/Hit--Only%20Precision-100.00%25%20Blind%20Verified-15803d)
+![Hit Precision](https://img.shields.io/badge/Hit--Only%20Precision-97.58%25%20EN%20%7C%20100.00%25%20ZH-15803d)
 
 </div>
 
@@ -21,9 +22,9 @@
 ## 目录
 
 - [1. 项目简介与核心痛点](#1-项目简介与核心痛点)
-- [2. 生产级架构与核心管道](#2-生产级架构与核心管道)
+- [2. 零词典纯数学与神经架构（Phase 6 & Phase 6.5）](#2-零词典纯数学与神经架构phase-6--phase-65)
 - [3. 仓库目录结构](#3-仓库目录结构)
-- [4. 实测基准表现（Phase 5 中文 & LODO 盲测）](#4-实测基准表现phase-5-中文--lodo-盲测)
+- [4. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）](#4-实测基准表现phase-65-消融英中盲测与-agent-e2e)
 - [5. 快速开始与环境配置](#5-快速开始与环境配置)
 - [6. OpenAI 兼容协议、控制面 API 与 Prometheus 指标](#6-openai-兼容协议控制面-api-与-prometheus-指标)
 - [7. 工程规范与质量门禁](#7-工程规范与质量门禁)
@@ -34,16 +35,16 @@
 ## 1. 项目简介与核心痛点
 
 传统基于扁平向量余弦相似度的语义缓存（Semantic Cache）在企业级生产场景中存在四大致命短板：
-1. **高词面重合误命中**：对**否定/反义翻转**（开通 vs 取消）、**数值/边界变动**（`500 元以内` vs `500 元以上`、`18` vs `180`）、**词序主宾对调**（PAWS / PAWS-X）极度迟钝，纯向量相似度 `>= 0.95` 在中文 `PAWS-X` 与 `GSM8K_zh` 上仍会产生 **32.93%–98.39%** 的误命中崩盘。
+1. **高词面重合误命中**：对**数值/边界微调**（`137` vs `1`、`严格大于 1000` vs `严格小于 1000`）、**词序主宾对调**（PAWS / PAWS-X）以及**长文本尾部细微约束反转**极度迟钝；纯 `bge-m3` 余弦 `>= 0.95` 在中文 `PAWS-X` 与 `GSM8K_zh` 上仍产生 **32.93%–98.39%** 的误命中崩盘。
 2. **复合问题无法部分复用**：多子问题请求或含上下文指代的多跳请求在传统全句缓存下直接失效。
-3. **分母稀释陷阱与 OCRC 召回死锁**：将直通上游 Oracle 的未命中样本计入混合准确率，会掩盖缓存真实命中精度（Hit-Only Precision）的下滑；而简单全局收紧阈值又会导致未见过域陷入零召回死锁。
-4. **生产协议事故隐患**：缺少 `response_format` / `tools` 协议隔离、高 `temperature` 旁路、L2 污点输出拦截以及流式 Leader 断连保活，容易引发跨租户/跨契约串味与流中断。
+3. **分母稀释陷阱与自然语言词典维护灾难**：把未命中透传混入准确率会掩盖缓存真实精准度下滑；而靠源码写死反义词、停用词、业务实体词典不仅泛化极差，还会随语种和业务演化迅速腐化。
+4. **纯 CPU INT8 精排尾延迟与生产协议事故**：无早退的多候选双向精排容易将纯 CPU P95 拖至 `633–777 ms`；同时缺少 `response_format` / `tools` 隔离、高温旁路、L2 拒写护栏与断连保活会引发协议串味与流中断。
 
-**ED-KVM** 作为完全解耦底层模型厂商的应用层中间件运行，结合 **Ring-LSH + FP16 HNSW 检索引擎**、**因果语义 DAG 部分命中融合**、**双语符号/Clifford 守卫 + 灰区 ONNX 精排 + 条件保形风险控制（Conditional-on-Hit CRC）** 与 **生产级流式单飞（Detached Singleflight）**，在严格守住 $\ge 95\%$ Hit-Only Precision 红线的同时实现跨用户共享复用与成本压降。
+**ED-KVM** 作为完全解耦底层模型厂商的应用层 Rust + Axum 网关，已完成 **Phase 6（零词典纯数学与神经内核净化）** 与 **Phase 6.5（Stage-2 CPU 延迟瘦身与单模型消融）**：源码中彻底清除所有自然语言词表与 `jieba-rs`，仅以 **纯 Unicode 词法数学原语 + 加权 Kendall Tau 拓扑序 + 12 KB 二进制浮点 Latent Probes + `bge-m3` 稀疏/稠密信号 + 单模型 `mDeBERTa-v3-base-xnli` 前向早退级联 + Per-Namespace Conditional-on-Hit CRC** 守住 $\ge 95\%$ 命中精度红线，并将纯 CPU Stage-2 P95 压至 **124.51–142.05 ms**。
 
 ---
 
-## 2. 生产级架构与核心管道
+## 2. 零词典纯数学与神经架构（Phase 6 & Phase 6.5）
 
 ```text
 +-------------------------------------------------------------------------+
@@ -60,38 +61,42 @@
 +-------------------------------------------------------------------------+
 |                   Rust ED-KVM Engine (backend/ Axum + Tokio)            |
 |                                                                         |
-|  Stage 0: P0 协议契约与安全门控 (guard.rs / epistemic.rs)                 |
-|    - 双向 PII 脱敏拦截 + 易变时效意图 Bypass + 多模态 / n>1 / 高温 Bypass |
-|    - response_format / tools / tool_choice 规范化 SHA-256 隔离分区       |
+|  Stage 0: P0 协议契约与零词典安全门控 (guard.rs / latent_probes.rs)     |
+|    - Luhn 信用卡校验 + 香农信息熵 H(s)>4.5 + Email/IP/JWT/PEM 结构正则  |
+|    - 12 KB 浮点线性探针 (`models/latent_probes.bin`): PII/时效/拒答拦截 |
+|    - response_format / tools / temperature / n>1 / 多模态 SHA-256 隔离  |
 |                                                                         |
 |  Stage 1: 因果语义 DAG + L1/L2 混合检索 (dag.rs / fusion.rs / storage.rs)|
-|    - bge-m3 Dense+Sparse / 混合编码 + Ring-LSH+HNSW (FP16) + W-TinyLFU  |
-|    - 区分 Independent / CorefPremise / Synthesis 边并按拓扑波前部分复用  |
+|    - 纯标点/编号结构拆解 + bge-m3 Dense+Sparse 编码 + FP16 Ring-LSH/HNSW|
+|    - 区分 Independent / CorefPremise / Synthesis 边并波前增量融合       |
 |                                                                         |
-|  Stage 2: 仅两项零容忍硬逻辑否决 (zh_nlp.rs / guard.rs)                  |
-|    - jieba-rs 单例 + 代码标识符 + 中英数词/量级/双否定/排他边界精确校验    |
-|    - 仅 NumericMismatch 与 PolarityFlip 硬否决；其余进入连续软风险向量     |
+|  Stage 2: 纯数学硬否决 + 连续软风险向量 (subword_math.rs / guard.rs)   |
+|    - 纯 Unicode \p{Nd} 数值与数学符号 (<,<=,>,>=,!=,=) 硬核否决        |
+|    - bge-m3 稀疏显著词差 + 加权 Kendall Tau 序反转 + 邻接断裂检测       |
 |                                                                         |
-|  Stage 3: Cost-Aware VoI 门控 + 灰区 ONNX 精排 (roi_gate.rs / reranker.rs)|
-|    - bge-reranker-v2-m3 INT8 双向精排 + Dev 拟合 Platt 校准 + Fail-Open   |
+|  Stage 3: 紧凑 Diff-Window + 前向 NLI 早退级联 (reranker.rs / shared_cache)
+|    - 紧凑 Diff-Window (20/36/96/16, max_len=160) 锁定长文本尾部微调     |
+|    - Top-1 优先 + 边际 Top-2 (margin=0.04) + L1/L2 跨命名空间去重       |
+|    - 先跑前向 mDeBERTa (P_contra>0.35 或 P_entail<0.40 立即早退跳过反向)|
 |                                                                         |
-|  Stage 4: Conditional-on-Hit CRC + 反事实自愈 (core/crc.rs)             |
+|  Stage 4: Conditional-on-Hit CRC + 反事实近失审计 (core/crc.rs)         |
 |    - 独立管理 (lambda_ce, lambda_fast) 与 Per-Namespace 命名空间隔离     |
-|    - Hit-Only Ville E-Process + 零额外 LLM 调用的反事实近失审计自愈      |
+|    - Hit-Only Ville E-Process + 零额外成本近失审计自愈 & Fail-Open 熔断 |
 |                                                                         |
-|  Stage 5: Detached Singleflight + WriteAdmissionGuard + 集群同步         |
-|    - Leader 断连保活 + Follower 历史分片无损回放                         |
-|    - 拦截空回复 / 非 stop / refusal / 非法 JSON / PII 写入 L2             |
-|    - Redis Streams + Epoch Lease 跨节点增量同步 & PostgreSQL pgvector    |
+|  Stage 5: Detached Singleflight + WriteAdmissionGuard + 集群同步        |
+|    - Leader 断连保活 + Follower 无损回放 + Redis Streams + pgvector     |
 +-------------------------------------------------------------------------+
 ```
 
 ### 核心技术亮点
 
-- **中英双语与代码混杂原生底座（`zh_nlp.rs`、`guard.rs`）**：全局 `OnceLock<Jieba>` 单例分词 + 驼峰/蛇形/泛型代码标识符（如 `RwLock`、`Arc<Mutex<T>>`、`ERR_CONNECTION_REFUSED`）保留切分；支持中文大数/倍数/分数归一、双重否定抵消、排他限定条款抽取（`仅限`/`除了...以外`/`不含`）与 `PAWS-X` 词序反交换非线性风险 $I_{\text{swap}}$。
-- **FHRR 超维与 Clifford 反对称角色绑定（`core/fhrr.rs`、`core/sheaf.rs`、`core/ttt_memory.rs`）**：提供 $D=1024$ 复数相位正交极性算子、16 维 Clifford 双向量（120 分量反对称角色顺序检测）、双轨截面层论修补（Path B）及惊奇度驱动的领域隔离 TTT 快权重记忆。
-- **反事实近失审计与 per-namespace 隔离（`core/crc.rs`）**：零额外上游调用，利用正常 Miss 回源获得的 Oracle 结果对邻近候选做 `d_intel` 对比审计，结合 L2 正则 2 参数 Platt 偏移 `(a_ns, b_ns)` 与 Selective CRC UCB 在严格隔离命名空间的前提下尝试安全恢复召回。
-- **P0 生产级 SSE 单飞与写回护栏（`singleflight.rs`、`shared_cache.rs`、`guard.rs`）**：支持 `SseStreamAccumulator` 全流式累积与 Trailing Usage 解析；Leader 客户端中途断开不中断上游与 Follower 流；`WriteAdmissionGuard` 在保留上游响应直出的同时阻止残缺或错误模板污染共享 L2 缓存。
+- **零词典纯数学静态审计边界（`scripts/audit_zero_lexicon.py`）**：`backend/src/` 中 **0 条自然语言词典Violation**；彻底删除 `zh_nlp.rs`、`tech_qa.rs` 与 `jieba-rs`，仅保留阿拉伯数字（`\p{Nd}`）、数学比较符号、结构标点、Luhn 算法、香农信息熵（$H(s) > 4.5$ bits/char）与协议正则。
+- **Phase 6.5 Stage-2 延迟瘦身四重优化**：
+  1. **单模型 `nli_only` 替代双模型级联**：仅基于 DEV 集消融，使用 278M INT8 `mDeBERTa-v3-base-xnli` 替换双模型 `mDeBERTa + 568M bge-reranker-v2-m3`，常驻内存从 `2,740 MB` 降至 **`971.5 MB`（-64.5%）**，精度与召回反而更高。
+  2. **前向 NLI 矛盾/低蕴含级联早退**：先行计算 `mDeBERTa(q_new -> q_cached)`，若 `P_contra_fwd > 0.35` 或 `P_entail_fwd < 0.40` 直接熔断拒绝，跳过反向推理；中文盲测早退拦截率达 **36.49%**，AFQMC 压测早退率达 **45.5%–51.5%**。
+  3. **Top-1 优先审查 + 跨 L1/L2 候选去重**：按 Dense+Sparse 综合分排序后先仅送 Top-1，仅在 Top-1 未命中且分差 `< 0.04` 时边际补测 Top-2，并跨 `primary_ns` 与 `l2_global::shared` 去重，使每次触发平均评分降至 **1.00 pair/call**。
+  4. **紧凑 Diff-Window + ORT CPU 调优**：`max_length = 160`（单对零 Padding，`padding: false`），Diff-Window 参数收缩为 `head=20, ctx=36, max_diff=96, tail=16`（阈值 `180` 字符），配合 `intraOpNumThreads = 3` 与并发信号量，确保 1,952 字符代码重构提示尾部约束反转 100% 落入 160-token 预算并被拦截。
+- **12 KB 二进制潜空间线性探针（`latent_probes.rs`、`models/latent_probes.bin`）**：直接读取 `bge-m3` 等隐空间投影浮点向量 `w_volatile`、`w_pii`、`w_refusal` 与阈值，零关键词完成时效意图旁路、PII 风险门控与拒答写回阻断。
 
 ---
 
@@ -101,64 +106,71 @@
 .
 ├── .github/                  # 仓库工程治理配置（CI、CODEOWNERS、安全策略等）
 ├── backend/                  # 纯 Rust 引擎核心与 OpenAI 兼容服务端
-│   ├── Cargo.toml            # publish = false，引用专有 LICENSE
+│   ├── Cargo.toml            # publish = false，引用专有 LICENSE（已移除 jieba-rs）
 │   ├── src/
 │   │   ├── domain/           # 领域模型、BypassReason、EdkvmConfig、Error 定义
 │   │   ├── ports/            # 六边形架构端口抽象（Oracle / Decoder / Checkpoint）
-│   │   ├── core/             # crc / dense_embedder / fhrr / sheaf / torus_index / ttt_memory / wtinyLFU
-│   │   ├── pipeline/         # dag / fusion / guard / zh_nlp / epistemic / reranker / roi_gate /
-│   │   │                     # singleflight / shared_cache / resilience / neuro_symbolic / engine 等
+│   │   ├── core/             # crc / dense_embedder / fhrr / sheaf / torus_index / ttt_memory / wtinylfu
+│   │   ├── pipeline/         # subword_math / latent_probes / guard / dag / fusion / epistemic / reranker /
+│   │   │                     # roi_gate / singleflight / shared_cache / resilience / neuro_symbolic / engine
 │   │   ├── adapters/         # OpenAI / Gemini / Anthropic Oracle、Embedder、Storage (FP16 HNSW/PG)、Checkpoint
 │   │   ├── benchmarks/       # 内置对抗、F1 精准率、并发、V2/V4/V6 等核心基准测试模块
-│   │   └── api/              # Axum HTTP+SSE 路由、DTO、AppState 与指标控制面
-│   └── tests/                # integration_tests (17) / production_gateway_test (4) / redis_streams_sync_test (2)
-├── benchmarks/               # 公开数据集评测脚本与本地模型微服务（bge-m3 / ONNX reranker）
+│   │   └── api/              # Axum HTTP+SSE 路由、DTO、AppState 与 Prometheus 指标
+│   └── tests/                # integration_tests (10) / production_gateway_test (4) / redis_streams_sync_test (2)
+├── benchmarks/               # 公开数据集评测套件与本地 ONNX 微服务
 │   ├── download_datasets.py & download_zh_datasets.py
-│   ├── local_bge_embed_server.mjs & local_bge_m3_server.mjs & local_onnx_reranker_server.mjs
-│   ├── run_pareto_eval.py & run_zh_lodo_eval.py
-│   └── reports/              # 实时生成的 JSON/Markdown 验收报表（zh_lodo_report.{json,md}）
+│   ├── local_bge_m3_server.mjs & local_onnx_reranker_server.mjs (支持 nli_only / cascade_dual)
+│   ├── run_pareto_eval.py & run_zh_lodo_eval.py & run_phase65_ablation.py & test_agent_deep.py
+│   └── reports/              # JSON/Markdown 验收报表（pareto_report / zh_lodo_report / phase65_dev_ablation）
+├── models/                   # 12 KB 二进制浮点 Latent Probes (`latent_probes.bin` + meta)
+├── scripts/                  # 零词典静态审计 (`audit_zero_lexicon.py`) 与探针训练 (`train_latent_probes.py`)
 ├── frontend/                 # 纯 API 驱动的 React 19 + TypeScript 工作台（零引擎数学耦合）
-│   └── src/components/       # 实时控制台、评测矩阵、原语诊断实验室、网关调参面板
 ├── server.ts                 # 端口 3000 轻量网关与 Rust 进程守护（透明代理 /v1/*、/metrics、/healthz）
 ├── LICENSE                   # 专有闭源版权声明（All Rights Reserved）
 ├── README.md                 # 中文首页文档
 ├── README.en.md              # English Documentation
-├── .env.example              # 环境变量模板（严禁提交真实密钥）
-└── package.json              # private: true, license: "UNLICENSED"
+└── .env.example              # 环境变量模板（严禁提交真实密钥）
 ```
 
 ---
 
-## 4. 实测基准表现（Phase 5 中文 & LODO 盲测）
+## 4. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）
 
-所有数据均由真实公开数据集（`PAWS-X`、`BQ`、`LCQMC`、`GSM8K_zh`、`T2_en2zh`、`AFQMC`）与本地真实 `BAAI/bge-m3` + `BAAI/bge-reranker-v2-m3 (INT8)` + 编译版 `edkvm-server` 端到端压测产出（详见 [`benchmarks/reports/zh_lodo_report.md`](./benchmarks/reports/zh_lodo_report.md)）。
+所有结果均在纯 CPU INT8 环境下由真实 `BAAI/bge-m3`（`Xenova/bge-m3` q8）+ `mDeBERTa-v3-base-xnli-multilingual-nli-2mil7-ONNX` + 编译版 `edkvm-server` 端到端产出（详见 [`benchmarks/reports/pareto_report.md`](./benchmarks/reports/pareto_report.md) 与 [`benchmarks/reports/zh_lodo_report.md`](./benchmarks/reports/zh_lodo_report.md)）。
 
-### 4.1 中文全量防泄露盲测（`dev ∩ blind_test = ∅`，`AFQMC ∉ dev`）
+### 4.1 DEV 集单模型消融（仅用 DEV 集决策，零盲测泄露）
 
-| 系统方案 | 命中率 | Hit-Only Precision | Blended Quality | Valid Recall | PAWS-X FP | GSM8K_zh FP | All P50 / P95 | CE-Only P50 / P95 / P99 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline 1: Exact Hash | 4.60% | 100.00% | 100.00% | - | 0.00% | 0.00% | < 1 ms | N/A |
-| Baseline 2: Pure bge-m3 Cosine (`tau=0.85`) | 39.88% | 37.11% | 74.92% | - | 95.12% | 100.00% | - | N/A |
-| Baseline 2: Pure bge-m3 Cosine (`tau=0.90`) | 30.02% | 44.57% | 83.36% | - | 79.27% | 100.00% | - | N/A |
-| Baseline 2: Pure bge-m3 Cosine (`tau=0.95`) | 18.48% | 54.75% | 91.64% | - | 32.93% | 98.39% | - | N/A |
-| Baseline 3: Rust ED-KVM（无 CE） | 6.52% | 96.15% | 99.75% | 10.67% | 2.44% | 0.00% | 4.61 / 8.62 ms | N/A |
-| **Baseline 4: Full Phase 5 ED-KVM** | **5.27%** | **100.00%** (L2 100%) | **100.00%** | **5.93%** | **0.00%** | **0.00%** | **3.60 / 8.79 ms** | **66.28 / 154.03 / 206.87 ms** |
+| DEV 消融方案 | `:18091` RSS 内存 | EN DEV HitPrec | EN DEV Recall (PAWS) | EN DEV Stage-2 P95 | ZH DEV HitPrec | ZH DEV Stage-2 P95 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 方案 A：`cascade_dual` (`mDeBERTa` + `bge-reranker-v2-m3`) | 2,093.3 MB | 100.00% | 64.00% (11.1%) | 191.1 ms | 100.00% | 280.2 ms |
+| **方案 B：`nli_only`（`mDeBERTa` 前向早退，锁定）** | **985.1 MB** | **100.00%** | **68.00% (33.3%)** | **114.3 ms (-40.2%)** | **100.00%** | **151.3 ms (-46.0%)** |
 
-- **统计口径一致性验证**：未命中透传上游 Oracle 按 `1.0` 满分计算，严格满足数学不等式 $Q_{\text{blended}} \ge Q_{\text{hit}}$（`100.00% >= 100.00%`）。
-- **Live 容灾验证**：在人为制造 Reranker 超时（`40ms` 超时 vs `350ms` 慢响应）下，触发 `3` 次超时并全量 Fail-Open 透传 Oracle，实现 **0 HTTP 错误、0 误命中**。
+### 4.2 英文 5 数据集盲测（`PAWS` / `QQP` / `MuSiQue` / `GSM8K` / `NQ-Open`，745 请求）
 
-### 4.2 留一域零样本盲测（`AFQMC` LODO）与已知边界
+| 指标 | Phase 6（双模型） | Phase 6.5（锁定方案 B） | 提升 / 目标对比 |
+|---|---:|---:|---|
+| **Hit-Only Precision (All / L2)** | 96.75% | **97.58% (121/124) / 96.43% (54/56)** | **+0.83 pp**（红线 `>= 95%`） |
+| **Blended Quality** | 99.40% | **99.53%** | **+0.13 pp** |
+| **PAWS FP / GSM8K FP** | < 2% / 0.00% | **1.96% (1/51) / 0.00% (0/78)** | 严格满足 `< 2%` / `0.00%` |
+| **PAWS Valid Recall / 输出 Token 节省** | 34.5% / 16.03% | **44.8% (13/29) / 21.96%** | **+10.3 pp / +5.93 pp** |
+| **Stage-2 NLI/CE-Only P50 / P95 / P99** | 433.17 / 777.10 / 828.52 ms | **84.61 / 142.05 / 153.20 ms** | **P95 提速 5.47x**（超时 `0`） |
+| **Fast-Path P50 / P95 & 全流 P50 / P95** | — | **5.01 / 8.16 ms** · **5.37 / 85.76 ms** | Fast `< 15 ms` / 全流 `< 90 ms` |
+| **对抗 Zipf 生产回放 (`alpha=1.0`, 1000 reqs)** | — | HitPrec **99.84%**, 输出节省 **68.79%** | Hard-Neg FP **0.96%**, P50/P95 **1.43 / 6.68 ms** |
 
-- **Stage A（纯零样本门控）**：`Hit-Only Precision = 100.00%`（`0 TP / 0 FP`），在未见金融领域下成功拦截高风险误命中。
-- **Stage B（零额外成本反事实近失审计）**：在 Wave 1–2 期间共记录 `55` 次反事实近失审计与命名空间独立 Platt 拟合（`a_ns = 0.8500, b_ns = -0.4163`），且对 `general_zh` 命名空间零污染（`lambda_ce` 维持 `0.0503`）。由于通用零样本 `bge-reranker-v2-m3` 在 `AFQMC` Wave 2 前 8 高分样本中存在 5 条难负样本，Selective CRC 保守安全门控拒绝放宽阈值（`0 TP / 0 FP`，精度维持 `100.00%`）；因此 Go/No-Go 12 项红线通过 **11/12**，**AFQMC 召回破冰需配合领域精排微调**以在不突破 $\ge 95\%$ 精度红线的前提下提升召回。
+### 4.3 中文 5 数据集 LODO 盲测（`dev ∩ blind_test = ∅`，`AFQMC ∉ dev`，1,196 请求）
 
-### 4.3 Rust 核心测试覆盖（78/78 全部通过）
+| 指标 | Phase 6（双模型） | Phase 6.5（锁定方案 B） | 提升 / 目标对比 |
+|---|---:|---:|---|
+| **Hit-Only Precision (All / L2)** | 98.44% | **100.00% / 100.00%** | **+1.56 pp**（红线 `>= 95%`） |
+| **Blended Quality** | 99.92% | **100.00%** | 满足数学不等式 $Q_{\text{blended}} \ge Q_{\text{hit}}$ |
+| **PAWS-X FP / GSM8K_zh FP** | 1.22% / 0.00% | **0.00% / 0.00%** | 零误命中 |
+| **Stage-2 NLI/CE-Only P50 / P95 / P99** | 284.75 / 633.47 / 1394.00 ms | **62.39 / 124.51 / 169.27 ms** | **P95 提速 5.09x / P99 提速 8.24x** |
+| **Fast-Path P50 / P95 & 全流 P50 / P95** | 6.49 / 17.23 ms · 7.74 / 306.98 ms | **6.06 / 11.00 ms · 6.36 / 34.58 ms** | **全流 P95 提速 8.88x**（超时 `0`） |
+| **前向早退率 (`Early-Exit Rate`)** | 0% | **36.49%**（`AFQMC` 达 **45.5%–51.5%**） | 有效跳过冗余反向 NLI |
 
-- **55 项单元测试**（`backend/src/*`）：覆盖 FHRR 相位正交、TTT 记忆与正交梯度投影、Sheaf 裂缝扩散、W-TinyLFU、HNSW + FP16 存储隔离、Conditional-CRC + 反事实近失审计、DAG 波前融合、中文 `jieba-rs` + 双否定/排他/数词守卫、P0 SHA-256 协议契约与 `WriteAdmissionGuard`、Detached Singleflight 等。
-- **23 项端到端与基础设施集成测试**：
-  - `tests/integration_tests.rs`：**17/17 通过**（含 64 条对抗基准、100+10 精准率与压力测试、自定义 QA 评测、PII 拦截、无头队阻塞并发压测、WAL 重放等）。
-  - `tests/production_gateway_test.rs`：**4/4 通过**（含跨租户 L2/DAG/SSE 闭环、协议契约隔离与自动 Bypass、L2 `WriteAdmissionGuard` 污染拦截、Detached Singleflight Leader 中途断连 Follower 无损完成）。
-  - `tests/redis_streams_sync_test.rs`：**2/2 通过**（Redis 断连后 Epoch 失效防丢失同步与断连 Fail-Open）。
+- **Live 容灾与 `AFQMC` 零样本 LODO**：Live Reranker 超时压测 5/5 Fail-Open 透传 Oracle，**0 HTTP 错误、0 误命中**；零样本 `AFQMC` Stage A 与 Stage B 均保持 **100.00% Hit-Only Precision（0 FP）**，Go/No-Go 红线通过 **11/12**（与 Phase 6 一致，零样本域召回破冰需配合领域微调精排以守住 $\ge 95\%$ 精度红线）。
+- **深度 Agent E2E 验证（`benchmarks/test_agent_deep.py`）**：**7/7 场景全绿**（1,952 字符长提示 `2A vs 2B` Diff-Window NLI 拦截、`2C vs 2D` 边界反转拦截、`2E vs 2F` K8s 退出码数字硬否决、`3.3` DAG 全组装 6.19 ms、`3.4` DAG 增量 + 双向写放大、`4.1/4.3` 同义缓存命中与 120.0x Fast-Path 加速、`w_volatile` / `w_pii` / `w_refusal` 实时 Latent Probes）。
+- **Rust 全套测试与静态审计**：`audit_zero_lexicon.py` **0 违规**；**66/66 Rust 测试全部通过**（`50` 单元测试 + `10` 集成测试 + `4` `production_gateway_test` + `2` `redis_streams_sync_test`）。
 
 ---
 
@@ -168,7 +180,7 @@
 
 - **Rust Toolchain**: `rustc` / `cargo`（Edition 2021，推荐 1.80+，需安装 `rustfmt` 与 `clippy`）
 - **Node.js**: Node.js `20+`（推荐 `22`）与 `npm`
-- **Python 3**（可选）：仅在运行 `benchmarks/` 公开数据集压测脚本时需要
+- **Python 3**（可选）：运行 `benchmarks/` 公开数据集压测与 `scripts/audit_zero_lexicon.py` 审计时需要
 
 ### 安装与启动
 
@@ -197,14 +209,15 @@ npm run dev
 | `LOCAL_DECODER_BASE_URL` / `LOCAL_DECODER_MODEL` | 本地 Ollama / vLLM 解码器地址 | 空 |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` / `EDKVM_EMBED_MODEL_ID` | 向量服务（如 `BAAI/bge-m3` `/v1/embeddings/hybrid`）与维度隔离 ID | `BAAI/bge-m3` / `bge-m3-1024` |
 | `EDKVM_HNSW_STORAGE_FP16` | L2 HNSW 向量 FP16 压缩存储开关 | `true` |
-| `RERANKER_BASE_URL` / `RERANKER_MODEL` | 灰区 Cross-Encoder 服务地址与模型（如 `BAAI/bge-reranker-v2-m3`） | 空 / `BAAI/bge-reranker-v2-m3` |
-| `EDKVM_RERANKER_TIMEOUT_MS` / `EDKVM_RERANKER_TOP_K` / `EDKVM_RERANKER_MAX_LENGTH` | 灰区精排超时 Fail-Open 阈值、Top-K 与最大长度 | `60` / `2` / `256` |
-| `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M` / `EDKVM_RERANK_COST_PER_1M` / `EDKVM_ROI_SAFETY_MULTIPLIER` | Cost-Aware VoI 动态精排经济学门控参数 | `2.50` / `10.00` / `45.0` / `1.5` |
+| `RERANKER_BASE_URL` / `RERANKER_MODEL` | Stage-2 灰区 ONNX 推理服务地址与模型（推荐 `nli_only` 模式 `mDeBERTa`） | 空 / `BAAI/bge-reranker-v2-m3` |
+| `EDKVM_RERANKER_TIMEOUT_MS` / `EDKVM_RERANKER_TOP_K` / `EDKVM_RERANKER_MAX_LENGTH` | 灰区超时 Fail-Open 阈值、Top-K 与最大 pair token 长度 | `150` / `2` / `160` |
+| `EDKVM_STAGE2_EARLY_EXIT_CONTRA` / `EDKVM_STAGE2_EARLY_EXIT_ENTAIL` / `EDKVM_STAGE2_TOP2_MARGIN` | 前向 NLI 早退阈值（高矛盾 / 低蕴含）与边际 Top-2 触发分差 | `0.35` / `0.40` / `0.04` |
+| `EDKVM_LATENT_PROBES_PATH` / `EDKVM_NLI_CONTRA_THRESHOLD` | 12 KB 二进制潜空间探针权重文件与 NLI 矛盾阈值 | `./models/latent_probes.bin` / `0.48` |
+| `EDKVM_INPUT_PRICE_PER_1M` / `EDKVM_OUTPUT_PRICE_PER_1M` / `EDKVM_RERANK_COST_PER_1M` / `EDKVM_ROI_SAFETY_MULTIPLIER` | Cost-Aware VoI 动态门控经济学参数 | `2.50` / `10.00` / `45.0` / `1.5` |
 | `EDKVM_ENABLE_L2_SHARING` | 是否开启跨用户 L2 共享与因果 DAG 部分命中 | `false` |
 | `DATABASE_URL` / `REDIS_URL` | PostgreSQL（pgvector）持久化与 Redis Streams 跨实例同步 | 空（单机模式） |
 | `EDKVM_API_KEYS` / `EDKVM_RATE_LIMIT_RPS` | 鉴权 API Keys（逗号分隔）与单调用方限流 RPS | 空 / `200` |
-| `EDKVM_MAX_CACHE_TEMPERATURE` / `EDKVM_CACHE_TOOL_CALLS` | 最大可缓存温度上限与工具调用缓存开关 | `0.7` / `false` |
-| `EDKVM_NEAR_MISS_AUDIT_DELTA` / `EDKVM_REFUSAL_TEMPLATES` | 反事实近失审计风险窗口增量与自定义拒答过滤模板 | `0.35` / 空 |
+| `EDKVM_MAX_CACHE_TEMPERATURE` / `EDKVM_CACHE_TOOL_CALLS` / `EDKVM_NEAR_MISS_AUDIT_DELTA` | 最大可缓存温度、工具调用缓存开关与反事实近失审计窗口增量 | `0.7` / `false` / `0.35` |
 
 ---
 
@@ -219,7 +232,7 @@ curl -X POST http://localhost:3000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "gpt-4o",
-    "messages": [{"role": "user", "content": "差旅报销预算 500 元以内，发票齐全，请审批"}],
+    "messages": [{"role": "user", "content": "企业报销审批规则中，单笔金额严格大于 1000 元需要哪些审批节点？"}],
     "stream": false
   }'
 ```
@@ -234,7 +247,7 @@ curl -X POST http://localhost:3000/v1/chat/completions \
 | `GET /metrics` | Prometheus OpenMetrics 实时监控指标端点 |
 | `GET /v1/models` | 列出网关模型描述 |
 | `POST /v1/chat/completions` | OpenAI 兼容对话推理与流式 SSE 代理 |
-| `GET /v1/admin/stats` | 实时聚合统计（命中分层、Conditional-CRC 状态、Reranker 分位延迟、VoI Gate、Bypass 与 L2 拒写明细） |
+| `GET /v1/admin/stats` | 实时聚合统计（命中分层、Conditional-CRC 状态、Stage-2 分位延迟与早退率、VoI Gate、Bypass 与拒写明细） |
 | `POST /v1/admin/invalidate` | 推进全局/命名空间 `knowledge_epoch` 实现 O(1) 缓存失效并通过 Redis Streams 广播 |
 | `POST /v1/admin/shadow-audit` | 写入影子审计或在线校准损失反馈（更新对应命名空间 OCRC 与 E-Process） |
 | `POST /v1/admin/eval-oracle` | 注册离线评估或压测 Reference Oracle |
@@ -245,7 +258,7 @@ curl -X POST http://localhost:3000/v1/chat/completions \
 
 - 命中与流量：`edkvm_requests_total`、`edkvm_cache_hits_total{tier="l1_private|l2_global|dag_partial|singleflight_coalesced"}`、`edkvm_upstream_calls_total`、`edkvm_token_savings_ratio{kind="input|output|total"}`
 - 守卫与协议防线：`edkvm_hard_veto_total{reason="numeric|polarity"}`、`edkvm_crc_rejections_total{stage="grey_zone_ce|crc_fusion"}`、`edkvm_bypass_reason_total{reason=...}`、`edkvm_l2_write_rejected_total{reason=...}`
-- 精排延迟与自愈风控：`edkvm_rerank_duration_seconds_bucket`、`edkvm_reranker_calls_total`、`edkvm_reranker_timeouts_total`、`edkvm_rerank_bypassed_roi_total`、`edkvm_near_miss_audits_total`、`edkvm_ocrc_lambda_expansions_total`
+- Stage-2 早退与风控自愈：`edkvm_rerank_duration_seconds_bucket`、`edkvm_reranker_calls_total`、`edkvm_reranker_timeouts_total`、`edkvm_stage2_early_exit_total{reason="contra_fwd|low_entail_fwd"}`、`edkvm_stage2_reverse_pass_total`、`edkvm_rerank_bypassed_roi_total`、`edkvm_near_miss_audits_total`、`edkvm_ocrc_lambda_expansions_total`
 - 命名空间隔离与集群同步：`edkvm_hit_only_precision`、`edkvm_namespace_hit_only_precision`、`edkvm_namespace_conditional_crc_lambda`、`edkvm_namespace_e_value`、`edkvm_knowledge_epoch`、`edkvm_epoch_resync_total`、`edkvm_fail_open_fallbacks_total`
 
 ---
@@ -253,14 +266,17 @@ curl -X POST http://localhost:3000/v1/chat/completions \
 ## 7. 工程规范与质量门禁
 
 ```bash
-# 1. Rust 代码格式化与零警告 Clippy 静态检查
+# 1. 零自然语言词典静态审计（必须 0 违规）
+python3 scripts/audit_zero_lexicon.py
+
+# 2. Rust 代码格式化与零警告 Clippy 静态检查
 cargo fmt --check --manifest-path backend/Cargo.toml
 npm run backend:clippy
 
-# 2. 运行全部 78 项 Rust 单元测试与集成测试
+# 3. 运行全部 66 项 Rust 单元测试与集成测试
 npm test
 
-# 3. 前端 TypeScript 静态检查与生产构建
+# 4. 前端 TypeScript 静态检查与生产构建
 npm run lint
 npm run build
 ```
@@ -269,8 +285,8 @@ npm run build
 
 ## 8. English Overview
 
-**ED-KVM Manifold Engine** is a **closed-source, model-agnostic enterprise KV cache & semantic safety gateway** implemented with a decoupled **Rust (`Axum` + `Tokio`) core backend**, a **React 19 + TypeScript SPA console**, and a **thin Port 3000 streaming proxy supervisor**.
+**ED-KVM Manifold Engine** is a **closed-source, model-agnostic, zero-lexicon enterprise KV cache & semantic safety gateway** implemented with a decoupled **Rust (`Axum` + `Tokio`) core backend**, a **React 19 + TypeScript SPA console**, and a **thin Port 3000 streaming proxy supervisor**.
 
-By uniting **Causal Semantic DAG decomposition & wavefront partial-hit fusion**, **FP16 Ring-LSH + HNSW hybrid retrieval (`bge-m3` dense+sparse / FHRR + Clifford bivector guards)**, **bilingual Chinese/English + code-switching NLP (`jieba-rs` singleton)**, **Cost-Aware VoI gated INT8 Cross-Encoder verification (`bge-reranker-v2-m3`)**, **per-namespace Conditional-on-Hit CRC with counterfactual near-miss auditing**, and **P0 OpenAI protocol contracts + `WriteAdmissionGuard` + Detached `SemanticSingleflight`**, ED-KVM passes **78/78 Rust tests** and achieves **100.00% Hit-Only Precision (`0.00%` PAWS-X FP, `0.00%` GSM8K_zh FP, `3.60 / 8.79 ms` P50/P95 latency)** on leak-audited Chinese blind benchmarks.
+Following **Phase 6 (Zero-Lexicon Purification)** and **Phase 6.5 (Stage-2 CPU Latency Slimming & Single-Model Ablation)**, all hardcoded natural-language wordlists and `jieba-rs` were completely removed (`scripts/audit_zero_lexicon.py`: **0 violations**). By uniting **pure Unicode math/lexer primitives**, **12 KB binary floating-point Latent Probes (`models/latent_probes.bin`)**, **Causal Semantic DAG decomposition**, **FP16 Ring-LSH + HNSW (`bge-m3` dense+sparse)**, **single-model INT8 `mDeBERTa-v3-base-xnli` with Forward NLI Early-Exit Cascade, Top-1 priority + L1/L2 dedup & compact Diff-Window (`max_length=160`)**, **per-namespace Conditional-on-Hit CRC**, and **Detached `SemanticSingleflight` + `WriteAdmissionGuard`**, ED-KVM passes **66/66 Rust tests** and **7/7 `test_agent_deep.py` E2E scenarios**, cutting Stage-2 CPU INT8 P95 latency by **5.1x–5.5x** (`142.05 ms` EN / `124.51 ms` ZH) and Stage-2 RSS by **64.5%** (`971.5 MB`) while achieving **97.58% EN** and **100.00% ZH Hit-Only Precision**.
 
 👉 **Full English Documentation**: [README.en.md](./README.en.md)

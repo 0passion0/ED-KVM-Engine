@@ -601,8 +601,16 @@ pub struct EdkvmConfig {
     pub enable_counterfactual_near_miss_audit: bool,
     #[serde(default)]
     pub singleflight_keepalive_on_zero_receivers: bool,
-    #[serde(default)]
-    pub refusal_templates: Vec<String>,
+    #[serde(default = "default_latent_probes_path")]
+    pub latent_probes_path: String,
+    #[serde(default = "default_nli_contra_threshold")]
+    pub nli_contra_threshold: f64,
+    #[serde(default = "default_stage2_early_exit_contra")]
+    pub stage2_early_exit_contra: f64,
+    #[serde(default = "default_stage2_early_exit_entail")]
+    pub stage2_early_exit_entail: f64,
+    #[serde(default = "default_stage2_top2_margin")]
+    pub stage2_top2_margin: f64,
 }
 
 fn default_embedding_model() -> String {
@@ -642,7 +650,7 @@ fn default_reranker_timeout_ms() -> u64 {
 }
 
 fn default_reranker_max_length() -> usize {
-    256
+    160
 }
 
 fn default_crc_risk_threshold() -> f64 {
@@ -711,6 +719,26 @@ fn default_max_cache_temperature() -> f64 {
 
 fn default_near_miss_audit_delta() -> f64 {
     0.35
+}
+
+fn default_latent_probes_path() -> String {
+    "./models/latent_probes.bin".to_string()
+}
+
+fn default_nli_contra_threshold() -> f64 {
+    0.48
+}
+
+fn default_stage2_early_exit_contra() -> f64 {
+    0.35
+}
+
+fn default_stage2_early_exit_entail() -> f64 {
+    0.40
+}
+
+fn default_stage2_top2_margin() -> f64 {
+    0.04
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -859,15 +887,16 @@ impl Default for EdkvmConfig {
                 "EDKVM_SINGLEFLIGHT_KEEPALIVE",
                 false,
             ),
-            refusal_templates: std::env::var("EDKVM_REFUSAL_TEMPLATES")
-                .ok()
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            latent_probes_path: env_nonempty("EDKVM_LATENT_PROBES_PATH")
+                .unwrap_or_else(default_latent_probes_path),
+            nli_contra_threshold: env_parse("EDKVM_NLI_CONTRA_THRESHOLD")
+                .unwrap_or_else(default_nli_contra_threshold),
+            stage2_early_exit_contra: env_parse("EDKVM_STAGE2_EARLY_EXIT_CONTRA")
+                .unwrap_or_else(default_stage2_early_exit_contra),
+            stage2_early_exit_entail: env_parse("EDKVM_STAGE2_EARLY_EXIT_ENTAIL")
+                .unwrap_or_else(default_stage2_early_exit_entail),
+            stage2_top2_margin: env_parse("EDKVM_STAGE2_TOP2_MARGIN")
+                .unwrap_or_else(default_stage2_top2_margin),
         };
         cfg.clamp_invariants();
         cfg
@@ -933,6 +962,10 @@ impl EdkvmConfig {
         self.fusion_w_sparse = self.fusion_w_sparse.clamp(0.0, 1.0);
         self.max_cache_temperature = self.max_cache_temperature.clamp(0.0, 2.0);
         self.near_miss_audit_delta = self.near_miss_audit_delta.clamp(0.02, 0.85);
+        self.nli_contra_threshold = self.nli_contra_threshold.clamp(0.15, 0.95);
+        self.stage2_early_exit_contra = self.stage2_early_exit_contra.clamp(0.10, 0.95);
+        self.stage2_early_exit_entail = self.stage2_early_exit_entail.clamp(0.01, 0.85);
+        self.stage2_top2_margin = self.stage2_top2_margin.clamp(0.0, 0.25);
     }
 }
 
@@ -1006,7 +1039,11 @@ pub struct PartialEdkvmConfig {
     pub near_miss_audit_delta: Option<f64>,
     pub enable_counterfactual_near_miss_audit: Option<bool>,
     pub singleflight_keepalive_on_zero_receivers: Option<bool>,
-    pub refusal_templates: Option<Vec<String>>,
+    pub latent_probes_path: Option<String>,
+    pub nli_contra_threshold: Option<f64>,
+    pub stage2_early_exit_contra: Option<f64>,
+    pub stage2_early_exit_entail: Option<f64>,
+    pub stage2_top2_margin: Option<f64>,
 }
 
 /// Adversarial benchmark dimension label.

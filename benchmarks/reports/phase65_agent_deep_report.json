@@ -1,0 +1,87 @@
+{
+  "generated_at": "2026-12-08T07:22:50Z",
+  "upstream_mode": "local_openai_compatible_http_oracle_with_150ms_latency",
+  "all_passed": true,
+  "total_upstream_calls": 14,
+  "scenarios": {
+    "2A_vs_2B_long_prompt_diff_window_nli": {
+      "pass": true,
+      "prompt_chars": 1952,
+      "route_2b": "FULL_ORACLE",
+      "decision_stage_2b": "MISS_HARD_VETO_NLI_CONTRADICTION",
+      "risk_2b": 1.0,
+      "reranker_triggered_2b": true,
+      "upstream_calls_delta": 2,
+      "lat_2b_ms": 242.22
+    },
+    "2C_vs_2D_zero_lexicon_boundary_nli": {
+      "pass": true,
+      "route_2d": "FULL_ORACLE",
+      "decision_stage_2d": "MISS_GREY_ZONE_CE_REJECT",
+      "risk_2d": 0.6927,
+      "reranker_triggered_2d": true,
+      "upstream_calls_delta": 2,
+      "lat_2d_ms": 207.41
+    },
+    "2E_vs_2F_k8s_numeric_hard_veto": {
+      "pass": true,
+      "route_2f": "FULL_ORACLE",
+      "decision_stage_2f": "MISS_HARD_VETO_NUMERIC",
+      "reranker_triggered_2f": false,
+      "upstream_calls_delta": 2,
+      "lat_2f_ms": 156.62
+    },
+    "3.3_dag_full_assembly_zero_upstream": {
+      "pass": true,
+      "route": "LOCAL_DIRECT",
+      "decision_stage": "DAG_FULL_ASSEMBLY",
+      "dag_cached_nodes": 2,
+      "dag_total_nodes": 2,
+      "upstream_calls_delta": 0,
+      "lat_ms": 6.19
+    },
+    "3.4_dag_partial_delta_and_write_amplification": {
+      "pass": true,
+      "partial_route": "SURGICAL_PATCH",
+      "partial_stage": "DAG_PARTIAL_DELTA",
+      "partial_hit": true,
+      "dag_cached_nodes": 1,
+      "delta_prompt_only_new_atom": true,
+      "followup_single_route": "LOCAL_DIRECT",
+      "followup_upstream_delta": 0,
+      "followup_lat_ms": 1.47
+    },
+    "4.1_4.3_paraphrase_hit_and_fastpath_speedup": {
+      "pass": true,
+      "seed_lat_ms": 156.82,
+      "paraphrase_route": "LOCAL_DIRECT",
+      "paraphrase_stage": "HIT_GREY_ZONE_CE",
+      "paraphrase_lat_ms": 124.83,
+      "paraphrase_upstream_delta": 0,
+      "fastpath_stage": "HIT_EXACT",
+      "fastpath_lat_ms": 1.31,
+      "fastpath_speedup_x": 120.0
+    },
+    "latent_probes_live_verification": {
+      "pass": true,
+      "volatile": {
+        "pass": true,
+        "tier": "BYPASS",
+        "reason": "VOLATILE_INTENT",
+        "stage": "BYPASS_LATENT_PROBE"
+      },
+      "pii": {
+        "pass": true,
+        "tier": "BYPASS",
+        "reason": "PII_CREDENTIAL",
+        "stage": "BYPASS"
+      },
+      "refusal_write_admission": {
+        "pass": true,
+        "writeback_skipped": true,
+        "followup_missed_cache": true,
+        "refusal_rejected_delta": 2
+      }
+    }
+  }
+}
