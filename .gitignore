@@ -1,5 +1,7 @@
-# Node build/cache artifacts (local ONNX services in benchmarks/)
+# Node build/cache artifacts (local ONNX services & decoupled web dashboard)
 node_modules/
+dashboard/dist/
+*.tsbuildinfo
 
 # Rust backend build artifacts
 backend/target/
