@@ -22,13 +22,14 @@
 ## 目录
 
 - [1. 项目简介与核心痛点](#1-项目简介与核心痛点)
-- [2. 零词典纯数学与神经架构（Phase 6 & Phase 6.5）](#2-零词典纯数学与神经架构phase-6--phase-65)
-- [3. 仓库目录结构](#3-仓库目录结构)
-- [4. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）](#4-实测基准表现phase-65-消融英中盲测与-agent-e2e)
-- [5. 快速开始与环境配置](#5-快速开始与环境配置)
-- [6. OpenAI 兼容协议、控制面 API 与 Prometheus 指标](#6-openai-兼容协议控制面-api-与-prometheus-指标)
-- [7. 工程规范与质量门禁](#7-工程规范与质量门禁)
-- [8. English Overview](#8-english-overview)
+- [2. 整体系统框架图（End-to-End Architecture）](#2-整体系统框架图end-to-end-architecture)
+- [3. 引用的核心理论与数学基础（Theoretical Foundations）](#3-引用的核心理论与数学基础theoretical-foundations)
+- [4. 仓库目录结构](#4-仓库目录结构)
+- [5. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）](#5-实测基准表现phase-65-消融英中盲测与-agent-e2e)
+- [6. 快速开始与环境配置](#6-快速开始与环境配置)
+- [7. OpenAI 兼容协议、控制面 API 与 Prometheus 指标](#7-openai-兼容协议控制面-api-与-prometheus-指标)
+- [8. 工程规范与质量门禁](#8-工程规范与质量门禁)
+- [9. English Overview](#9-english-overview)
 
 ---
 
@@ -44,63 +45,123 @@
 
 ---
 
-## 2. 零词典纯数学与神经架构（Phase 6 & Phase 6.5）
+## 2. 整体系统框架图（End-to-End Architecture）
 
 ```text
-+-------------------------------------------------------------------------+
-|                  Client / OpenAI SDK / React 19 Console                 |
-+------------------------------------+------------------------------------+
-                                     | HTTP / SSE (:3000)
-                                     v
-+-------------------------------------------------------------------------+
-|               Port 3000 Thin Gateway Supervisor (server.ts)             |
-|       Transparent /v1/*, /metrics, /healthz proxy -> 127.0.0.1:8080     |
-+------------------------------------+------------------------------------+
-                                     |
-                                     v
-+-------------------------------------------------------------------------+
-|                   Rust ED-KVM Engine (backend/ Axum + Tokio)            |
-|                                                                         |
-|  Stage 0: P0 协议契约与零词典安全门控 (guard.rs / latent_probes.rs)     |
-|    - Luhn 信用卡校验 + 香农信息熵 H(s)>4.5 + Email/IP/JWT/PEM 结构正则  |
-|    - 12 KB 浮点线性探针 (`models/latent_probes.bin`): PII/时效/拒答拦截 |
-|    - response_format / tools / temperature / n>1 / 多模态 SHA-256 隔离  |
-|                                                                         |
-|  Stage 1: 因果语义 DAG + L1/L2 混合检索 (dag.rs / fusion.rs / storage.rs)|
-|    - 纯标点/编号结构拆解 + bge-m3 Dense+Sparse 编码 + FP16 Ring-LSH/HNSW|
-|    - 区分 Independent / CorefPremise / Synthesis 边并波前增量融合       |
-|                                                                         |
-|  Stage 2: 纯数学硬否决 + 连续软风险向量 (subword_math.rs / guard.rs)   |
-|    - 纯 Unicode \p{Nd} 数值与数学符号 (<,<=,>,>=,!=,=) 硬核否决        |
-|    - bge-m3 稀疏显著词差 + 加权 Kendall Tau 序反转 + 邻接断裂检测       |
-|                                                                         |
-|  Stage 3: 紧凑 Diff-Window + 前向 NLI 早退级联 (reranker.rs / shared_cache)
-|    - 紧凑 Diff-Window (20/36/96/16, max_len=160) 锁定长文本尾部微调     |
-|    - Top-1 优先 + 边际 Top-2 (margin=0.04) + L1/L2 跨命名空间去重       |
-|    - 先跑前向 mDeBERTa (P_contra>0.35 或 P_entail<0.40 立即早退跳过反向)|
-|                                                                         |
-|  Stage 4: Conditional-on-Hit CRC + 反事实近失审计 (core/crc.rs)         |
-|    - 独立管理 (lambda_ce, lambda_fast) 与 Per-Namespace 命名空间隔离     |
-|    - Hit-Only Ville E-Process + 零额外成本近失审计自愈 & Fail-Open 熔断 |
-|                                                                         |
-|  Stage 5: Detached Singleflight + WriteAdmissionGuard + 集群同步        |
-|    - Leader 断连保活 + Follower 无损回放 + Redis Streams + pgvector     |
-+-------------------------------------------------------------------------+
++======================================================================================+
+|                        Clients / OpenAI SDK / React 19 Console                       |
++==========================================+===========================================+
+                                           | HTTP / SSE (:3000)
+                                           v
++======================================================================================+
+|                    Port 3000 Thin Gateway Supervisor (server.ts)                     |
+|         Transparent /v1/*, /metrics, /healthz proxy -> Rust (:8080 / :18080)         |
++==========================================+===========================================+
+                                           |
+                                           v
++======================================================================================+
+|                    Rust ED-KVM Engine (backend/ Axum + Tokio Core)                   |
+|                                                                                      |
+|  [Stage 0] P0 协议契约与零词典安全门控 (guard.rs / latent_probes.rs / epistemic.rs)   |
+|    ├─ 协议分区: SHA-256(tenant, user, sys, response_format, tools, tool_choice)      |
+|    ├─ 自动旁路: temperature > 0.7 / n > 1 / 多模态 / 工具调用                        |
+|    ├─ 纯数学安全: Luhn 模 10 校验 + 香农熵 H(s)>4.5 + Email/IP/JWT/PEM 正则          |
+|    └─ 12KB 二进制潜空间探针: w_volatile / w_pii / w_refusal (<0.01ms 内积打分)       |
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 1] 因果语义 DAG + 混合流形检索 (dag.rs / fusion.rs / torus_index.rs / fhrr)  |
+|    ├─ 纯结构标点编号切分 + 几何共指识别 -> Independent / CorefPremise / Synthesis    |
+|    ├─ Bochner RFF + JL 投影 + FHRR 单位环面 T^D + Clifford 16D 反对称角色绑定        |
+|    └─ Circular Torus LSH + FP16 HNSW + W-TinyLFU (4-bit CMS) + 指数半衰期衰减        |
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 2] 纯数学硬否决与几何连续风险向量 (subword_math.rs / guard.rs)               |
+|    ├─ 零容忍硬否决: 纯 Unicode \p{Nd} 数值 / 数学比较符 (<,<=,>,>=,!=,=) 失配       |
+|    └─ 连续几何特征: bge-m3 稀疏显著词差 (D_salient, rho_max) + 加权 Kendall Tau 逆序 |
+|                                          |                                           |
+|            +-----------------------------+-----------------------------+             |
+|            | Fast-Path (!needs_ce & cos>=grey_high & risk<=lam_fast) |             |
+|            v                                                           v             |
+|   [直接命中 LOCAL_DIRECT]                             [Stage 3] VoI + 灰区 NLI 级联  |
+|                                                         ├─ Cost-Aware VoI 经济学门控 |
+|                                                         ├─ Top-1 优先 + L1/L2 去重   |
+|                                                         ├─ 紧凑 Diff-Window (160 tok)|
+|                                                         └─ 单模型 mDeBERTa 前向早退  |
+|                                                                |                     |
+|                                                                v                     |
+|  [Stage 4] Per-Namespace Conditional-on-Hit CRC + 自愈审计 (core/crc.rs)            |
+|    ├─ 独立双轨阈值 (lambda_ce, lambda_fast) + Hit-Only Ville Betting E-Process       |
+|    ├─ 零额外成本反事实近失审计 + L2 正则 Platt 校准 + Circuit Breaker Fail-Open      |
+|    └─ Sheaf 细胞层上同调障碍检测 + TTT 快权重/HOPE/OGP 局部修补 (Path B)             |
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 5] Detached Singleflight + WriteAdmissionGuard + 集群同步                    |
+|    ├─ Leader 断连保活 + SseStreamAccumulator + Follower 分片无损回放                 |
+|    └─ 阻断非 stop / 残缺 JSON / PII / w_refusal 污染 L2                              |
++======+======================+==============================+=========================+
+       |                      |                              |
+       v                      v                              v
++---------------+   +--------------------+   +-----------------------------------------+
+| 本地模型微服务 |   | 持久化与集群同步层 |   | 上游模型适配器 (Ports & Adapters)       |
+| :18090 bge-m3 |   | FP16 HNSW / WAL    |   | OpenAI / Gemini / Anthropic /           |
+| :18091 mDeBERTa   | PostgreSQL pgvector|   | Local Ollama / vLLM Decoder             |
+| (nli_only CPU)|   | Redis Streams 同步 |   |                                         |
++---------------+   +--------------------+   +-----------------------------------------+
 ```
 
 ### 核心技术亮点
 
-- **零词典纯数学静态审计边界（`scripts/audit_zero_lexicon.py`）**：`backend/src/` 中 **0 条自然语言词典Violation**；彻底删除 `zh_nlp.rs`、`tech_qa.rs` 与 `jieba-rs`，仅保留阿拉伯数字（`\p{Nd}`）、数学比较符号、结构标点、Luhn 算法、香农信息熵（$H(s) > 4.5$ bits/char）与协议正则。
+- **零词典纯数学静态审计边界（`scripts/audit_zero_lexicon.py`）**：`backend/src/` 中 **0 条自然语言词典违规**；彻底删除 `zh_nlp.rs`、`tech_qa.rs` 与 `jieba-rs`，仅保留阿拉伯数字（`\p{Nd}`）、数学比较符号、结构标点、Luhn 算法、香农信息熵（$H(s) > 4.5$ bits/char）与协议正则。
 - **Phase 6.5 Stage-2 延迟瘦身四重优化**：
   1. **单模型 `nli_only` 替代双模型级联**：仅基于 DEV 集消融，使用 278M INT8 `mDeBERTa-v3-base-xnli` 替换双模型 `mDeBERTa + 568M bge-reranker-v2-m3`，常驻内存从 `2,740 MB` 降至 **`971.5 MB`（-64.5%）**，精度与召回反而更高。
   2. **前向 NLI 矛盾/低蕴含级联早退**：先行计算 `mDeBERTa(q_new -> q_cached)`，若 `P_contra_fwd > 0.35` 或 `P_entail_fwd < 0.40` 直接熔断拒绝，跳过反向推理；中文盲测早退拦截率达 **36.49%**，AFQMC 压测早退率达 **45.5%–51.5%**。
   3. **Top-1 优先审查 + 跨 L1/L2 候选去重**：按 Dense+Sparse 综合分排序后先仅送 Top-1，仅在 Top-1 未命中且分差 `< 0.04` 时边际补测 Top-2，并跨 `primary_ns` 与 `l2_global::shared` 去重，使每次触发平均评分降至 **1.00 pair/call**。
   4. **紧凑 Diff-Window + ORT CPU 调优**：`max_length = 160`（单对零 Padding，`padding: false`），Diff-Window 参数收缩为 `head=20, ctx=36, max_diff=96, tail=16`（阈值 `180` 字符），配合 `intraOpNumThreads = 3` 与并发信号量，确保 1,952 字符代码重构提示尾部约束反转 100% 落入 160-token 预算并被拦截。
-- **12 KB 二进制潜空间线性探针（`latent_probes.rs`、`models/latent_probes.bin`）**：直接读取 `bge-m3` 等隐空间投影浮点向量 `w_volatile`、`w_pii`、`w_refusal` 与阈值，零关键词完成时效意图旁路、PII 风险门控与拒答写回阻断。
+- **12 KB 二进制潜空间线性探针（`latent_probes.rs`、`models/latent_probes.bin`）**：直接读取 `bge-m3` 隐空间投影浮点向量 `w_volatile`、`w_pii`、`w_refusal` 与阈值，零关键词完成时效意图旁路、PII 风险门控与拒答写回阻断。
 
 ---
 
-## 3. 仓库目录结构
+## 3. 引用的核心理论与数学基础（Theoretical Foundations）
+
+ED-KVM 的各个阶段均建立在可证明的数学理论与系统工程原语之上，而非启发式词表规则：
+
+### 3.1 超维代数、流形几何与亚线性检索
+| 理论 / 算法 | 核心数学表述与工程作用 | 参考文献 / 来源 | 对应源码模块 |
+| :--- | :--- | :--- | :--- |
+| **FHRR 复数单位环面代数**<br>*(Fourier Holographic Reduced Representations)* | 在复数单位环面 $T^D$ 上以相位表示 $z_j = e^{i\theta_j}, \theta_j \in [-\pi, \pi)$ 实现等距相位绑定 $(\theta_a + \theta_b) \bmod 2\pi$、零噪声共轭解绑与正交极性反转，相似性由 $\frac{1}{D}\sum_j \cos(\theta_{1,j} - \theta_{2,j})$ 给出 | Plate (2003) *Holographic Reduced Representations*; Frady et al. (2021) | `core/fhrr.rs` |
+| **分数幂编码 (FPE)**<br>*(Fractional Power Encoding)* | 将连续数值标量 $x \in \mathbb{R}$ 通过分数次幂 $z^x = e^{ix\theta_0}$ 映射为环面上的平滑连续核，对微小数字边界变动保持高敏感度 | Komer et al. (2019) *A Neural Representation of Continuous Space* | `core/fhrr.rs` |
+| **Clifford 外代数双向量绑定**<br>*(Geometric Algebra Bivector)* | 利用反对称楔积（Wedge Product）$u \wedge v = -v \wedge u \in \bigwedge^2 \mathbb{R}^{16}$（120 个独立分量）编码有向因果/主宾关系，严格区分词序对调 | Hestenes (1984); Dorst et al. *Geometric Algebra for Computer Science* | `core/fhrr.rs` |
+| **Bochner 随机傅里叶特征 (RFF) 与 JL 引理** | 基于 Bochner 定理利用高斯频谱采样 $\cos(\omega^T x + b)$ 将单位超球面 $S^{d-1}$ 向量提升至环面 $T^D$ 逼近 RBF 核；结合 Johnson–Lindenstrauss 随机投影保持任意外接嵌入维度（384–1536d）的余弦几何 | Bochner (1933); Rahimi & Recht (2007); Johnson & Lindenstrauss (1984) | `core/dense_embedder.rs`<br>`pipeline/neuro_symbolic.rs` |
+| **Circular Torus LSH + FP16 HNSW** | 将相位映射至 $(\cos\theta, \sin\theta) \in S^{2D-1}$ 消除周期边界撕裂，结合多表 SimHash 超平面与分层小世界图 HNSW（FP16 量化存储）实现亚线性 $O(\log N)$ 检索 | Charikar (2002); Malkov & Yashunin (2018) *Efficient and robust approximate nearest neighbor search using HNSW* | `core/torus_index.rs`<br>`adapters/storage.rs` |
+
+### 3.2 拓扑层论、因果图与慢/快双时标神经记忆
+| 理论 / 算法 | 核心数学表述与工程作用 | 参考文献 / 来源 | 对应源码模块 |
+| :--- | :--- | :--- | :--- |
+| **细胞层上同调与 Hodge 拉普拉斯扩散**<br>*(Cellular Sheaf Cohomology)* | 在图 $G=(V,E)$ 上定义顶点茎 $\mathcal{F}(u)$、边茎 $\mathcal{F}(e)$ 与限制映射 $F_{u \le e}$；通过上边界算子 $(\delta s)_e = F_{u \le e}s_u - F_{v \le e}s_v$ 度量跨节点逻辑冲突能量 $E_{\mathcal{F}}(s) = s^T L_{\mathcal{F}} s$，并以热扩散修补局部分歧 | Hansen & Ghrist (2019) *Toward a Spectral Theory of Cellular Sheaves* | `core/sheaf.rs` |
+| **因果语义 DAG 与波前增量融合**<br>*(Causal DAG & Wavefront Fusion)* | 仅依靠结构标点切分原子子问题并利用几何共指位移构建 `Independent` / `CorefPremise` / `Synthesis` 有向无环图，按拓扑波前局部拼装与增量回源（Path B） | Pearl (2009) *Causality* (DAG 依赖分解思想) | `pipeline/dag.rs`<br>`pipeline/fusion.rs` |
+| **TTT 快权重记忆、HOPE 与 OGP**<br>*(Test-Time Training, MIRAS & Orthogonal Gradient Projection)* | 实时惊奇度驱动的双头神经记忆（`SiLU + LayerNorm`），采用 Huber 鲁棒注意力偏差（MIRAS）抗投毒、HOPE 慢锚点防止遗忘门坍缩，并用改进 Gram-Schmidt 正交梯度投影 $G_\perp = G(I - U^T U)$ 隔离跨任务灾难性遗忘 + Per-Tenant LoRA | Sun et al. (2024) *Learning to (Learn at Test Time)*; Farajtabar et al. (2020) *Orthogonal Gradient Descent*; Hu et al. (2021) *LoRA* | `core/ttt_memory.rs` |
+| **Hebbian 共现可塑性**<br>*(Hebbian Learning)* | 在线动态统计共现子词并调整表示对齐，摆脱静态同义词典对未登录术语的依赖 | Hebb (1949) *The Organization of Behavior* | `core/dense_embedder.rs` |
+
+### 3.3 无分布统计学风险控制与经济学门控
+| 理论 / 算法 | 核心数学表述与工程作用 | 参考文献 / 来源 | 对应源码模块 |
+| :--- | :--- | :--- | :--- |
+| **保形风险控制 (CRC / OCRC) & 选择性条件 CRC** | 通过有限样本保形上界与在线投影次梯度步长控制期待损失 $\le \alpha$；独创**条件命中 Conditional-on-Hit CRC** 仅以实际命中事件作为分母，彻底消除大量 Miss 透传导致的分母稀释假安全 | Angelopoulos et al. (2022/2024) *Conformal Risk Control*; Gibbs & Candès (2021) *Adaptive Conformal Inference* | `core/crc.rs` |
+| **随时有效博弈 E-Process**<br>*(Anytime-Valid Ville Betting E-Process)* | 构建非负鞅财富过程 $E_t = \prod (1 + \gamma (L_t - \alpha))$，利用 Ville 不等式 $\mathbb{P}(\exists t: E_t \ge 1/\delta) \le \delta$ 实现任意停止时刻下的分布漂移实时熔断与阈值自收紧 | Ville (1939); Ramdas et al. (2023) *Game-Theoretic Statistics and Safe Anytime-Valid Inference* | `core/crc.rs` |
+| **信息价值动态门控 (VoI Gate)**<br>*(Value of Information Economics)* | 执行经济学不等式 $P_{\text{hit}}(s_{\cos})(C_{\text{in}}L_{\text{in}} + C_{\text{out}}L_{\text{out}}) > \eta C_{\text{rerank}}$，防止在廉价模型短回复场景下精排算力反超上游 LLM 节省成本 | Howard (1966) *Information Value Theory* | `pipeline/roi_gate.rs` |
+| **Platt Scaling 与反事实近失审计**<br>*(Platt Calibration & Counterfactual Auditing)* | 对 NLI/CE 对数几率做 L2 正则双参数 Sigmoid 校准，并利用正常 Miss 回源产出的 Oracle 响应零成本回溯近失候选，配合 UCB 安全探索打破冷启动召回死锁 | Platt (1999) *Probabilistic Outputs for Support Vector Machines*; Auer et al. (2002) UCB | `core/crc.rs`<br>`benchmarks/local_onnx_reranker_server.mjs` |
+
+### 3.4 零词典数学防线、双向 NLI 与系统工程理论
+| 理论 / 算法 | 核心数学表述与工程作用 | 参考文献 / 来源 | 对应源码模块 |
+| :--- | :--- | :--- | :--- |
+| **加权 Kendall Tau 秩相关逆序测度**<br>*(Weighted Kendall's $\tau$)* | 对跨查询共享的 `bge-m3` 稀疏显著词位置置换计算加权逆序惩罚 $\mathcal{I}_{\text{order}}$，无需语序词典即可捕获 `PAWS / PAWS-X` 句法角色反转 | Kendall (1938); Shieh (1998) *A Weighted Kendall's Tau Statistic* | `pipeline/subword_math.rs` |
+| **双向 NLI 语义等价与级联早退**<br>*(Bidirectional NLI Entailment)* | 基于逻辑双向等价 $A \equiv B \iff (A \Rightarrow B) \land (B \Rightarrow A)$ 计算 $\min(P_{\text{entail}})$；在单向高矛盾或低蕴含时提前早退以节省 CPU 推理算力 | Dagan et al. (2006) *RTE*; Conneau et al. (2018) *XNLI* | `pipeline/reranker.rs`<br>`benchmarks/local_onnx_reranker_server.mjs` |
+| **潜空间线性探针**<br>*(Latent Linear Probing)* | 在 1024 维 `bge-m3` 表示空间内训练 3 个 L2 正则逻辑回归超平面（时效/PII/拒答），以单次向量内积 $\sigma(w \cdot e + b)$ 取代全部自然语言关键词表 | Alain & Bengio (2016) *Understanding intermediate layers using linear classifier probes* | `pipeline/latent_probes.rs`<br>`scripts/train_latent_probes.py` |
+| **香农信息熵 & Luhn 校验 & 指数半衰期** | 计算高熵串 $H(s) = -\sum p_i \log_2 p_i > 4.5$ bits/char 识别随机 API 密钥/Token；Luhn 模 10 校验信用卡号；指数衰减 $2^{-\Delta t / \tau_{1/2}}$ 配合漂移追踪动态调控知识有效期 | Shannon (1948) *A Mathematical Theory of Communication*; Luhn (1960) | `pipeline/subword_math.rs`<br>`pipeline/epistemic.rs` |
+| **W-TinyLFU、Count-Min Sketch 与 Singleflight** | 4-bit 周期半衰 Count-Min Sketch 频率准入过滤器 + 分段 Window/Main LRU；Detached 语义单飞与断路器 Fail-Open 降级保障生产高可用 | Einziger et al. (2017) *TinyLFU*; Cormode & Muthukrishnan (2005); Nygard *Release It!* | `core/wtinylfu.rs`<br>`pipeline/singleflight.rs`<br>`pipeline/resilience.rs` |
+
+---
+
+## 4. 仓库目录结构
 
 ```text
 .
@@ -134,18 +195,18 @@
 
 ---
 
-## 4. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）
+## 5. 实测基准表现（Phase 6.5 消融、英/中盲测与 Agent E2E）
 
 所有结果均在纯 CPU INT8 环境下由真实 `BAAI/bge-m3`（`Xenova/bge-m3` q8）+ `mDeBERTa-v3-base-xnli-multilingual-nli-2mil7-ONNX` + 编译版 `edkvm-server` 端到端产出（详见 [`benchmarks/reports/pareto_report.md`](./benchmarks/reports/pareto_report.md) 与 [`benchmarks/reports/zh_lodo_report.md`](./benchmarks/reports/zh_lodo_report.md)）。
 
-### 4.1 DEV 集单模型消融（仅用 DEV 集决策，零盲测泄露）
+### 5.1 DEV 集单模型消融（仅用 DEV 集决策，零盲测泄露）
 
 | DEV 消融方案 | `:18091` RSS 内存 | EN DEV HitPrec | EN DEV Recall (PAWS) | EN DEV Stage-2 P95 | ZH DEV HitPrec | ZH DEV Stage-2 P95 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 方案 A：`cascade_dual` (`mDeBERTa` + `bge-reranker-v2-m3`) | 2,093.3 MB | 100.00% | 64.00% (11.1%) | 191.1 ms | 100.00% | 280.2 ms |
 | **方案 B：`nli_only`（`mDeBERTa` 前向早退，锁定）** | **985.1 MB** | **100.00%** | **68.00% (33.3%)** | **114.3 ms (-40.2%)** | **100.00%** | **151.3 ms (-46.0%)** |
 
-### 4.2 英文 5 数据集盲测（`PAWS` / `QQP` / `MuSiQue` / `GSM8K` / `NQ-Open`，745 请求）
+### 5.2 英文 5 数据集盲测（`PAWS` / `QQP` / `MuSiQue` / `GSM8K` / `NQ-Open`，745 请求）
 
 | 指标 | Phase 6（双模型） | Phase 6.5（锁定方案 B） | 提升 / 目标对比 |
 |---|---:|---:|---|
@@ -157,7 +218,7 @@
 | **Fast-Path P50 / P95 & 全流 P50 / P95** | — | **5.01 / 8.16 ms** · **5.37 / 85.76 ms** | Fast `< 15 ms` / 全流 `< 90 ms` |
 | **对抗 Zipf 生产回放 (`alpha=1.0`, 1000 reqs)** | — | HitPrec **99.84%**, 输出节省 **68.79%** | Hard-Neg FP **0.96%**, P50/P95 **1.43 / 6.68 ms** |
 
-### 4.3 中文 5 数据集 LODO 盲测（`dev ∩ blind_test = ∅`，`AFQMC ∉ dev`，1,196 请求）
+### 5.3 中文 5 数据集 LODO 盲测（`dev ∩ blind_test = ∅`，`AFQMC ∉ dev`，1,196 请求）
 
 | 指标 | Phase 6（双模型） | Phase 6.5（锁定方案 B） | 提升 / 目标对比 |
 |---|---:|---:|---|
@@ -174,7 +235,7 @@
 
 ---
 
-## 5. 快速开始与环境配置
+## 6. 快速开始与环境配置
 
 ### 前置依赖
 
@@ -221,7 +282,7 @@ npm run dev
 
 ---
 
-## 6. OpenAI 兼容协议、控制面 API 与 Prometheus 指标
+## 7. OpenAI 兼容协议、控制面 API 与 Prometheus 指标
 
 ### OpenAI 兼容接入
 
@@ -263,7 +324,7 @@ curl -X POST http://localhost:3000/v1/chat/completions \
 
 ---
 
-## 7. 工程规范与质量门禁
+## 8. 工程规范与质量门禁
 
 ```bash
 # 1. 零自然语言词典静态审计（必须 0 违规）
@@ -283,7 +344,7 @@ npm run build
 
 ---
 
-## 8. English Overview
+## 9. English Overview
 
 **ED-KVM Manifold Engine** is a **closed-source, model-agnostic, zero-lexicon enterprise KV cache & semantic safety gateway** implemented with a decoupled **Rust (`Axum` + `Tokio`) core backend**, a **React 19 + TypeScript SPA console**, and a **thin Port 3000 streaming proxy supervisor**.
 

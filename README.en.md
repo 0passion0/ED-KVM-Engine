@@ -22,12 +22,13 @@
 ## Table of Contents
 
 - [1. Overview](#1-overview)
-- [2. Zero-Lexicon Architecture & Phase 6.5 Pipeline](#2-zero-lexicon-architecture--phase-65-pipeline)
-- [3. Repository Layout](#3-repository-layout)
-- [4. Verified Benchmarks (Phase 6.5 Ablation, EN/ZH Blind & Deep Agent E2E)](#4-verified-benchmarks-phase-65-ablation-enzh-blind--deep-agent-e2e)
-- [5. Quick Start & Configuration](#5-quick-start--configuration)
-- [6. OpenAI-Compatible API, Control Plane & Prometheus Metrics](#6-openai-compatible-api-control-plane--prometheus-metrics)
-- [7. Engineering Standards & Quality Gates](#7-engineering-standards--quality-gates)
+- [2. Overall System Architecture & Pipeline](#2-overall-system-architecture--pipeline)
+- [3. Theoretical Foundations & Cited Literature](#3-theoretical-foundations--cited-literature)
+- [4. Repository Layout](#4-repository-layout)
+- [5. Verified Benchmarks (Phase 6.5 Ablation, EN/ZH Blind & Deep Agent E2E)](#5-verified-benchmarks-phase-65-ablation-enzh-blind--deep-agent-e2e)
+- [6. Quick Start & Configuration](#6-quick-start--configuration)
+- [7. OpenAI-Compatible API, Control Plane & Prometheus Metrics](#7-openai-compatible-api-control-plane--prometheus-metrics)
+- [8. Engineering Standards & Quality Gates](#8-engineering-standards--quality-gates)
 
 ---
 
@@ -43,22 +44,113 @@ Conventional semantic caches built on flat vector cosine similarity break down i
 
 ---
 
-## 2. Zero-Lexicon Architecture & Phase 6.5 Pipeline
+## 2. Overall System Architecture & Pipeline
 
-- **Stage 0 — P0 Protocol Contracts & Zero-Lexicon Safety Gates (`guard.rs`, `subword_math.rs`, `latent_probes.rs`)**: Language-agnostic Luhn credit-card check, Shannon character entropy ($H(s) > 4.5$ bits/char), and Email/IP/JWT/PEM protocol regexes; 12 KB binary floating-point Latent Linear Probes (`models/latent_probes.bin`) for volatile intent bypass, PII gating, and refusal writeback rejection; SHA-256 scope isolation for `response_format`, `tools`/`tool_choice`, `temperature > 0.7`, `n > 1`, and multimodal requests.
-- **Stage 1 — Causal Semantic DAG & Hybrid Retrieval (`dag.rs`, `fusion.rs`, `storage.rs`)**: Structural punctuation/numbered decomposition along `Independent`, `CorefPremise`, and `Synthesis` edges with wavefront partial-hit fusion; `bge-m3` Dense+Sparse + FHRR+Clifford hybrid retrieval on FP16 Ring-LSH + HNSW + W-TinyLFU.
-- **Stage 2 — Pure Math Hard Vetoes & Continuous Risk Vector (`subword_math.rs`, `guard.rs`)**: Pure Unicode `\p{Nd}` numeric and mathematical operator (`<, <=, >, >=, !=, =`) mismatch veto plus continuous weighted Kendall Tau order inversion and sparse salience divergence.
-- **Stage 3 — Forward NLI Early-Exit Cascade, Top-1 Priority & Tight Diff-Window (`reranker.rs`, `shared_cache.rs`)**:
-  - **Single-Model `nli_only` (DEV-Selected Plan B)**: Replaces dual-model (`mDeBERTa` + 568M `bge-reranker-v2-m3`) with 278M INT8 `mDeBERTa-v3-base-xnli`, cutting `:18091` RSS by **64.5%** (`2,740 MB -> 971.5 MB`).
-  - **Forward Early-Exit Cascade**: Runs `mDeBERTa(q_new -> q_cached)` first; immediately rejects when `P_contra_fwd > 0.35` or `P_entail_fwd < 0.40`, skipping reverse NLI (`36.49%` early-exit rate on ZH blind, `45.5%–51.5%` on AFQMC).
-  - **Top-1 Priority + Cross-Namespace Dedup**: Ranks by Dense+Sparse, scores Top-1 first (marginally scoring Top-2 only if Top-1 misses and margin `< 0.04`), and deduplicates mirrored L1/L2 candidates (`1.00 pair/call`).
-  - **Tight Diff-Window + ORT Tuning**: Compact Diff-Window (`head=20, ctx=36, max_diff=96, tail=16`), `max_length = 160`, `padding: false` for single pairs, and ORT CPU thread/semaphore tuning.
-- **Stage 4 — Conditional-on-Hit CRC & Counterfactual Auditing (`core/crc.rs`)**: Independently governs `(lambda_ce, lambda_fast)` per namespace with Hit-Only Ville E-Process drift detection and zero-extra-LLM-call counterfactual near-miss auditing.
-- **Stage 5 — Detached `SemanticSingleflight`, `WriteAdmissionGuard` & Cluster Sync (`singleflight.rs`, `shared_cache.rs`, `storage.rs`)**: Lossless leader keepalive for SSE followers, L2 writeback pollution filtering, and Redis Streams + PostgreSQL pgvector epoch sync.
+```text
++======================================================================================+
+|                        Clients / OpenAI SDK / React 19 Console                       |
++==========================================+===========================================+
+                                           | HTTP / SSE (:3000)
+                                           v
++======================================================================================+
+|                    Port 3000 Thin Gateway Supervisor (server.ts)                     |
+|         Transparent /v1/*, /metrics, /healthz proxy -> Rust (:8080 / :18080)         |
++==========================================+===========================================+
+                                           |
+                                           v
++======================================================================================+
+|                    Rust ED-KVM Engine (backend/ Axum + Tokio Core)                   |
+|                                                                                      |
+|  [Stage 0] P0 Protocol Contracts & Zero-Lexicon Safety (guard.rs / latent_probes.rs) |
+|    ├─ Scope Isolation: SHA-256(tenant, user, sys, response_format, tools, choice)    |
+|    ├─ Auto Bypass: temperature > 0.7 / n > 1 / multimodal / tool calling             |
+|    ├─ Math/Protocol Security: Luhn mod-10 + Shannon Entropy H(s)>4.5 + Regex syntax  |
+|    └─ 12KB Binary Latent Probes: w_volatile / w_pii / w_refusal (<0.01ms dot-prod)   |
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 1] Causal Semantic DAG & Manifold Retrieval (dag.rs / torus_index.rs / fhrr) |
+|    ├─ Punctuation/Numbering Split + Geometric Coref -> Independent / Coref / Synth   |
+|    ├─ Bochner RFF + JL Projection + FHRR Torus T^D + Clifford 16D Bivector Binding   |
+|    └─ Circular Torus LSH + FP16 HNSW + W-TinyLFU (4-bit CMS) + Exp Half-Life Decay   |
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 2] Pure-Math Hard Vetoes & Continuous Risk Vector (subword_math.rs / guard)  |
+|    ├─ Zero-Tolerance Hard Veto: Unicode \p{Nd} numbers & math operators (<,<=,>,>=)  |
+|    └─ Sparse Salience Diff (D_salient, rho_max) + Weighted Kendall-Tau Inversion     |
+|                                          |                                           |
+|            +-----------------------------+-----------------------------+             |
+|            | Fast-Path (!needs_ce & cos>=grey_high & risk<=lam_fast) |             |
+|            v                                                           v             |
+|   [Hit LOCAL_DIRECT]                                [Stage 3] VoI + NLI Early-Exit   |
+|                                                         ├─ Cost-Aware VoI Econ Gate  |
+|                                                         ├─ Top-1 Priority + L1/L2 Dedup
+|                                                         ├─ Tight Diff-Window (160)   |
+|                                                         └─ Single-Model mDeBERTa Fwd |
+|                                                                |                     |
+|                                                                v                     |
+|  [Stage 4] Per-Namespace Conditional-on-Hit CRC & Self-Healing (core/crc.rs)         |
+|    ├─ Independent (lambda_ce, lambda_fast) + Hit-Only Ville Betting E-Process      |
+|    ├─ Zero-Cost Counterfactual Near-Miss Audit + Platt Shift + Circuit Fail-Open     |
+|    └─ Cellular Sheaf Cohomology Obstruction + TTT/HOPE/OGP Fast-Weight Patch (Path B)|
+|                                          |                                           |
+|                                          v                                           |
+|  [Stage 5] Detached Singleflight + WriteAdmissionGuard + Cluster Sync                |
+|    ├─ Leader Keepalive + SseStreamAccumulator + Lossless Follower Replay             |
+|    └─ Blocks non-stop / invalid JSON / PII / w_refusal pollution from L2 writeback   |
++======+======================+==============================+=========================+
+       |                      |                              |
+       v                      v                              v
++---------------+   +--------------------+   +-----------------------------------------+
+| Local ONNX    |   | Storage & Sync     |   | Upstream Oracle Adapters                |
+| :18090 bge-m3 |   | FP16 HNSW / WAL    |   | OpenAI / Gemini / Anthropic /           |
+| :18091 mDeBERTa   | PostgreSQL pgvector|   | Local Ollama / vLLM Decoder             |
+| (nli_only CPU)|   | Redis Streams Sync |   |                                         |
++---------------+   +--------------------+   +-----------------------------------------+
+```
 
 ---
 
-## 3. Repository Layout
+## 3. Theoretical Foundations & Cited Literature
+
+Every stage of ED-KVM is grounded in formal mathematical and systems-engineering primitives rather than heuristic phrase lists:
+
+### 3.1 Hyperdimensional Algebra, Manifold Geometry & Sublinear Retrieval
+| Theory / Algorithm | Mathematical Formulation & System Role | References | Source Module |
+| :--- | :--- | :--- | :--- |
+| **FHRR Complex Unit-Torus Algebra** | Phase vectors $z_j = e^{i\theta_j}, \theta_j \in [-\pi,\pi)$ on $T^D$ supporting isometric binding $(\theta_a+\theta_b)\bmod 2\pi$, noiseless unbinding, orthogonal polarity operators, and similarity $\frac{1}{D}\sum_j \cos(\theta_{1,j}-\theta_{2,j})$ | Plate (2003); Frady et al. (2021) | `core/fhrr.rs` |
+| **Fractional Power Encoding (FPE)** | Continuous scalar encoding $z^x = e^{ix\theta_0}$ on $T^D$ preserving fine-grained sensitivity to numeric boundary shifts | Komer et al. (2019) | `core/fhrr.rs` |
+| **Clifford Algebra Bivector Binding** | Antisymmetric wedge product $u \wedge v = -v \wedge u \in \bigwedge^2 \mathbb{R}^{16}$ (120 components) capturing directional subject–object role order | Hestenes (1984); Dorst et al. | `core/fhrr.rs` |
+| **Bochner RFF & Johnson–Lindenstrauss Lemma** | Bochner Random Fourier Features lifting $S^{d-1} \to T^D$ to approximate RBF kernels; JL random projection preserving cosine geometry across external dimensions (384–1536d) | Bochner (1933); Rahimi & Recht (2007); Johnson & Lindenstrauss (1984) | `core/dense_embedder.rs`, `pipeline/neuro_symbolic.rs` |
+| **Circular Torus LSH + FP16 HNSW** | Algebraic $(\cos\theta, \sin\theta) \in S^{2D-1}$ embedding with SimHash tables and FP16-quantized HNSW graph for $O(\log N)$ retrieval | Charikar (2002); Malkov & Yashunin (2018) | `core/torus_index.rs`, `adapters/storage.rs` |
+
+### 3.2 Topology, Causal DAGs & Dual-Timescale Neural Memory
+| Theory / Algorithm | Mathematical Formulation & System Role | References | Source Module |
+| :--- | :--- | :--- | :--- |
+| **Cellular Sheaf Cohomology & Hodge Diffusion** | Vertex/edge stalks $\mathcal{F}(u), \mathcal{F}(e)$, restriction maps $F_{u\le e}$, coboundary $(\delta s)_e$, obstruction energy $E_{\mathcal{F}}(s) = s^T L_{\mathcal{F}} s$, and pinned heat diffusion | Hansen & Ghrist (2019) | `core/sheaf.rs` |
+| **Causal Semantic DAG & Wavefront Fusion** | Structural splitting + geometric coreference shifts wiring `Independent`, `CorefPremise`, and `Synthesis` edges for topological partial-hit assembly (Path B) | Pearl (2009) *Causality* | `pipeline/dag.rs`, `pipeline/fusion.rs` |
+| **TTT Fast-Weight Memory, HOPE & OGP** | Surprise-driven two-head MLP with MIRAS Huber loss, HOPE slow-weight anchors, Modified Gram–Schmidt Orthogonal Gradient Projection $G_\perp = G(I - U^TU)$, and per-tenant LoRA | Sun et al. (2024); Farajtabar et al. (2020); Hu et al. (2021) | `core/ttt_memory.rs` |
+| **Hebbian Co-occurrence Alignment** | Online co-occurrence plasticity aligning unseen domain jargon without static synonym tables | Hebb (1949) | `core/dense_embedder.rs` |
+
+### 3.3 Distribution-Free Risk Control & Decision Economics
+| Theory / Algorithm | Mathematical Formulation & System Role | References | Source Module |
+| :--- | :--- | :--- | :--- |
+| **Conditional-on-Hit Conformal Risk Control (CRC / OCRC)** | Finite-sample conformal upper bounds and online subgradient tracking conditioned strictly on **cache hits** to eliminate miss-passthrough denominator dilution | Angelopoulos et al. (2022/2024); Gibbs & Candès (2021) | `core/crc.rs` |
+| **Anytime-Valid Ville Betting E-Process** | Wealth martingale $E_t = \prod(1 + \gamma(L_t - \alpha))$ triggering distribution-shift alarms under Ville's inequality $\mathbb{P}(\exists t: E_t \ge 1/\delta) \le \delta$ | Ville (1939); Ramdas et al. (2023) | `core/crc.rs` |
+| **Value of Information (VoI) Dynamic Gate** | Enforces $P_{\text{hit}}(s_{\cos})(C_{\text{in}}L_{\text{in}} + C_{\text{out}}L_{\text{out}}) > \eta C_{\text{rerank}}$ before invoking Stage-2 inference | Howard (1966) | `pipeline/roi_gate.rs` |
+| **Platt Scaling & Counterfactual Near-Miss Auditing** | L2-regularized sigmoid calibration paired with zero-extra-cost oracle feedback on near-miss candidates and UCB-bounded threshold recovery | Platt (1999); Auer et al. (2002) | `core/crc.rs`, `local_onnx_reranker_server.mjs` |
+
+### 3.4 Zero-Lexicon Guards, Bidirectional NLI & Cache Systems
+| Theory / Algorithm | Mathematical Formulation & System Role | References | Source Module |
+| :--- | :--- | :--- | :--- |
+| **Weighted Kendall-Tau Order Inversion** | Measures rank/position inversions across shared `bge-m3` salient subwords ($\mathcal{I}_{\text{order}}$) to catch syntactic swaps without wordlists | Kendall (1938); Shieh (1998) | `pipeline/subword_math.rs` |
+| **Bidirectional NLI Equivalence & Early-Exit** | Logical equivalence $\min(P_{\text{entail}}(A\Rightarrow B), P_{\text{entail}}(B\Rightarrow A))$ with forward contradiction/low-entailment short-circuiting | Dagan et al. (2006); Conneau et al. (2018) | `pipeline/reranker.rs`, `local_onnx_reranker_server.mjs` |
+| **Latent Linear Probing** | Three L2-regularized logistic hyperplanes (`w_volatile`, `w_pii`, `w_refusal`) in 1024-d `bge-m3` space scored via $\sigma(w\cdot e + b)$ | Alain & Bengio (2016) | `pipeline/latent_probes.rs`, `scripts/train_latent_probes.py` |
+| **Shannon Entropy, Luhn Mod-10 & Exponential Decay** | $H(s) > 4.5$ bits/char secret detection, Luhn checksum validation, and drift-adaptive half-life decay $2^{-\Delta t/\tau_{1/2}}$ | Shannon (1948); Luhn (1960) | `pipeline/subword_math.rs`, `pipeline/epistemic.rs` |
+| **W-TinyLFU, Count-Min Sketch & Detached Singleflight** | 4-bit periodic-halving Count-Min Sketch admission + Segmented LRU, decoupled SSE coalescing, and Circuit-Breaker Fail-Open | Einziger et al. (2017); Cormode & Muthukrishnan (2005); Nygard *Release It!* | `core/wtinylfu.rs`, `pipeline/singleflight.rs`, `pipeline/resilience.rs` |
+
+---
+
+## 4. Repository Layout
 
 ```text
 .
@@ -88,7 +180,7 @@ Conventional semantic caches built on flat vector cosine similarity break down i
 
 ---
 
-## 4. Verified Benchmarks (Phase 6.5 Ablation, EN/ZH Blind & Deep Agent E2E)
+## 5. Verified Benchmarks (Phase 6.5 Ablation, EN/ZH Blind & Deep Agent E2E)
 
 Measured end-to-end on CPU INT8 (`Xenova/bge-m3` q8 + `mDeBERTa-v3-base-xnli-multilingual-nli-2mil7-ONNX` + compiled `edkvm-server`; see [`benchmarks/reports/pareto_report.md`](./benchmarks/reports/pareto_report.md) & [`benchmarks/reports/zh_lodo_report.md`](./benchmarks/reports/zh_lodo_report.md)):
 
@@ -117,7 +209,7 @@ Measured end-to-end on CPU INT8 (`Xenova/bge-m3` q8 + `mDeBERTa-v3-base-xnli-mul
 
 ---
 
-## 5. Quick Start & Configuration
+## 6. Quick Start & Configuration
 
 ```bash
 cp .env.example .env
@@ -130,7 +222,7 @@ Visit `http://localhost:3000`. Key configuration variables in [`.env.example`](.
 
 ---
 
-## 6. OpenAI-Compatible API, Control Plane & Prometheus Metrics
+## 7. OpenAI-Compatible API, Control Plane & Prometheus Metrics
 
 Point any OpenAI SDK client to `http://localhost:3000/v1` (`/v1/chat/completions`, `/v1/models`, `/healthz`, `/metrics`, `/v1/admin/stats`, `/v1/admin/invalidate`, `/v1/admin/shadow-audit`, `/v1/admin/eval-oracle`, and `/v1/edkvm/*`).
 
@@ -138,7 +230,7 @@ Prometheus metrics at `GET /metrics` export `edkvm_requests_total`, `edkvm_cache
 
 ---
 
-## 7. Engineering Standards & Quality Gates
+## 8. Engineering Standards & Quality Gates
 
 ```bash
 python3 scripts/audit_zero_lexicon.py
