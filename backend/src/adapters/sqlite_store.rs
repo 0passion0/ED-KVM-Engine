@@ -63,7 +63,13 @@ CREATE TABLE IF NOT EXISTS api_request_logs (
     finish_reason           TEXT,
     error_message           TEXT,
     estimated_cost_usd      REAL NOT NULL,
-    estimated_savings_usd   REAL NOT NULL
+    estimated_savings_usd   REAL NOT NULL,
+    upstream_cached_tokens  INTEGER NOT NULL DEFAULT 0,
+    middleware_overhead_ms  REAL NOT NULL DEFAULT 0.0,
+    embed_ms                REAL NOT NULL DEFAULT 0.0,
+    rerank_ms               REAL NOT NULL DEFAULT 0.0,
+    upstream_ttft_ms        REAL NOT NULL DEFAULT 0.0,
+    upstream_total_ms       REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_api_logs_created_at
     ON api_request_logs(created_at_ms DESC);
@@ -77,6 +83,15 @@ CREATE INDEX IF NOT EXISTS idx_api_logs_route_tier
     ON api_request_logs(route, cache_tier, created_at_ms DESC);
 "#;
 
+const MIGRATION_COLUMNS: &[(&str, &str)] = &[
+    ("upstream_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("middleware_overhead_ms", "REAL NOT NULL DEFAULT 0.0"),
+    ("embed_ms", "REAL NOT NULL DEFAULT 0.0"),
+    ("rerank_ms", "REAL NOT NULL DEFAULT 0.0"),
+    ("upstream_ttft_ms", "REAL NOT NULL DEFAULT 0.0"),
+    ("upstream_total_ms", "REAL NOT NULL DEFAULT 0.0"),
+];
+
 const INSERT_SQL: &str = r#"
 INSERT INTO api_request_logs (
     request_id, created_at_ms, method, endpoint, protocol, status_code, stream,
@@ -88,7 +103,9 @@ INSERT INTO api_request_logs (
     fail_open_triggered, roi_gate_bypassed, reranker_triggered, reranker_score,
     similarity_score, risk_score, lambda_t,
     dag_node_count, dag_cached_nodes, dag_miss_nodes, dag_decision,
-    finish_reason, error_message, estimated_cost_usd, estimated_savings_usd
+    finish_reason, error_message, estimated_cost_usd, estimated_savings_usd,
+    upstream_cached_tokens, middleware_overhead_ms, embed_ms, rerank_ms,
+    upstream_ttft_ms, upstream_total_ms
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
     ?8, ?9, ?10, ?11, ?12, ?13,
@@ -99,7 +116,9 @@ INSERT INTO api_request_logs (
     ?32, ?33, ?34, ?35,
     ?36, ?37, ?38,
     ?39, ?40, ?41, ?42,
-    ?43, ?44, ?45, ?46
+    ?43, ?44, ?45, ?46,
+    ?47, ?48, ?49, ?50,
+    ?51, ?52
 )
 "#;
 
@@ -155,6 +174,18 @@ pub struct ApiRequestLogRecord {
     pub error_message: Option<String>,
     pub estimated_cost_usd: f64,
     pub estimated_savings_usd: f64,
+    #[serde(default)]
+    pub upstream_cached_tokens: usize,
+    #[serde(default)]
+    pub middleware_overhead_ms: f64,
+    #[serde(default)]
+    pub embed_ms: f64,
+    #[serde(default)]
+    pub rerank_ms: f64,
+    #[serde(default)]
+    pub upstream_ttft_ms: f64,
+    #[serde(default)]
+    pub upstream_total_ms: f64,
 }
 
 /// Filter parameters for querying stored request logs (`GET /v1/admin/request-logs`).
@@ -224,6 +255,7 @@ impl SqliteAuditStore {
         conn.execute_batch(SCHEMA_SQL).map_err(|err| {
             EdkvmError::PersistenceFailure(format!("failed to initialize sqlite schema: {err}"))
         })?;
+        migrate_schema(&conn)?;
 
         let (tx, rx) = mpsc::channel::<WriteCmd>();
         let db_path_str = pb.to_string_lossy().into_owned();
@@ -347,7 +379,9 @@ impl SqliteAuditStore {
                     fail_open_triggered, roi_gate_bypassed, reranker_triggered, reranker_score,
                     similarity_score, risk_score, lambda_t,
                     dag_node_count, dag_cached_nodes, dag_miss_nodes, dag_decision,
-                    finish_reason, error_message, estimated_cost_usd, estimated_savings_usd
+                    finish_reason, error_message, estimated_cost_usd, estimated_savings_usd,
+                    upstream_cached_tokens, middleware_overhead_ms, embed_ms, rerank_ms,
+                    upstream_ttft_ms, upstream_total_ms
              FROM api_request_logs
              {where_sql}
              ORDER BY id DESC
@@ -401,6 +435,36 @@ pub fn estimate_cost_and_savings_usd(
     (cost, savings)
 }
 
+fn migrate_schema(conn: &Connection) -> EdkvmResult<()> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(api_request_logs)")
+            .map_err(|err| {
+                EdkvmError::PersistenceFailure(format!("failed to inspect sqlite columns: {err}"))
+            })?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|err| {
+                EdkvmError::PersistenceFailure(format!("failed to read sqlite columns: {err}"))
+            })?;
+        for col in cols.flatten() {
+            existing.insert(col);
+        }
+    }
+    for &(col_name, col_def) in MIGRATION_COLUMNS {
+        if !existing.contains(col_name) {
+            let alter = format!("ALTER TABLE api_request_logs ADD COLUMN {col_name} {col_def}");
+            conn.execute_batch(&alter).map_err(|err| {
+                EdkvmError::PersistenceFailure(format!(
+                    "failed to migrate sqlite column '{col_name}': {err}"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_record(conn: &Connection, r: &ApiRequestLogRecord) -> rusqlite::Result<usize> {
     conn.execute(
         INSERT_SQL,
@@ -451,6 +515,12 @@ fn insert_record(conn: &Connection, r: &ApiRequestLogRecord) -> rusqlite::Result
             r.error_message,
             r.estimated_cost_usd,
             r.estimated_savings_usd,
+            r.upstream_cached_tokens as i64,
+            r.middleware_overhead_ms,
+            r.embed_ms,
+            r.rerank_ms,
+            r.upstream_ttft_ms,
+            r.upstream_total_ms,
         ],
     )
 }
@@ -504,6 +574,12 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiRequestLogRecor
         error_message: row.get(44)?,
         estimated_cost_usd: row.get(45)?,
         estimated_savings_usd: row.get(46)?,
+        upstream_cached_tokens: row.get::<_, i64>(47)?.max(0) as usize,
+        middleware_overhead_ms: row.get(48)?,
+        embed_ms: row.get(49)?,
+        rerank_ms: row.get(50)?,
+        upstream_ttft_ms: row.get(51)?,
+        upstream_total_ms: row.get(52)?,
     })
 }
 
@@ -565,6 +641,12 @@ mod tests {
             error_message: None,
             estimated_cost_usd: 0.0,
             estimated_savings_usd: 0.00147,
+            upstream_cached_tokens: 0,
+            middleware_overhead_ms: 4.5,
+            embed_ms: 2.1,
+            rerank_ms: 1.8,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -589,6 +671,7 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].request_id, "req-2");
         assert_eq!(all[1].request_id, "req-1");
+        assert!((all[0].embed_ms - 2.1).abs() < 1e-6);
 
         let by_account = store
             .query_logs(&RequestLogQuery {
@@ -599,6 +682,70 @@ mod tests {
         assert_eq!(by_account.len(), 1);
         assert_eq!(by_account[0].real_model, "gpt-4o");
         assert_eq!(by_account[0].reranker_score, Some(0.94));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_audit_store_migrates_legacy_schema_seamlessly() {
+        let dir = std::env::temp_dir().join(format!(
+            "edkvm_sqlite_migrate_test_{}_{}",
+            std::process::id(),
+            crate::domain::current_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_file = dir.join("legacy_audit.db");
+        {
+            let conn = Connection::open(&db_file).expect("open legacy");
+            conn.execute_batch(
+                r#"
+                CREATE TABLE api_request_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    method TEXT NOT NULL, endpoint TEXT NOT NULL, protocol TEXT NOT NULL,
+                    status_code INTEGER NOT NULL, stream INTEGER NOT NULL,
+                    requested_model TEXT NOT NULL, real_model TEXT NOT NULL,
+                    account TEXT NOT NULL, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL, prompt_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL,
+                    output_tokens_saved INTEGER NOT NULL, upstream_prompt_tokens INTEGER NOT NULL,
+                    upstream_output_tokens INTEGER NOT NULL, path_b_anchor_tokens INTEGER NOT NULL,
+                    total_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, ttft_ms REAL NOT NULL,
+                    route TEXT NOT NULL, cache_tier TEXT NOT NULL, decision_stage TEXT NOT NULL,
+                    guard_reason TEXT NOT NULL, writeback_skipped INTEGER NOT NULL,
+                    was_partial_hit INTEGER NOT NULL, was_coalesced INTEGER NOT NULL,
+                    was_decontextualized INTEGER NOT NULL, fail_open_triggered INTEGER NOT NULL,
+                    roi_gate_bypassed INTEGER NOT NULL, reranker_triggered INTEGER NOT NULL,
+                    reranker_score REAL, similarity_score REAL NOT NULL, risk_score REAL NOT NULL,
+                    lambda_t REAL NOT NULL, dag_node_count INTEGER NOT NULL,
+                    dag_cached_nodes INTEGER NOT NULL, dag_miss_nodes INTEGER NOT NULL,
+                    dag_decision TEXT, finish_reason TEXT, error_message TEXT,
+                    estimated_cost_usd REAL NOT NULL, estimated_savings_usd REAL NOT NULL
+                );
+                "#,
+            )
+            .expect("create legacy table");
+        }
+
+        let store = SqliteAuditStore::open(&db_file.to_string_lossy()).expect("migrate & open");
+        let mut rec = sample_record("req-migrated", 3_000, "acct-m", "gemini-4");
+        rec.upstream_cached_tokens = 5012;
+        rec.prompt_tokens = 7750;
+        rec.middleware_overhead_ms = 14.2;
+        rec.upstream_ttft_ms = 320.5;
+        rec.upstream_total_ms = 980.0;
+        store.record(rec);
+        store.flush();
+
+        let rows = store
+            .query_logs(&RequestLogQuery::default())
+            .expect("query migrated");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].upstream_cached_tokens, 5012);
+        assert_eq!(rows[0].prompt_tokens, 7750);
+        assert!((rows[0].middleware_overhead_ms - 14.2).abs() < 1e-6);
+        assert!((rows[0].upstream_ttft_ms - 320.5).abs() < 1e-6);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

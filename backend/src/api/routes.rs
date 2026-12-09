@@ -66,6 +66,11 @@ const HEADER_OUTPUT_SAVED: HeaderName = HeaderName::from_static("x-edkvm-output-
 const HEADER_DAG_DECISION: HeaderName = HeaderName::from_static("x-edkvm-dag-decision");
 const HEADER_UPSTREAM_CACHED: HeaderName =
     HeaderName::from_static("x-edkvm-upstream-cached-tokens");
+const HEADER_MIDDLEWARE_MS: HeaderName = HeaderName::from_static("x-edkvm-middleware-ms");
+const HEADER_EMBED_MS: HeaderName = HeaderName::from_static("x-edkvm-embed-ms");
+const HEADER_RERANK_MS: HeaderName = HeaderName::from_static("x-edkvm-rerank-ms");
+const HEADER_UPSTREAM_TTFT_MS: HeaderName = HeaderName::from_static("x-edkvm-upstream-ttft-ms");
+const HEADER_UPSTREAM_TOTAL_MS: HeaderName = HeaderName::from_static("x-edkvm-upstream-total-ms");
 const HEADER_TENANT_REQ: HeaderName = HeaderName::from_static("x-edkvm-tenant");
 const HEADER_USER_REQ: HeaderName = HeaderName::from_static("x-edkvm-user");
 const HEADER_ACCOUNT_REQ: HeaderName = HeaderName::from_static("x-edkvm-account");
@@ -135,6 +140,11 @@ fn attach_shared_gateway_headers(
     output_tokens_saved_est: usize,
     dag_decision: Option<&str>,
     upstream_cached_tokens: usize,
+    middleware_overhead_ms: f64,
+    embed_ms: f64,
+    rerank_ms: f64,
+    upstream_ttft_ms: f64,
+    upstream_total_ms: f64,
 ) {
     attach_edkvm_headers(
         headers,
@@ -168,6 +178,25 @@ fn attach_shared_gateway_headers(
             headers.insert(HEADER_UPSTREAM_CACHED, v);
         }
     }
+    if let Ok(v) = HeaderValue::from_str(&format!("{middleware_overhead_ms:.2}")) {
+        headers.insert(HEADER_MIDDLEWARE_MS, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{embed_ms:.2}")) {
+        headers.insert(HEADER_EMBED_MS, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{rerank_ms:.2}")) {
+        headers.insert(HEADER_RERANK_MS, v);
+    }
+    if upstream_ttft_ms > 0.0 {
+        if let Ok(v) = HeaderValue::from_str(&format!("{upstream_ttft_ms:.2}")) {
+            headers.insert(HEADER_UPSTREAM_TTFT_MS, v);
+        }
+    }
+    if upstream_total_ms > 0.0 {
+        if let Ok(v) = HeaderValue::from_str(&format!("{upstream_total_ms:.2}")) {
+            headers.insert(HEADER_UPSTREAM_TOTAL_MS, v);
+        }
+    }
 }
 
 /// Build the complete Axum router with CORS and trace middleware.
@@ -198,6 +227,11 @@ pub fn build_router(state: AppState) -> Router {
             HEADER_OUTPUT_SAVED,
             HEADER_DAG_DECISION,
             HEADER_UPSTREAM_CACHED,
+            HEADER_MIDDLEWARE_MS,
+            HEADER_EMBED_MS,
+            HEADER_RERANK_MS,
+            HEADER_UPSTREAM_TTFT_MS,
+            HEADER_UPSTREAM_TOTAL_MS,
         ]);
 
     Router::new()
@@ -489,7 +523,10 @@ fn record_shared_outcome_audit(
         tenant_id: base.tenant_id.clone(),
         user_id: base.user_id.clone(),
         namespace: outcome.namespace.clone(),
-        prompt_tokens: outcome.prompt_tokens_est,
+        prompt_tokens: outcome
+            .prompt_tokens_est
+            .max(outcome.upstream_prompt_tokens)
+            .max(outcome.upstream_cached_tokens),
         completion_tokens: outcome.output_tokens_est,
         cached_tokens: outcome.tokens_saved_est.max(outcome.upstream_cached_tokens),
         output_tokens_saved: outcome.output_tokens_saved_est,
@@ -522,6 +559,12 @@ fn record_shared_outcome_audit(
         error_message: None,
         estimated_cost_usd: cost_usd,
         estimated_savings_usd: savings_usd,
+        upstream_cached_tokens: outcome.upstream_cached_tokens,
+        middleware_overhead_ms: outcome.middleware_overhead_ms,
+        embed_ms: outcome.embed_ms,
+        rerank_ms: outcome.rerank_ms,
+        upstream_ttft_ms: outcome.upstream_ttft_ms,
+        upstream_total_ms: outcome.upstream_total_ms,
     });
 }
 
@@ -578,10 +621,16 @@ fn record_error_audit(base: &ChatAuditBase, status_code: u16, error_message: Str
         error_message: Some(error_message),
         estimated_cost_usd: 0.0,
         estimated_savings_usd: 0.0,
+        upstream_cached_tokens: 0,
+        middleware_overhead_ms: elapsed_ms,
+        embed_ms: 0.0,
+        rerank_ms: 0.0,
+        upstream_ttft_ms: 0.0,
+        upstream_total_ms: 0.0,
     });
 }
 
-/// Live SSE response subscribed to a detached `SemanticSingleflight` Leader broadcast channel.
+/// Live SSE response subscribed to a detached `SemanticSingleflight` Leader or direct live stream.
 ///
 /// Dropping this HTTP response mid-stream cleanly drops only this subscriber's `broadcast::Receiver`,
 /// leaving the detached Leader task, surviving Followers, and L2 cache writeback intact.
@@ -603,6 +652,17 @@ fn build_live_singleflight_sse_response(
         model_id: String,
         include_usage: bool,
         was_coalesced: bool,
+        was_partial_hit: bool,
+        was_decontextualized: bool,
+        fail_open_triggered: bool,
+        reranker_triggered: bool,
+        reranker_score: Option<f64>,
+        writeback_skipped: bool,
+        decision_stage: &'static str,
+        dag_node_count: usize,
+        dag_cached_nodes: usize,
+        dag_miss_nodes: usize,
+        dag_decision: Option<&'static str>,
         route: RouteTier,
         cache_tier: crate::pipeline::CacheTier,
         namespace: String,
@@ -610,6 +670,9 @@ fn build_live_singleflight_sse_response(
         risk_score: f64,
         lambda_t: f64,
         prompt_tokens_est: usize,
+        middleware_overhead_ms: f64,
+        embed_ms: f64,
+        rerank_ms: f64,
         singleflight: std::sync::Arc<crate::pipeline::SemanticSingleflight>,
         audit_base: ChatAuditBase,
     }
@@ -650,6 +713,17 @@ fn build_live_singleflight_sse_response(
         model_id,
         include_usage: sub.include_usage,
         was_coalesced: sub.was_coalesced,
+        was_partial_hit: sub.was_partial_hit,
+        was_decontextualized: sub.was_decontextualized,
+        fail_open_triggered: sub.fail_open_triggered,
+        reranker_triggered: sub.reranker_triggered,
+        reranker_score: sub.reranker_score,
+        writeback_skipped: sub.writeback_skipped,
+        decision_stage: sub.decision_stage,
+        dag_node_count: sub.dag_node_count,
+        dag_cached_nodes: sub.dag_cached_nodes,
+        dag_miss_nodes: sub.dag_miss_nodes,
+        dag_decision: sub.dag_decision,
         route: sub.route,
         cache_tier: sub.cache_tier,
         namespace: sub.namespace,
@@ -657,6 +731,9 @@ fn build_live_singleflight_sse_response(
         risk_score: sub.risk_score,
         lambda_t: sub.lambda_t,
         prompt_tokens_est: sub.prompt_tokens_est,
+        middleware_overhead_ms: sub.middleware_overhead_ms,
+        embed_ms: sub.embed_ms,
+        rerank_ms: sub.rerank_ms,
         singleflight: sub.singleflight,
         audit_base,
     };
@@ -732,6 +809,11 @@ fn build_live_singleflight_sse_response(
                             st.pending_tail.push_back(Event::default().data(json));
                         }
                     }
+                    let reported_prompt = if payload.prompt_tokens > 0 {
+                        payload.prompt_tokens.max(payload.upstream_cached_tokens)
+                    } else {
+                        st.prompt_tokens_est.max(payload.upstream_cached_tokens)
+                    };
                     if !st.audit_recorded && st.audit_base.audit_store.is_enabled() {
                         st.audit_recorded = true;
                         let latency_ms = st.audit_base.started_at.elapsed().as_secs_f64() * 1000.0;
@@ -740,17 +822,17 @@ fn build_live_singleflight_sse_response(
                             (
                                 0,
                                 0,
-                                payload.prompt_tokens + payload.output_tokens,
+                                reported_prompt + payload.output_tokens,
                                 payload.output_tokens,
-                                "singleflight_coalesced",
+                                "SINGLEFLIGHT_COALESCED",
                             )
                         } else {
                             (
-                                payload.prompt_tokens,
+                                reported_prompt,
                                 payload.output_tokens,
                                 payload.upstream_cached_tokens,
                                 0,
-                                "singleflight_leader",
+                                st.decision_stage,
                             )
                         };
                         let (cost_usd, savings_usd) = estimate_cost_and_savings_usd(
@@ -776,7 +858,7 @@ fn build_live_singleflight_sse_response(
                             tenant_id: st.audit_base.tenant_id.clone(),
                             user_id: st.audit_base.user_id.clone(),
                             namespace: st.namespace.clone(),
-                            prompt_tokens: st.prompt_tokens_est.max(payload.prompt_tokens),
+                            prompt_tokens: reported_prompt,
                             completion_tokens: payload.output_tokens,
                             cached_tokens: cached,
                             output_tokens_saved: out_saved,
@@ -790,25 +872,31 @@ fn build_live_singleflight_sse_response(
                             cache_tier: st.cache_tier.as_str().to_string(),
                             decision_stage: stage.to_string(),
                             guard_reason: st.guard_reason.as_str().to_string(),
-                            writeback_skipped: false,
-                            was_partial_hit: false,
+                            writeback_skipped: st.writeback_skipped || !payload.writeback_admitted,
+                            was_partial_hit: st.was_partial_hit,
                             was_coalesced: st.was_coalesced,
-                            was_decontextualized: false,
-                            fail_open_triggered: false,
+                            was_decontextualized: st.was_decontextualized,
+                            fail_open_triggered: st.fail_open_triggered,
                             roi_gate_bypassed: false,
-                            reranker_triggered: false,
-                            reranker_score: None,
+                            reranker_triggered: st.reranker_triggered,
+                            reranker_score: st.reranker_score,
                             similarity_score: 0.0,
                             risk_score: st.risk_score,
                             lambda_t: st.lambda_t,
-                            dag_node_count: 0,
-                            dag_cached_nodes: 0,
-                            dag_miss_nodes: 0,
-                            dag_decision: None,
+                            dag_node_count: st.dag_node_count,
+                            dag_cached_nodes: st.dag_cached_nodes,
+                            dag_miss_nodes: st.dag_miss_nodes,
+                            dag_decision: st.dag_decision.map(str::to_string),
                             finish_reason: Some(finish_reason.clone()),
                             error_message: None,
                             estimated_cost_usd: cost_usd,
                             estimated_savings_usd: savings_usd,
+                            upstream_cached_tokens: payload.upstream_cached_tokens,
+                            middleware_overhead_ms: st.middleware_overhead_ms,
+                            embed_ms: st.embed_ms,
+                            rerank_ms: st.rerank_ms,
+                            upstream_ttft_ms: payload.upstream_ttft_ms,
+                            upstream_total_ms: payload.upstream_total_ms,
                         });
                     }
                     let stop_chunk = ChatCompletionChunk {
@@ -834,9 +922,9 @@ fn build_live_singleflight_sse_response(
                             model: st.model_id.clone(),
                             choices: Vec::new(),
                             usage: Some(ChatUsage {
-                                prompt_tokens: payload.prompt_tokens,
+                                prompt_tokens: reported_prompt,
                                 completion_tokens: payload.output_tokens,
-                                total_tokens: payload.prompt_tokens + payload.output_tokens,
+                                total_tokens: reported_prompt + payload.output_tokens,
                             }),
                         };
                         if let Ok(json) = serde_json::to_string(&usage_chunk) {
@@ -1106,6 +1194,24 @@ async fn chat_completions(
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
+    let derived_prompt_cache_key = req.prompt_cache_key.clone().or_else(|| {
+        if cfg_snapshot.auto_prompt_cache_key {
+            let tools_fp = scope.tools_fingerprint.as_deref().unwrap_or("notools");
+            let seed = format!(
+                "{}::{}::{}::{}",
+                tenant.unwrap_or("default"),
+                effective_upstream_model,
+                scope.system_fingerprint,
+                tools_fp
+            );
+            Some(format!(
+                "edkvm-pk-{:08x}",
+                crate::core::fhrr::fnv1a32(&seed)
+            ))
+        } else {
+            None
+        }
+    });
     let upstream_context = Some(UpstreamChatContext {
         model: Some(effective_upstream_model.clone()),
         messages: raw_messages,
@@ -1124,6 +1230,9 @@ async fn chat_completions(
         n: req.n,
         stream_options: req.stream_options.clone(),
         user: user.map(str::to_string),
+        prompt_cache_key: derived_prompt_cache_key,
+        parallel_tool_calls: req.parallel_tool_calls,
+        extra_body: req.extra.clone(),
     });
 
     let effective_query = if query_text.trim().is_empty() {
@@ -1230,6 +1339,11 @@ async fn chat_completions(
                         outcome.output_tokens_saved_est,
                         outcome.dag_decision,
                         outcome.upstream_cached_tokens,
+                        outcome.middleware_overhead_ms,
+                        outcome.embed_ms,
+                        outcome.rerank_ms,
+                        outcome.upstream_ttft_ms,
+                        outcome.upstream_total_ms,
                     );
                     return Ok(response);
                 }
@@ -1241,6 +1355,12 @@ async fn chat_completions(
                     let guard_reason = sub.guard_reason;
                     let cache_tier = sub.cache_tier;
                     let was_coalesced = sub.was_coalesced;
+                    let was_partial_hit = sub.was_partial_hit;
+                    let writeback_skipped = sub.writeback_skipped;
+                    let dag_decision = sub.dag_decision;
+                    let middleware_overhead_ms = sub.middleware_overhead_ms;
+                    let embed_ms = sub.embed_ms;
+                    let rerank_ms = sub.rerank_ms;
                     let mut response = build_live_singleflight_sse_response(
                         completion_id,
                         created,
@@ -1256,13 +1376,18 @@ async fn chat_completions(
                         0,
                         &namespace,
                         guard_reason,
-                        false,
+                        writeback_skipped,
                         cache_tier.as_str(),
-                        false,
+                        was_partial_hit,
                         was_coalesced,
                         0,
-                        None,
+                        dag_decision,
                         0,
+                        middleware_overhead_ms,
+                        embed_ms,
+                        rerank_ms,
+                        0.0,
+                        0.0,
                     );
                     return Ok(response);
                 }
@@ -1311,7 +1436,10 @@ async fn chat_completions(
                 finish_reason,
             }],
             usage: ChatUsage {
-                prompt_tokens: outcome.prompt_tokens_est,
+                prompt_tokens: outcome
+                    .prompt_tokens_est
+                    .max(outcome.upstream_prompt_tokens)
+                    .max(outcome.upstream_cached_tokens),
                 completion_tokens: outcome.output_tokens_est.max(4),
                 total_tokens: outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
             },
@@ -1338,6 +1466,14 @@ async fn chat_completions(
                 path_b_anchor_tokens: Some(outcome.path_b_anchor_tokens),
                 roi_gate_bypassed: Some(outcome.roi_gate_bypassed),
                 dag_decision: outcome.dag_decision.map(str::to_string),
+                middleware_overhead_ms: Some(outcome.middleware_overhead_ms),
+                embed_ms: Some(outcome.embed_ms),
+                rerank_ms: Some(outcome.rerank_ms),
+                upstream_ttft_ms: (outcome.upstream_ttft_ms > 0.0)
+                    .then_some(outcome.upstream_ttft_ms),
+                upstream_total_ms: (outcome.upstream_total_ms > 0.0)
+                    .then_some(outcome.upstream_total_ms),
+                upstream_cached_tokens: Some(outcome.upstream_cached_tokens),
             },
         };
         let mut response = (StatusCode::OK, Json(payload)).into_response();
@@ -1357,6 +1493,11 @@ async fn chat_completions(
             outcome.output_tokens_saved_est,
             outcome.dag_decision,
             outcome.upstream_cached_tokens,
+            outcome.middleware_overhead_ms,
+            outcome.embed_ms,
+            outcome.rerank_ms,
+            outcome.upstream_ttft_ms,
+            outcome.upstream_total_ms,
         );
         return Ok(response);
     }
@@ -1465,6 +1606,12 @@ async fn chat_completions(
             error_message: None,
             estimated_cost_usd: cost_usd,
             estimated_savings_usd: savings_usd,
+            upstream_cached_tokens: 0,
+            middleware_overhead_ms: elapsed_ms,
+            embed_ms: 0.0,
+            rerank_ms: 0.0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         });
     }
 
@@ -1538,6 +1685,12 @@ async fn chat_completions(
             path_b_anchor_tokens: None,
             roi_gate_bypassed: None,
             dag_decision: None,
+            middleware_overhead_ms: None,
+            embed_ms: None,
+            rerank_ms: None,
+            upstream_ttft_ms: None,
+            upstream_total_ms: None,
+            upstream_cached_tokens: None,
         },
     };
 

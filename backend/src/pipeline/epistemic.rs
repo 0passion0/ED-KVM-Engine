@@ -74,11 +74,26 @@ pub struct EpistemicAssessment {
     pub tier: CacheTier,
     pub half_life: TemporalHalfLife,
     pub half_life_secs: f64,
+    /// Pristine current user query (NEVER contains `[ctx]` or prior-turn history).
+    /// Used exclusively for DAG decomposition, volatile/PII latent probes, and L2 clause lookup.
+    pub raw_user_query: String,
+    /// Optional single-line contextualized key populated ONLY for short/underspecified multi-turn
+    /// follow-ups (used for L1 private retrieval/write disambiguation, never for DAG splitting).
+    pub contextualized_query: Option<String>,
+    /// Primary lookup/storage key query (`contextualized_query` when disambiguation is needed,
+    /// otherwise `raw_user_query`).
     pub content_key_query: String,
     pub style_directive: Option<String>,
     pub effective_namespace: String,
     pub was_decontextualized: bool,
     pub taint_reason: Option<String>,
+}
+
+impl EpistemicAssessment {
+    /// True when the query is a short/underspecified multi-turn follow-up requiring L1 context disambiguation.
+    pub fn needs_context_disambiguation(&self) -> bool {
+        self.contextualized_query.is_some()
+    }
 }
 
 /// Pure exponential temporal decay weight $w(\Delta t) = 2^{-\Delta t / \tau_{1/2}} \in (0, 1]$.
@@ -100,20 +115,40 @@ pub fn decouple_content_and_style(raw_query: &str) -> (String, Option<String>) {
     (trimmed, None)
 }
 
-/// Zero-lexicon multi-turn contextualization: preserves multi-turn context via structural
-/// concatenation without hardcoded pronoun word lists.
+/// Zero-lexicon structural heuristic checking whether a multi-turn query is short/underspecified
+/// enough to require prior-turn context disambiguation (without any hardcoded pronoun word lists).
+fn is_short_underspecified_followup(trimmed: &str) -> bool {
+    let char_count = trimmed.chars().count();
+    if char_count == 0 {
+        return false;
+    }
+    let non_ascii = trimmed.chars().filter(|c| !c.is_ascii()).count();
+    if non_ascii * 2 >= char_count {
+        // Ideographic / CJK-dominant query: only genuinely short follow-ups (<= 16 chars)
+        // need context disambiguation; longer self-contained or compound queries stay pure.
+        char_count <= 16
+    } else {
+        // Space-delimited script: short follow-up has <= 5 whitespace tokens and <= 36 chars.
+        let word_count = trimmed.split_whitespace().count();
+        word_count <= 5 && char_count <= 36
+    }
+}
+
+/// Zero-lexicon multi-turn contextualization: collapses prior turns to a single line (eliminating
+/// newline leakage) and ONLY attaches `[ctx]` for genuinely short/underspecified follow-ups.
 pub fn decontextualize_followup(query: &str, multi_turn_context: Option<&str>) -> (String, bool) {
     let trimmed = query.trim();
     let Some(ctx) = multi_turn_context.map(str::trim).filter(|c| !c.is_empty()) else {
         return (trimmed.to_string(), false);
     };
-    if trimmed.chars().count() >= 160 {
+    if !is_short_underspecified_followup(trimmed) {
         return (trimmed.to_string(), false);
     }
-    let tail: String = ctx
+    let single_line_ctx = ctx.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tail: String = single_line_ctx
         .chars()
         .rev()
-        .take(220)
+        .take(160)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -138,6 +173,8 @@ pub fn assess_epistemic_scope(
             tier: CacheTier::Bypass,
             half_life: TemporalHalfLife::ZeroVolatile,
             half_life_secs: 0.0,
+            raw_user_query: base_clean.clone(),
+            contextualized_query: None,
             content_key_query: base_clean,
             style_directive,
             effective_namespace: scope.namespace_key(config.strict_tenant_isolation),
@@ -146,8 +183,14 @@ pub fn assess_epistemic_scope(
         };
     }
 
-    let (content_key_query, was_decontextualized) =
+    let (ctx_key, was_decontextualized) =
         decontextualize_followup(&base_clean, scope.multi_turn_context.as_deref());
+    let contextualized_query = was_decontextualized.then(|| ctx_key.clone());
+    let content_key_query = if was_decontextualized {
+        ctx_key
+    } else {
+        base_clean.clone()
+    };
 
     let protocol_suffix = scope.protocol_partition_suffix();
     let has_multi_turn = scope.multi_turn_context.is_some();
@@ -167,7 +210,8 @@ pub fn assess_epistemic_scope(
         (
             CacheTier::L1Private,
             scope.namespace_key(config.strict_tenant_isolation),
-            has_multi_turn.then(|| "UNRESOLVED_MULTITURN_CONTEXT".to_string()),
+            (has_multi_turn && was_decontextualized)
+                .then(|| "UNRESOLVED_MULTITURN_CONTEXT".to_string()),
         )
     };
 
@@ -175,6 +219,8 @@ pub fn assess_epistemic_scope(
         tier,
         half_life: TemporalHalfLife::Medium,
         half_life_secs: TemporalHalfLife::Medium.half_life_secs(),
+        raw_user_query: base_clean,
+        contextualized_query,
         content_key_query,
         style_directive,
         effective_namespace,
@@ -227,5 +273,31 @@ mod tests {
         assert!((temporal_decay_weight(100.0, 100.0) - 0.5).abs() < 1e-9);
         assert!((temporal_decay_weight(200.0, 100.0) - 0.25).abs() < 1e-9);
         assert_eq!(temporal_decay_weight(10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn multiturn_context_decouples_raw_user_query_and_limits_disambiguation_to_short_followups() {
+        let cfg = EdkvmConfig {
+            enable_l2_global_sharing: true,
+            ..Default::default()
+        };
+        let mut scope = RequestScope::from_metadata(Some("t1"), Some("u1"), None);
+        scope.multi_turn_context = Some(
+            "1. Author: Cao Xueqin.\n2. Jia Baoyu first appears in Chapter 2 and Chapter 3."
+                .to_string(),
+        );
+
+        let long_q = "请问红红楼梦的作者是谁，还有贾宝玉是第几章出现的，今天几号";
+        let a_long = assess_epistemic_scope(long_q, &scope, &cfg);
+        assert_eq!(a_long.raw_user_query, long_q);
+        assert!(!a_long.content_key_query.contains("[ctx]"));
+        assert!(a_long.contextualized_query.is_none());
+
+        let short_q = "那第几章？";
+        let a_short = assess_epistemic_scope(short_q, &scope, &cfg);
+        assert_eq!(a_short.raw_user_query, short_q);
+        assert!(a_short.contextualized_query.is_some());
+        assert!(a_short.content_key_query.starts_with("[ctx] "));
+        assert!(!a_short.raw_user_query.contains("[ctx]"));
     }
 }

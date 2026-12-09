@@ -447,6 +447,15 @@ impl CausalDagDecomposer {
         }
 
         // Strategy 1: Numbered list markers (`1.`, `(1)`, `（1）`, `[1]`, `①..⑩`).
+        // Defensive guard: DAG decomposition must NEVER operate on a `[ctx] ... | ` history prefix.
+        let text = if let Some(rest) = text.strip_prefix("[ctx] ") {
+            rest.split_once(" | ")
+                .map(|(_, tail)| tail.trim())
+                .unwrap_or(text)
+        } else {
+            text
+        };
+
         let marker_starts: Vec<usize> = numbered_list_marker_regex()
             .captures_iter(text)
             .filter_map(|cap| cap.get(1).map(|m| m.start()))
@@ -516,6 +525,55 @@ impl CausalDagDecomposer {
                 .collect();
             if semi_parts.len() >= 2 && semi_parts.len() <= 5 {
                 return semi_parts;
+            }
+
+            // Strategy 4 (Zero-Lexicon Structural Comma Multi-Clause):
+            // Splits single-line comma-delimited compound queries (`，` / `,`) ONLY when clauses
+            // satisfy strict length & balance invariants so plain single sentences with an
+            // introductory clause or short enumerated items are NOT false-split.
+            if !text.contains('\n') && !text.contains('`') {
+                let comma_parts: Vec<String> = text
+                    .split([',', '\u{ff0c}'])
+                    .map(strip_structural_prefix)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if (2..=4).contains(&comma_parts.len()) {
+                    let total_chars = text.chars().count();
+                    let non_ascii = text.chars().filter(|c| !c.is_ascii()).count();
+                    let is_cjk_heavy = non_ascii * 5 >= total_chars * 2;
+                    let valid_compound = if is_cjk_heavy {
+                        if comma_parts.len() >= 3 {
+                            // 3-4 clauses: every clause >= 4 chars, at least 2 substantial (>= 6 chars).
+                            comma_parts.iter().all(|s| s.chars().count() >= 4)
+                                && comma_parts
+                                    .iter()
+                                    .filter(|s| s.chars().count() >= 6)
+                                    .count()
+                                    >= 2
+                        } else {
+                            // 2 clauses: both must be substantial standalone-length clauses (>= 9 chars each).
+                            comma_parts.iter().all(|s| s.chars().count() >= 9)
+                        }
+                    } else if comma_parts.len() >= 3 {
+                        // Latin-script 3-4 clauses: every clause >= 3 words, at least 2 >= 4 words.
+                        comma_parts
+                            .iter()
+                            .all(|s| s.split_whitespace().count() >= 3)
+                            && comma_parts
+                                .iter()
+                                .filter(|s| s.split_whitespace().count() >= 4)
+                                .count()
+                                >= 2
+                    } else {
+                        // Latin-script 2 clauses: both >= 5 words and >= 22 chars.
+                        comma_parts
+                            .iter()
+                            .all(|s| s.split_whitespace().count() >= 5 && s.chars().count() >= 22)
+                    };
+                    if valid_compound {
+                        return comma_parts;
+                    }
+                }
             }
         }
 
@@ -671,5 +729,34 @@ mod tests {
         ];
         dag_geo.refine_edges_geometrically(&[e0, e1], &[None, Some(e1_ctx)], &[sp0, sp1]);
         assert_eq!(dag_geo.premise_predecessors(1), vec![0]);
+    }
+
+    #[test]
+    fn dag_strips_ctx_prefix_and_splits_comma_multiclause_without_false_splits() {
+        let polluted = "[ctx] Line1\nLine2\nLine3 | 请问红红楼梦的作者是谁，还有贾宝玉是第几章出现的，今天几号";
+        let dag = CausalDagDecomposer::decompose(polluted);
+        assert!(dag.is_compound);
+        assert_eq!(
+            dag.nodes.len(),
+            3,
+            "expected 3 clean user clauses without [ctx] leakage, got {:?}",
+            dag.nodes
+                .iter()
+                .map(|n| n.normalized_query.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(dag.nodes.iter().all(|n| !n.raw_text.contains("Line1")));
+        assert_eq!(dag.nodes[0].normalized_query, "请问红红楼梦的作者是谁");
+        assert_eq!(dag.nodes[1].normalized_query, "还有贾宝玉是第几章出现的");
+        assert_eq!(dag.nodes[2].normalized_query, "今天几号");
+
+        // Single-clause sentences with a comma must NOT be falsely split.
+        let single_zh = CausalDagDecomposer::decompose("在Rust中，如何实现零拷贝");
+        assert!(!single_zh.is_compound);
+        assert_eq!(single_zh.nodes.len(), 1);
+
+        let single_en = CausalDagDecomposer::decompose("In Rust, how does zero-copy work?");
+        assert!(!single_en.is_compound);
+        assert_eq!(single_en.nodes.len(), 1);
     }
 }

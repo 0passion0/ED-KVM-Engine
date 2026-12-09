@@ -1,7 +1,7 @@
 //! Vendor-agnostic Upstream Oracle & Optional Local SLM Adapters.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -37,6 +37,50 @@ pub fn estimate_tokens(text: &str) -> usize {
     est.max(8)
 }
 
+fn estimate_serialized_json_tokens(val: &serde_json::Value) -> usize {
+    let serialized = serde_json::to_string(val).unwrap_or_default();
+    let mut cjk = 0_usize;
+    let mut non_cjk = 0_usize;
+    for ch in serialized.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            cjk += 1;
+        } else {
+            non_cjk += 1;
+        }
+    }
+    ((cjk as f64) * 1.3 + (non_cjk as f64) * 0.27).ceil() as usize
+}
+
+/// Estimate full prompt tokens including conversation history (`messages`) and tool schemas (`tools`).
+pub fn estimate_chat_context_tokens(
+    raw_query: &str,
+    chat_ctx: Option<&UpstreamChatContext>,
+) -> usize {
+    let Some(ctx) = chat_ctx else {
+        return estimate_tokens(raw_query);
+    };
+    let mut total = 0_usize;
+    if ctx.messages.is_empty() {
+        total += estimate_tokens(raw_query);
+    } else {
+        for msg in &ctx.messages {
+            total += estimate_serialized_json_tokens(msg) + 4;
+        }
+    }
+    if let Some(tools) = &ctx.tools {
+        for tool in tools {
+            total += estimate_serialized_json_tokens(tool) + 8;
+        }
+    }
+    if let Some(tc) = &ctx.tool_choice {
+        total += estimate_serialized_json_tokens(tc);
+    }
+    if let Some(rf) = &ctx.response_format {
+        total += estimate_serialized_json_tokens(rf);
+    }
+    total.max(estimate_tokens(raw_query))
+}
+
 /// Builds canonical QA reference map key matching `QueryParser` semantics.
 pub fn reference_qa_key(parser: &QueryParser, question: &str) -> String {
     let sem = parser.extract_semantics(question);
@@ -57,10 +101,19 @@ pub struct CompositeOracleAdapter {
 }
 
 impl CompositeOracleAdapter {
-    /// Construct a new Oracle adapter backed by a shared HTTP client pool.
+    /// Construct a new Oracle adapter backed by a shared keep-alive HTTP client pool.
     pub fn new(stalk_dim: usize) -> Self {
+        let timeout_secs = std::env::var("EDKVM_UPSTREAM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(180)
+            .clamp(5, 600);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(timeout_secs))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(32)
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -146,6 +199,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
                 };
             }
 
@@ -172,6 +227,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
                 };
             }
 
@@ -217,6 +274,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -242,6 +301,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -286,6 +347,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -325,6 +388,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -360,6 +425,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -386,6 +453,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -420,6 +489,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -447,6 +518,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
                 };
             }
             slots.insert("decision".into(), Self::slot_str("REQUIRE_VP_CFO_APPROVAL"));
@@ -472,6 +545,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -498,6 +573,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -526,6 +603,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -552,6 +631,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -594,6 +675,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
                 };
             }
 
@@ -619,6 +702,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -683,6 +768,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -715,6 +802,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -761,6 +850,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
                 };
             }
 
@@ -782,6 +873,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -825,6 +918,8 @@ impl CompositeOracleAdapter {
                     prompt_tokens: None,
                     completion_tokens: None,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
                 };
             }
 
@@ -866,6 +961,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -893,6 +990,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             };
         }
 
@@ -913,6 +1012,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -949,6 +1050,8 @@ impl CompositeOracleAdapter {
                     prompt_tokens: None,
                     completion_tokens: None,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
                 };
             }
         }
@@ -992,6 +1095,8 @@ impl CompositeOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 
@@ -1202,94 +1307,108 @@ impl CompositeOracleAdapter {
                 config.openai_model.trim()
             }
         });
-        let messages = match chat_ctx {
-            Some(ctx) if !ctx.messages.is_empty() => ctx.messages.clone(),
-            _ => vec![json!({ "role": "user", "content": query_text })],
+        // Canonicalize every message object deterministically while preserving exact array order
+        // and all vendor-specific fields (`extra_content`, `thought_signature`, `reasoning_content`,
+        // `cache_control`, `tool_calls`, `tool_call_id`) so upstream Prefix KV caches hit reliably.
+        let messages: Vec<serde_json::Value> = match chat_ctx {
+            Some(ctx) if !ctx.messages.is_empty() => {
+                ctx.messages.iter().map(canonicalize_json_value).collect()
+            }
+            _ => vec![canonicalize_json_value(
+                &json!({ "role": "user", "content": query_text }),
+            )],
         };
-        let mut body = json!({
-            "model": model,
-            "messages": messages
-        });
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(model));
+        body.insert("messages".into(), serde_json::Value::Array(messages));
         if let Some(ctx) = chat_ctx {
-            if let Some(t) = ctx.temperature {
-                body["temperature"] = json!(t);
-            }
-            if let Some(mt) = ctx.max_tokens {
-                body["max_tokens"] = json!(mt);
-            }
-            if let Some(mct) = ctx.max_completion_tokens {
-                body["max_completion_tokens"] = json!(mct);
-            }
-            if let Some(tp) = ctx.top_p {
-                body["top_p"] = json!(tp);
-            }
-            if let Some(stop) = &ctx.stop {
-                body["stop"] = stop.clone();
-            }
-            if let Some(seed) = ctx.seed {
-                body["seed"] = json!(seed);
-            }
-            if let Some(pp) = ctx.presence_penalty {
-                body["presence_penalty"] = json!(pp);
-            }
-            if let Some(fp) = ctx.frequency_penalty {
-                body["frequency_penalty"] = json!(fp);
-            }
-            if let Some(re) = &ctx.reasoning_effort {
-                body["reasoning_effort"] = json!(re);
-            }
             if let Some(tools) = &ctx.tools {
                 let canon_tools: Vec<serde_json::Value> =
                     tools.iter().map(canonicalize_json_value).collect();
-                body["tools"] = json!(canon_tools);
+                body.insert("tools".into(), serde_json::Value::Array(canon_tools));
             }
             if let Some(tool_choice) = &ctx.tool_choice {
-                body["tool_choice"] = canonicalize_json_value(tool_choice);
+                body.insert("tool_choice".into(), canonicalize_json_value(tool_choice));
+            }
+            if let Some(parallel_tool_calls) = ctx.parallel_tool_calls {
+                body.insert("parallel_tool_calls".into(), json!(parallel_tool_calls));
             }
             if let Some(response_format) = &ctx.response_format {
-                body["response_format"] = canonicalize_json_value(response_format);
+                body.insert(
+                    "response_format".into(),
+                    canonicalize_json_value(response_format),
+                );
+            }
+            if let Some(t) = ctx.temperature {
+                body.insert("temperature".into(), json!(t));
+            }
+            if let Some(mt) = ctx.max_tokens {
+                body.insert("max_tokens".into(), json!(mt));
+            }
+            if let Some(mct) = ctx.max_completion_tokens {
+                body.insert("max_completion_tokens".into(), json!(mct));
+            }
+            if let Some(tp) = ctx.top_p {
+                body.insert("top_p".into(), json!(tp));
+            }
+            if let Some(stop) = &ctx.stop {
+                body.insert("stop".into(), canonicalize_json_value(stop));
+            }
+            if let Some(seed) = ctx.seed {
+                body.insert("seed".into(), json!(seed));
+            }
+            if let Some(pp) = ctx.presence_penalty {
+                body.insert("presence_penalty".into(), json!(pp));
+            }
+            if let Some(fp) = ctx.frequency_penalty {
+                body.insert("frequency_penalty".into(), json!(fp));
+            }
+            if let Some(re) = &ctx.reasoning_effort {
+                body.insert("reasoning_effort".into(), json!(re));
             }
             if let Some(n) = ctx.n {
-                body["n"] = json!(n);
+                body.insert("n".into(), json!(n));
             }
             if let Some(stream_options) = &ctx.stream_options {
-                body["stream_options"] = stream_options.clone();
+                body.insert(
+                    "stream_options".into(),
+                    canonicalize_json_value(stream_options),
+                );
             }
             if let Some(user) = &ctx.user {
-                body["user"] = json!(user);
+                body.insert("user".into(), json!(user));
+            }
+            if let Some(prompt_cache_key) = &ctx.prompt_cache_key {
+                if !prompt_cache_key.trim().is_empty() {
+                    body.insert("prompt_cache_key".into(), json!(prompt_cache_key.trim()));
+                }
+            }
+            for (k, v) in &ctx.extra_body {
+                if !body.contains_key(k)
+                    && !matches!(
+                        k.as_str(),
+                        "stream" | "tenant_id" | "tenantId" | "model" | "messages"
+                    )
+                {
+                    body.insert(k.clone(), canonicalize_json_value(v));
+                }
             }
         }
         if force_stream {
-            body["stream"] = json!(true);
-            if body.get("stream_options").is_none() {
-                body["stream_options"] = json!({ "include_usage": true });
+            body.insert("stream".into(), json!(true));
+            if !body.contains_key("stream_options") {
+                body.insert("stream_options".into(), json!({ "include_usage": true }));
             }
         }
-        Ok((api_key, base, body))
+        Ok((api_key, base, serde_json::Value::Object(body)))
     }
 
     fn parse_openai_usage_metrics(
         usage: Option<&serde_json::Value>,
         query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
         reply_text: &str,
     ) -> (Option<usize>, Option<usize>, usize, usize) {
-        let prompt_tokens = usage
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
-        let completion_tokens = usage
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize);
-        let total_tokens = usage
-            .and_then(|u| u.get("total_tokens"))
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .or_else(|| match (prompt_tokens, completion_tokens) {
-                (Some(p), Some(c)) => Some(p + c),
-                _ => None,
-            })
-            .unwrap_or_else(|| estimate_tokens(query_text) + estimate_tokens(reply_text));
         let upstream_cached_tokens = usage
             .and_then(|u| {
                 u.get("prompt_tokens_details")
@@ -1298,6 +1417,25 @@ impl CompositeOracleAdapter {
                     .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
             })
             .unwrap_or(0) as usize;
+        let est_prompt = estimate_chat_context_tokens(query_text, chat_ctx);
+        let raw_prompt_tokens = usage
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let prompt_tokens_val = raw_prompt_tokens
+            .unwrap_or(est_prompt)
+            .max(upstream_cached_tokens);
+        let prompt_tokens = Some(prompt_tokens_val);
+        let completion_tokens = usage
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let total_tokens = usage
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .or_else(|| completion_tokens.map(|c| prompt_tokens_val + c))
+            .unwrap_or_else(|| prompt_tokens_val + estimate_tokens(reply_text));
         (
             prompt_tokens,
             completion_tokens,
@@ -1309,6 +1447,9 @@ impl CompositeOracleAdapter {
     fn parse_openai_json_reply(
         parsed: serde_json::Value,
         query_text: &str,
+        chat_ctx: Option<&UpstreamChatContext>,
+        upstream_ttft_ms: f64,
+        upstream_total_ms: f64,
     ) -> EdkvmResult<OpenAiUpstreamReply> {
         let first_choice = parsed
             .get("choices")
@@ -1347,7 +1488,7 @@ impl CompositeOracleAdapter {
             ));
         }
         let (prompt_tokens, completion_tokens, total_tokens, upstream_cached_tokens) =
-            Self::parse_openai_usage_metrics(parsed.get("usage"), query_text, &text);
+            Self::parse_openai_usage_metrics(parsed.get("usage"), query_text, chat_ctx, &text);
         Ok(OpenAiUpstreamReply {
             text,
             tool_calls,
@@ -1356,6 +1497,8 @@ impl CompositeOracleAdapter {
             completion_tokens,
             total_tokens,
             upstream_cached_tokens,
+            upstream_ttft_ms,
+            upstream_total_ms,
         })
     }
 
@@ -1365,6 +1508,7 @@ impl CompositeOracleAdapter {
         chat_ctx: Option<&UpstreamChatContext>,
         config: &OracleRuntimeConfig,
     ) -> EdkvmResult<OpenAiUpstreamReply> {
+        let t0 = Instant::now();
         let (api_key, base, body) =
             Self::prepare_openai_request(query_text, chat_ctx, config, false)?;
         let resp = self
@@ -1387,7 +1531,8 @@ impl CompositeOracleAdapter {
             .json()
             .await
             .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI invalid JSON: {e}")))?;
-        Self::parse_openai_json_reply(parsed, query_text)
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Self::parse_openai_json_reply(parsed, query_text, chat_ctx, total_ms, total_ms)
     }
 
     async fn call_openai_stream(
@@ -1397,6 +1542,7 @@ impl CompositeOracleAdapter {
         config: &OracleRuntimeConfig,
         chunk_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> EdkvmResult<OpenAiUpstreamReply> {
+        let t0 = Instant::now();
         let (api_key, base, body) =
             Self::prepare_openai_request(query_text, chat_ctx, config, true)?;
         let mut resp = self
@@ -1425,7 +1571,9 @@ impl CompositeOracleAdapter {
                 .json()
                 .await
                 .map_err(|e| EdkvmError::OracleFailure(format!("OpenAI invalid JSON: {e}")))?;
-            let reply = Self::parse_openai_json_reply(parsed, query_text)?;
+            let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let reply =
+                Self::parse_openai_json_reply(parsed, query_text, chat_ctx, total_ms, total_ms)?;
             if !reply.text.is_empty() {
                 let _ = chunk_tx.send(reply.text.clone());
             }
@@ -1438,6 +1586,7 @@ impl CompositeOracleAdapter {
             kind: Option<String>,
             name: String,
             arguments: String,
+            extra: BTreeMap<String, serde_json::Value>,
         }
 
         let mut line_buf = String::new();
@@ -1445,6 +1594,7 @@ impl CompositeOracleAdapter {
         let mut finish_reason: Option<String> = None;
         let mut usage_val: Option<serde_json::Value> = None;
         let mut tc_map: BTreeMap<usize, ToolCallAcc> = BTreeMap::new();
+        let mut first_delta_ms: Option<f64> = None;
 
         while let Some(bytes) = resp
             .chunk()
@@ -1483,11 +1633,17 @@ impl CompositeOracleAdapter {
                     if let Some(delta) = choice.get("delta") {
                         if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                             if !content.is_empty() {
+                                if first_delta_ms.is_none() {
+                                    first_delta_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                }
                                 full_text.push_str(content);
                                 let _ = chunk_tx.send(content.to_string());
                             }
                         }
                         if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                            if !tcs.is_empty() && first_delta_ms.is_none() {
+                                first_delta_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                            }
                             for tc in tcs {
                                 let idx =
                                     tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1512,6 +1668,19 @@ impl CompositeOracleAdapter {
                                         entry.arguments.push_str(args);
                                     }
                                 }
+                                // Preserve vendor-specific fields on streamed tool_calls
+                                // (e.g. Gemini `extra_content.google.thought_signature`).
+                                if let Some(obj) = tc.as_object() {
+                                    for (k, v) in obj {
+                                        if !matches!(
+                                            k.as_str(),
+                                            "index" | "id" | "type" | "function"
+                                        ) && !v.is_null()
+                                        {
+                                            entry.extra.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1526,14 +1695,26 @@ impl CompositeOracleAdapter {
                 tc_map
                     .into_iter()
                     .map(|(idx, acc)| {
-                        json!({
-                            "id": acc.id.unwrap_or_else(|| format!("call_upstream_{idx}")),
-                            "type": acc.kind.unwrap_or_else(|| "function".to_string()),
-                            "function": {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert(
+                            "id".into(),
+                            json!(acc.id.unwrap_or_else(|| format!("call_upstream_{idx}"))),
+                        );
+                        obj.insert(
+                            "type".into(),
+                            json!(acc.kind.unwrap_or_else(|| "function".to_string())),
+                        );
+                        obj.insert(
+                            "function".into(),
+                            json!({
                                 "name": acc.name,
                                 "arguments": acc.arguments
-                            }
-                        })
+                            }),
+                        );
+                        for (k, v) in acc.extra {
+                            obj.entry(k).or_insert(v);
+                        }
+                        serde_json::Value::Object(obj)
                     })
                     .collect::<Vec<_>>(),
             )
@@ -1544,8 +1725,10 @@ impl CompositeOracleAdapter {
                 "OpenAI stream returned empty content without tool_calls".into(),
             ));
         }
+        let upstream_total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let upstream_ttft_ms = first_delta_ms.unwrap_or(upstream_total_ms);
         let (prompt_tokens, completion_tokens, total_tokens, upstream_cached_tokens) =
-            Self::parse_openai_usage_metrics(usage_val.as_ref(), query_text, &text);
+            Self::parse_openai_usage_metrics(usage_val.as_ref(), query_text, chat_ctx, &text);
         Ok(OpenAiUpstreamReply {
             text,
             tool_calls,
@@ -1554,6 +1737,8 @@ impl CompositeOracleAdapter {
             completion_tokens,
             total_tokens,
             upstream_cached_tokens,
+            upstream_ttft_ms,
+            upstream_total_ms,
         })
     }
 
@@ -1730,15 +1915,20 @@ impl OraclePort for CompositeOracleAdapter {
         match config.provider {
             OracleProvider::Mock => Ok(mock_eval),
             OracleProvider::Gemini => {
+                let t0 = Instant::now();
                 let (text, prompt_tokens, completion_tokens, tokens) =
                     self.call_gemini(query_text, chat_ctx).await?;
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(OracleResult {
                     text,
                     tokens_used: tokens,
                     provider_used: OracleProvider::Gemini,
                     tool_calls: None,
-                    prompt_tokens: prompt_tokens.or(mock_eval.prompt_tokens),
+                    prompt_tokens: prompt_tokens
+                        .or_else(|| Some(estimate_chat_context_tokens(query_text, chat_ctx))),
                     completion_tokens: completion_tokens.or(mock_eval.completion_tokens),
+                    upstream_ttft_ms: total_ms,
+                    upstream_total_ms: total_ms,
                     ..mock_eval
                 })
             }
@@ -1753,20 +1943,27 @@ impl OraclePort for CompositeOracleAdapter {
                     prompt_tokens: reply.prompt_tokens,
                     completion_tokens: reply.completion_tokens,
                     upstream_cached_tokens: reply.upstream_cached_tokens,
+                    upstream_ttft_ms: reply.upstream_ttft_ms,
+                    upstream_total_ms: reply.upstream_total_ms,
                     ..mock_eval
                 })
             }
             OracleProvider::Anthropic => {
+                let t0 = Instant::now();
                 let (text, prompt_tokens, completion_tokens, finish_reason, tokens) =
                     self.call_anthropic(query_text, chat_ctx).await?;
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(OracleResult {
                     text,
                     tokens_used: tokens,
                     provider_used: OracleProvider::Anthropic,
                     tool_calls: None,
                     finish_reason: finish_reason.or(mock_eval.finish_reason),
-                    prompt_tokens: prompt_tokens.or(mock_eval.prompt_tokens),
+                    prompt_tokens: prompt_tokens
+                        .or_else(|| Some(estimate_chat_context_tokens(query_text, chat_ctx))),
                     completion_tokens: completion_tokens.or(mock_eval.completion_tokens),
+                    upstream_ttft_ms: total_ms,
+                    upstream_total_ms: total_ms,
                     ..mock_eval
                 })
             }
@@ -1795,6 +1992,8 @@ impl OraclePort for CompositeOracleAdapter {
                 prompt_tokens: reply.prompt_tokens,
                 completion_tokens: reply.completion_tokens,
                 upstream_cached_tokens: reply.upstream_cached_tokens,
+                upstream_ttft_ms: reply.upstream_ttft_ms,
+                upstream_total_ms: reply.upstream_total_ms,
                 ..mock_eval
             });
         }
@@ -1913,7 +2112,7 @@ impl SlmRendererPort for ReqwestSlmRenderer {
     }
 }
 
-/// Parsed OpenAI-compatible non-streaming upstream response.
+/// Parsed OpenAI-compatible upstream response.
 #[derive(Debug, Clone)]
 struct OpenAiUpstreamReply {
     text: String,
@@ -1923,6 +2122,8 @@ struct OpenAiUpstreamReply {
     completion_tokens: Option<usize>,
     total_tokens: usize,
     upstream_cached_tokens: usize,
+    upstream_ttft_ms: f64,
+    upstream_total_ms: f64,
 }
 
 #[cfg(test)]
@@ -2087,6 +2288,103 @@ mod tests {
         assert_eq!(tcs.len(), 1);
         assert_eq!(tcs[0]["function"]["name"], "get_weather");
         assert_eq!(tcs[0]["function"]["arguments"], "{\"city\":\"Shanghai\"}");
+
+        match prev_key {
+            Some(k) => std::env::set_var("OPENAI_API_KEY", k),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn prefix_kv_canonicalization_is_byte_identical_and_preserves_provider_fields() {
+        let prev_key = std::env::var("OPENAI_API_KEY").ok();
+        std::env::set_var("OPENAI_API_KEY", "test-prefix-kv-key");
+        let mut extra_body = BTreeMap::new();
+        extra_body.insert("thinking".to_string(), json!({"type": "enabled"}));
+        let ctx = UpstreamChatContext {
+            model: Some("gemini-4-hydrogen-low".to_string()),
+            messages: vec![
+                json!({
+                    "role": "system",
+                    "content": "You are a helpful agent.",
+                    "cache_control": { "type": "ephemeral" }
+                }),
+                json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "get_date", "arguments": "{}" },
+                        "extra_content": { "google": { "thought_signature": "sig_xyz_123" } }
+                    }]
+                }),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "2026-04-20"
+                }),
+            ],
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "get_date",
+                    "parameters": { "type": "object", "properties": { "z": { "type": "string" }, "a": { "type": "string" } } }
+                }
+            })]),
+            tool_choice: Some(json!("auto")),
+            prompt_cache_key: Some("edkvm:sess-1".to_string()),
+            parallel_tool_calls: Some(true),
+            extra_body,
+            ..Default::default()
+        };
+        let cfg = OracleRuntimeConfig {
+            provider: OracleProvider::Openai,
+            openai_base_url: "http://127.0.0.1:8045/v1".to_string(),
+            openai_model: "gemini-4-hydrogen-low".to_string(),
+        };
+        let (_, _, body_sync) =
+            CompositeOracleAdapter::prepare_openai_request("today?", Some(&ctx), &cfg, false)
+                .expect("sync req");
+        let (_, _, body_stream) =
+            CompositeOracleAdapter::prepare_openai_request("today?", Some(&ctx), &cfg, true)
+                .expect("stream req");
+
+        // Canonical prefix fields must be byte-for-byte identical between stream & non-stream.
+        assert_eq!(body_sync["model"], body_stream["model"]);
+        assert_eq!(body_sync["tools"], body_stream["tools"]);
+        assert_eq!(body_sync["tool_choice"], body_stream["tool_choice"]);
+        assert_eq!(body_sync["messages"], body_stream["messages"]);
+        assert_eq!(body_sync["prompt_cache_key"], json!("edkvm:sess-1"));
+        assert_eq!(body_sync["parallel_tool_calls"], json!(true));
+        assert_eq!(body_sync["thinking"], json!({"type": "enabled"}));
+        assert_eq!(
+            body_sync["messages"][1]["tool_calls"][0]["extra_content"]["google"]
+                ["thought_signature"],
+            json!("sig_xyz_123")
+        );
+        assert_eq!(
+            body_sync["messages"][0]["cache_control"]["type"],
+            json!("ephemeral")
+        );
+
+        // Full prompt token estimator must reflect large tools + messages instead of raw 10-char user turn.
+        let big_tool_desc = "x".repeat(24_000);
+        let big_ctx = UpstreamChatContext {
+            messages: vec![
+                json!({"role": "system", "content": "a".repeat(4_000)}),
+                json!({"role": "user", "content": "today?"}),
+            ],
+            tools: Some(vec![
+                json!({"type": "function", "function": {"name": "t", "description": big_tool_desc}}),
+            ]),
+            ..Default::default()
+        };
+        let est = estimate_chat_context_tokens("today?", Some(&big_ctx));
+        assert!(
+            est >= 6_000,
+            "expected full-context token estimate >= 6000 for 28KB prompt+tools, got {est}"
+        );
 
         match prev_key {
             Some(k) => std::env::set_var("OPENAI_API_KEY", k),

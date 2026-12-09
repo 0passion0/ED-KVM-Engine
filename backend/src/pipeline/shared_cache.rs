@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::adapters::embedder::{CompositeDenseEmbedder, HybridEmbeddingResult};
-use crate::adapters::oracle::estimate_tokens;
+use crate::adapters::oracle::{estimate_chat_context_tokens, estimate_tokens};
 use crate::adapters::storage::{
     cosine_sim_f32, CacheEntryRecord, ClusterSyncEvent, InMemoryL2StorageBackend,
     PostgresPgVectorBackend, ReconciliationOutcome, RedisSyncBus, RedisSyncStats, StorageBackend,
@@ -105,6 +105,11 @@ pub struct SharedGatewayOutcome {
     pub tokens_saved_est: usize,
     pub output_tokens_saved_est: usize,
     pub latency_ms: f64,
+    pub middleware_overhead_ms: f64,
+    pub embed_ms: f64,
+    pub rerank_ms: f64,
+    pub upstream_ttft_ms: f64,
+    pub upstream_total_ms: f64,
     pub tool_calls: Option<Vec<serde_json::Value>>,
     pub finish_reason: Option<String>,
     pub fail_open_triggered: bool,
@@ -136,7 +141,7 @@ fn normalize_dag_fallback_reason(raw: &str) -> &'static str {
     }
 }
 
-/// Live SSE subscription backed by a detached `SemanticSingleflight` Leader broadcast stream.
+/// Live SSE subscription backed by a detached `SemanticSingleflight` or direct live stream task.
 pub struct SharedStreamSubscription {
     pub prefill_chunks: Vec<String>,
     pub rx: tokio::sync::broadcast::Receiver<SingleflightEvent>,
@@ -144,19 +149,33 @@ pub struct SharedStreamSubscription {
     pub cache_tier: CacheTier,
     pub namespace: String,
     pub guard_reason: BypassReason,
+    pub decision_stage: &'static str,
+    pub writeback_skipped: bool,
+    pub was_partial_hit: bool,
     pub was_coalesced: bool,
+    pub was_decontextualized: bool,
+    pub fail_open_triggered: bool,
+    pub reranker_triggered: bool,
+    pub reranker_score: Option<f64>,
+    pub dag_node_count: usize,
+    pub dag_cached_nodes: usize,
+    pub dag_miss_nodes: usize,
+    pub dag_decision: Option<&'static str>,
     pub risk_score: f64,
     pub lambda_t: f64,
     pub prompt_tokens_est: usize,
+    pub middleware_overhead_ms: f64,
+    pub embed_ms: f64,
+    pub rerank_ms: f64,
     pub include_usage: bool,
     pub singleflight: Arc<SemanticSingleflight>,
 }
 
 /// Streaming execution plan returned by `SharedKvGateway::handle_chat_query_stream`.
 pub enum SharedStreamPlan {
-    /// Already resolved (cache hit, bypass, or DAG partial hit) — stream immediately from completed text.
+    /// Already resolved in memory (cache hit or full DAG local assembly) — stream immediately.
     Immediate(SharedGatewayOutcome),
-    /// In-flight atomic miss attached to a detached Semantic Singleflight broadcast stream.
+    /// Live upstream SSE stream (direct bypass, budget fail-open, DAG delta, or singleflight leader/follower).
     LiveSingleflight(SharedStreamSubscription),
 }
 
@@ -270,6 +289,7 @@ struct AtomicLookupOutcome {
     decision_stage: &'static str,
     reranker_triggered: bool,
     reranker_score: Option<f64>,
+    rerank_ms: f64,
     roi_gate_bypassed: bool,
     best_fused_risk: f64,
     active_lambda: f64,
@@ -287,6 +307,18 @@ struct UpstreamCallResult {
     finish_reason: Option<String>,
     tool_calls: Option<Vec<serde_json::Value>>,
     upstream_cached_tokens: usize,
+    upstream_ttft_ms: f64,
+    upstream_total_ms: f64,
+}
+
+/// Optional background DAG atomization task attached to a detached streaming leader.
+struct DetachedAtomizeContext {
+    dag: CausalQueryDag,
+    node_volatile: Vec<bool>,
+    assessment: EpistemicAssessment,
+    atomic_ns: String,
+    expects_json: bool,
+    model_version: String,
 }
 
 /// Context moved into a detached Singleflight Leader task so cache writeback & counterfactual
@@ -303,6 +335,20 @@ struct DetachedWritebackContext {
     near_miss: Option<NearMissCandidate>,
     write_atomic: bool,
     trajectory_target: Option<(String, String)>,
+    atomize_dag: Option<DetachedAtomizeContext>,
+}
+
+fn is_transient_oracle_error(err: &crate::domain::EdkvmError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    let is_4xx_client = msg.contains("http 400")
+        || msg.contains("http 401")
+        || msg.contains("http 403")
+        || msg.contains("http 404")
+        || msg.contains("http 422")
+        || msg.contains("invalid_request")
+        || msg.contains("bad request")
+        || msg.contains("unauthorized");
+    !is_4xx_client
 }
 
 fn resolve_active_model(
@@ -361,9 +407,61 @@ fn build_delta_upstream_context(
         frequency_penalty: ctx.frequency_penalty,
         reasoning_effort: ctx.reasoning_effort.clone(),
         n: None,
-        stream_options: None,
+        stream_options: ctx.stream_options.clone(),
         user: ctx.user.clone(),
+        prompt_cache_key: ctx.prompt_cache_key.clone(),
+        parallel_tool_calls: ctx.parallel_tool_calls,
+        extra_body: ctx.extra_body.clone(),
     })
+}
+
+/// Prefix-safe partial-hit context for tool-enabled Agent turns (P0-4 + P0-5):
+/// keeps `system + tools + all prior turns` byte-for-byte identical so upstream native Prefix
+/// KV Cache remains warm, and appends compact verified static anchors ONLY to the final user turn.
+fn build_prefix_safe_tool_delta_context(
+    outer: Option<&UpstreamChatContext>,
+    dag: &CausalQueryDag,
+    cached_answers: &BTreeMap<usize, String>,
+    hit_nodes: &[usize],
+) -> Option<UpstreamChatContext> {
+    let ctx = outer?;
+    if hit_nodes.is_empty() || ctx.messages.is_empty() {
+        return None;
+    }
+    let mut anchor_lines = Vec::new();
+    for (idx, &nid) in hit_nodes.iter().enumerate() {
+        if let (Some(node), Some(ans)) = (dag.nodes.get(nid), cached_answers.get(&nid)) {
+            let trimmed: String = ans.trim().chars().take(280).collect();
+            if !trimmed.is_empty() {
+                anchor_lines.push(format!(
+                    "{}. {} => {}",
+                    idx + 1,
+                    node.normalized_query,
+                    trimmed
+                ));
+            }
+        }
+    }
+    if anchor_lines.is_empty() {
+        return None;
+    }
+    let mut cloned = ctx.clone();
+    if let Some(last_user) = cloned
+        .messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+    {
+        if let Some(orig) = last_user.get("content").and_then(|c| c.as_str()) {
+            let suffix = format!(
+                "{orig}\n\n[Verified static context anchors (reuse directly if applicable)]:\n{}",
+                anchor_lines.join("\n")
+            );
+            last_user["content"] = serde_json::Value::String(suffix);
+            return Some(cloned);
+        }
+    }
+    None
 }
 
 /// Normalize a query into a canonical exact-match lookup key.
@@ -776,24 +874,27 @@ impl SharedKvGateway {
         self.counters.l2_write_rejected_counts.clear();
     }
 
-    /// Compute full-resolution Dense + Sparse hybrid embedding with Fail-Open circuit breaker protection.
-    async fn embed_hybrid_fail_open(
+    /// Compute full-resolution Dense + Sparse hybrid embedding with Fail-Open circuit breaker protection
+    /// and elapsed wall-clock timing in milliseconds.
+    async fn embed_hybrid_timed(
         &self,
         text: &str,
         config: &EdkvmConfig,
-    ) -> (HybridEmbeddingResult, bool) {
+    ) -> (HybridEmbeddingResult, bool, f64) {
+        let t_emb = Instant::now();
         let emb_cfg = EmbedderRuntimeConfig {
             embedding_base_url: config.embedding_base_url.clone(),
             embedding_model: config.embedding_model.clone(),
         };
         if !config.embedding_base_url.trim().is_empty() && self.embedding_breaker.allow_call() {
             let res = self.embedder.embed_hybrid_normalized(text, &emb_cfg).await;
+            let elapsed_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
             if res.used_remote {
                 self.embedding_breaker.record_success();
-                return (res, false);
+                return (res, false, elapsed_ms);
             }
             self.embedding_breaker.record_failure();
-            return (res, true);
+            return (res, true, elapsed_ms);
         }
         let local_cfg = EmbedderRuntimeConfig {
             embedding_base_url: String::new(),
@@ -803,7 +904,64 @@ impl SharedKvGateway {
             .embedder
             .embed_hybrid_normalized(text, &local_cfg)
             .await;
-        (res, !config.embedding_base_url.trim().is_empty())
+        let elapsed_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+        (
+            res,
+            !config.embedding_base_url.trim().is_empty(),
+            elapsed_ms,
+        )
+    }
+
+    async fn embed_hybrid_fail_open(
+        &self,
+        text: &str,
+        config: &EdkvmConfig,
+    ) -> (HybridEmbeddingResult, bool) {
+        let (res, fail_open, _) = self.embed_hybrid_timed(text, config).await;
+        (res, fail_open)
+    }
+
+    /// True batched Dense + Sparse hybrid embedding for multiple clauses/texts in a single HTTP roundtrip.
+    async fn embed_hybrid_batch_fail_open(
+        &self,
+        texts: &[String],
+        config: &EdkvmConfig,
+    ) -> (Vec<HybridEmbeddingResult>, bool, f64) {
+        if texts.is_empty() {
+            return (Vec::new(), false, 0.0);
+        }
+        let t_emb = Instant::now();
+        let emb_cfg = EmbedderRuntimeConfig {
+            embedding_base_url: config.embedding_base_url.clone(),
+            embedding_model: config.embedding_model.clone(),
+        };
+        if !config.embedding_base_url.trim().is_empty() && self.embedding_breaker.allow_call() {
+            let results = self
+                .embedder
+                .embed_hybrid_batch_normalized(texts, &emb_cfg)
+                .await;
+            let elapsed_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+            if results.iter().all(|r| r.used_remote) {
+                self.embedding_breaker.record_success();
+                return (results, false, elapsed_ms);
+            }
+            self.embedding_breaker.record_failure();
+            return (results, true, elapsed_ms);
+        }
+        let local_cfg = EmbedderRuntimeConfig {
+            embedding_base_url: String::new(),
+            embedding_model: config.embedding_model.clone(),
+        };
+        let results = self
+            .embedder
+            .embed_hybrid_batch_normalized(texts, &local_cfg)
+            .await;
+        let elapsed_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+        (
+            results,
+            !config.embedding_base_url.trim().is_empty(),
+            elapsed_ms,
+        )
     }
 
     /// Phase 3/4 Atomic Cache Probe:
@@ -835,6 +993,7 @@ impl SharedKvGateway {
                 decision_stage: "MISS_STORAGE_FAIL_OPEN",
                 reranker_triggered: false,
                 reranker_score: None,
+                rerank_ms: 0.0,
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
@@ -855,6 +1014,7 @@ impl SharedKvGateway {
                 decision_stage: "HIT_EXACT",
                 reranker_triggered: false,
                 reranker_score: None,
+                rerank_ms: 0.0,
                 roi_gate_bypassed: false,
                 best_fused_risk: 0.0,
                 active_lambda: config.crc_fast_risk_threshold,
@@ -897,6 +1057,7 @@ impl SharedKvGateway {
                 decision_stage: "MISS_BELOW_SIM_FLOOR",
                 reranker_triggered: false,
                 reranker_score: None,
+                rerank_ms: 0.0,
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
@@ -994,6 +1155,7 @@ impl SharedKvGateway {
                 decision_stage: stage,
                 reranker_triggered: false,
                 reranker_score: None,
+                rerank_ms: 0.0,
                 roi_gate_bypassed: false,
                 best_fused_risk: 1.0,
                 active_lambda: config.crc_risk_threshold,
@@ -1037,6 +1199,7 @@ impl SharedKvGateway {
                         decision_stage: "HIT_FAST_HIGH_SIM",
                         reranker_triggered: false,
                         reranker_score: None,
+                        rerank_ms: 0.0,
                         roi_gate_bypassed: false,
                         best_fused_risk: risk,
                         active_lambda: lambda_fast,
@@ -1053,6 +1216,7 @@ impl SharedKvGateway {
         let mut reranker_triggered = false;
         let mut roi_gate_bypassed = false;
         let mut best_ce_score: Option<f64> = None;
+        let mut rerank_ms = 0.0_f64;
 
         if ce_enabled {
             let ce_min_risk_gate = if config.enable_counterfactual_near_miss_audit {
@@ -1153,7 +1317,8 @@ impl SharedKvGateway {
                         let dc_opt = has_dw.then_some(dc_vec.as_slice());
 
                         let single_cand = [cand_text];
-                        if let Some(scores) = self
+                        let t_rr = Instant::now();
+                        let scored_opt = self
                             .reranker
                             .score_top_k_detailed(
                                 query,
@@ -1164,8 +1329,9 @@ impl SharedKvGateway {
                                 dq_opt,
                                 dc_opt,
                             )
-                            .await
-                        {
+                            .await;
+                        rerank_ms += t_rr.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(scores) = scored_opt {
                             if let Some(ce_sc) = scores.into_iter().next() {
                                 survivors[slot].raw_ce_logit = ce_sc.raw_logit;
                                 let early_exited = ce_sc.early_exit.is_some();
@@ -1346,6 +1512,7 @@ impl SharedKvGateway {
                 decision_stage: stage,
                 reranker_triggered,
                 reranker_score: chosen_ce.or(best_ce_score),
+                rerank_ms,
                 roi_gate_bypassed,
                 best_fused_risk: best_risk,
                 active_lambda: effective_threshold,
@@ -1453,6 +1620,7 @@ impl SharedKvGateway {
             decision_stage: stage,
             reranker_triggered,
             reranker_score: best_ce_score,
+            rerank_ms,
             roi_gate_bypassed,
             best_fused_risk: best_risk.min(1.0),
             active_lambda,
@@ -1717,7 +1885,7 @@ impl SharedKvGateway {
         }
     }
 
-    /// Invoke upstream Oracle (or registered real-dataset eval Oracle) with bounded retry & backoff.
+    /// Invoke upstream Oracle (or registered real-dataset eval Oracle) with transient-only retry.
     async fn call_upstream_oracle(
         &self,
         prompt: &str,
@@ -1725,6 +1893,7 @@ impl SharedKvGateway {
         config: &EdkvmConfig,
         reference_qa: &Arc<BTreeMap<String, String>>,
     ) -> EdkvmResult<UpstreamCallResult> {
+        let t_up = Instant::now();
         self.counters.upstream_calls.fetch_add(1, Ordering::Relaxed);
 
         let delay = self.eval_oracle_delay_ms.load(Ordering::Relaxed);
@@ -1736,8 +1905,9 @@ impl SharedKvGateway {
             let key = canonical_cache_key(prompt);
             if let Some(entry) = self.eval_oracle_map.get(&key) {
                 let e = entry.value().clone();
-                let ptok = estimate_tokens(prompt).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
                 let otok = estimate_tokens(&e.answer).max(4);
+                let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
                     answer: e.answer,
                     prompt_tokens: ptok,
@@ -1745,13 +1915,16 @@ impl SharedKvGateway {
                     finish_reason: e.finish_reason,
                     tool_calls: e.tool_calls,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: elapsed,
+                    upstream_total_ms: elapsed,
                 });
             }
             let alt = alphanumeric_cache_key(prompt);
             if let Some(entry) = self.eval_oracle_map.get(&alt) {
                 let e = entry.value().clone();
-                let ptok = estimate_tokens(prompt).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
                 let otok = estimate_tokens(&e.answer).max(4);
+                let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
                     answer: e.answer,
                     prompt_tokens: ptok,
@@ -1759,11 +1932,14 @@ impl SharedKvGateway {
                     finish_reason: e.finish_reason,
                     tool_calls: e.tool_calls,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: elapsed,
+                    upstream_total_ms: elapsed,
                 });
             }
             if let Some(delta_ans) = self.resolve_eval_delta_prompt(prompt) {
-                let ptok = estimate_tokens(prompt).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
                 let otok = estimate_tokens(&delta_ans).max(4);
+                let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
                     answer: delta_ans,
                     prompt_tokens: ptok,
@@ -1771,6 +1947,8 @@ impl SharedKvGateway {
                     finish_reason: Some("stop".to_string()),
                     tool_calls: None,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: elapsed,
+                    upstream_total_ms: elapsed,
                 });
             }
         }
@@ -1785,17 +1963,45 @@ impl SharedKvGateway {
             openai_base_url: config.openai_base_url.clone(),
             openai_model: active_model.to_string(),
         };
-        let res = retry_with_backoff(2, Duration::from_millis(80), |_| {
-            self.oracle
-                .call_with_context(prompt, upstream_context, &oracle_cfg, reference_qa)
-        })
-        .await?;
+        // Retry at most once and strictly on transient transport/5xx errors (never 4xx).
+        let res = match self
+            .oracle
+            .call_with_context(prompt, upstream_context, &oracle_cfg, reference_qa)
+            .await
+        {
+            Ok(ok) => ok,
+            Err(err) if is_transient_oracle_error(&err) => {
+                retry_with_backoff(1, Duration::from_millis(80), |_| {
+                    self.oracle.call_with_context(
+                        prompt,
+                        upstream_context,
+                        &oracle_cfg,
+                        reference_qa,
+                    )
+                })
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+        let fallback_ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
         let ptok = res
             .prompt_tokens
-            .unwrap_or_else(|| estimate_tokens(prompt).max(6));
+            .unwrap_or(fallback_ptok)
+            .max(res.upstream_cached_tokens);
         let otok = res
             .completion_tokens
             .unwrap_or_else(|| estimate_tokens(&res.text).max(4));
+        let measured_total = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
+        let upstream_total_ms = if res.upstream_total_ms > 0.0 {
+            res.upstream_total_ms
+        } else {
+            measured_total
+        };
+        let upstream_ttft_ms = if res.upstream_ttft_ms > 0.0 {
+            res.upstream_ttft_ms
+        } else {
+            upstream_total_ms
+        };
         Ok(UpstreamCallResult {
             answer: res.text,
             prompt_tokens: ptok,
@@ -1803,6 +2009,8 @@ impl SharedKvGateway {
             finish_reason: res.finish_reason,
             tool_calls: res.tool_calls,
             upstream_cached_tokens: res.upstream_cached_tokens,
+            upstream_ttft_ms,
+            upstream_total_ms,
         })
     }
 
@@ -1825,6 +2033,7 @@ impl SharedKvGateway {
             return Ok(res);
         }
 
+        let t_up = Instant::now();
         self.counters.upstream_calls.fetch_add(1, Ordering::Relaxed);
         let active_model = upstream_context
             .and_then(|c| c.model.as_deref())
@@ -1846,12 +2055,25 @@ impl SharedKvGateway {
                 chunk_tx,
             )
             .await?;
+        let fallback_ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
         let ptok = res
             .prompt_tokens
-            .unwrap_or_else(|| estimate_tokens(prompt).max(6));
+            .unwrap_or(fallback_ptok)
+            .max(res.upstream_cached_tokens);
         let otok = res
             .completion_tokens
             .unwrap_or_else(|| estimate_tokens(&res.text).max(4));
+        let measured_total = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
+        let upstream_total_ms = if res.upstream_total_ms > 0.0 {
+            res.upstream_total_ms
+        } else {
+            measured_total
+        };
+        let upstream_ttft_ms = if res.upstream_ttft_ms > 0.0 {
+            res.upstream_ttft_ms
+        } else {
+            upstream_total_ms
+        };
         Ok(UpstreamCallResult {
             answer: res.text,
             prompt_tokens: ptok,
@@ -1859,6 +2081,8 @@ impl SharedKvGateway {
             finish_reason: res.finish_reason,
             tool_calls: res.tool_calls,
             upstream_cached_tokens: res.upstream_cached_tokens,
+            upstream_ttft_ms,
+            upstream_total_ms,
         })
     }
 
@@ -1948,6 +2172,11 @@ impl SharedKvGateway {
             tokens_saved_est: prompt_tokens_est + out_est,
             output_tokens_saved_est: out_est,
             latency_ms,
+            middleware_overhead_ms: latency_ms,
+            embed_ms: 0.0,
+            rerank_ms: 0.0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
             tool_calls: replayed_tools,
             finish_reason,
             fail_open_triggered: false,
@@ -2046,19 +2275,19 @@ impl SharedKvGateway {
         scope: &RequestScope,
         config: &EdkvmConfig,
         assessment: &mut EpistemicAssessment,
-    ) {
+    ) -> f64 {
         if scope.has_tool_messages
             || assessment.tier != CacheTier::L1Private
             || !config.enable_l2_global_sharing
         {
-            return;
+            return 0.0;
         }
         let q_trimmed = raw_query.trim();
         if q_trimmed.chars().count() < 6 {
-            return;
+            return 0.0;
         }
         let Some(ctx) = scope.multi_turn_context.as_deref() else {
-            return;
+            return 0.0;
         };
         let last_turn = ctx
             .rsplit(" | ")
@@ -2069,7 +2298,7 @@ impl SharedKvGateway {
             .trim_start_matches("assistant:")
             .trim();
         if last_turn.is_empty() {
-            return;
+            return 0.0;
         }
         let tail_ctx: String = last_turn
             .chars()
@@ -2079,16 +2308,22 @@ impl SharedKvGateway {
             .into_iter()
             .rev()
             .collect();
-        let (q_emb, _) = self.embed_hybrid_fail_open(q_trimmed, config).await;
-        let (c_emb, _) = self.embed_hybrid_fail_open(&tail_ctx, config).await;
-        let topic_cos = cosine_sim_f32(&q_emb.dense, &c_emb.dense);
-        if topic_cos < 0.45 {
-            assessment.tier = CacheTier::L2GlobalShared;
-            assessment.content_key_query = q_trimmed.to_string();
-            assessment.effective_namespace = shared_atomic_namespace(scope);
-            assessment.was_decontextualized = true;
-            assessment.taint_reason = None;
+        let batch_inputs = vec![q_trimmed.to_string(), tail_ctx];
+        let (embs, _, emb_ms) = self
+            .embed_hybrid_batch_fail_open(&batch_inputs, config)
+            .await;
+        if embs.len() == 2 {
+            let topic_cos = cosine_sim_f32(&embs[0].dense, &embs[1].dense);
+            if topic_cos < 0.45 {
+                assessment.tier = CacheTier::L2GlobalShared;
+                assessment.content_key_query = q_trimmed.to_string();
+                assessment.contextualized_query = None;
+                assessment.effective_namespace = shared_atomic_namespace(scope);
+                assessment.was_decontextualized = true;
+                assessment.taint_reason = None;
+            }
         }
+        emb_ms
     }
 
     fn resolve_eval_delta_prompt(&self, delta_prompt: &str) -> Option<String> {
@@ -2209,7 +2444,9 @@ impl SharedKvGateway {
                         guard.complete_err("all singleflight subscribers disconnected".to_string());
                         return;
                     }
-                    let ptok = estimate_tokens(&upstream_prompt).max(6);
+                    let ptok =
+                        estimate_chat_context_tokens(&upstream_prompt, upstream_context.as_ref())
+                            .max(6);
                     let otok = estimate_tokens(&entry.answer).max(4);
                     Ok(UpstreamCallResult {
                         answer: entry.answer,
@@ -2218,6 +2455,8 @@ impl SharedKvGateway {
                         finish_reason: entry.finish_reason,
                         tool_calls: entry.tool_calls,
                         upstream_cached_tokens: 0,
+                        upstream_ttft_ms: step_ms as f64,
+                        upstream_total_ms: delay as f64,
                     })
                 } else {
                     gw.call_upstream_oracle(
@@ -2321,6 +2560,15 @@ impl SharedKvGateway {
                                 &config,
                             );
                         }
+                        if (atomic_ok || traj_ok) && !has_tools {
+                            if let Some(atom_ctx) = wb.atomize_dag {
+                                gw.spawn_background_atomize(
+                                    atom_ctx,
+                                    res.answer.clone(),
+                                    config.clone(),
+                                );
+                            }
+                        }
                         gw.roi_gate
                             .observe_output_tokens(&wb.assessment.effective_namespace, out_est);
                         (atomic_ok || traj_ok, mv)
@@ -2336,6 +2584,8 @@ impl SharedKvGateway {
                         tool_calls: res.tool_calls,
                         writeback_admitted: wb_admitted,
                         upstream_cached_tokens: res.upstream_cached_tokens,
+                        upstream_ttft_ms: res.upstream_ttft_ms,
+                        upstream_total_ms: res.upstream_total_ms,
                     });
                 }
                 Err(err) => {
@@ -2343,6 +2593,264 @@ impl SharedKvGateway {
                 }
             }
         });
+    }
+
+    /// Spawn a background task to atomize a full compound Oracle response into reusable L1/L2
+    /// sub-clauses while strictly skipping volatile/PII nodes.
+    fn spawn_background_atomize(
+        self: &Arc<Self>,
+        atom_ctx: DetachedAtomizeContext,
+        answer: String,
+        config: EdkvmConfig,
+    ) {
+        let atoms = atomize_full_response(&atom_ctx.dag, &answer);
+        if atoms.is_empty() {
+            return;
+        }
+        let gw = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut safe_atoms = Vec::new();
+            for (idx, (aq, aa)) in atoms.into_iter().enumerate() {
+                if atom_ctx.node_volatile.get(idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                safe_atoms.push((aq, aa));
+            }
+            if safe_atoms.is_empty() {
+                return;
+            }
+            let queries: Vec<String> = safe_atoms.iter().map(|(q, _)| q.clone()).collect();
+            let (hybrids, _, _) = gw.embed_hybrid_batch_fail_open(&queries, &config).await;
+            for ((aq, aa), ahybrid) in safe_atoms.into_iter().zip(hybrids) {
+                if let Some(ps) = gw.probes.score_query(&ahybrid.dense) {
+                    if (config.enable_pii_guard && ps.is_pii)
+                        || (config.bypass_volatile_intents && ps.is_volatile)
+                    {
+                        continue;
+                    }
+                }
+                let afp = extract_symbolic_fingerprint_with_sparse(&aq, ahybrid.sparse_tokens);
+                let ap_tok = estimate_tokens(&aq).max(6);
+                let aa_tok = estimate_tokens(&aa).max(4);
+                let share_atom = SharedKvGateway::can_probe_shared_atomic(
+                    &atom_ctx.assessment,
+                    false,
+                    &aq,
+                    &config,
+                );
+                let (primary_ok, shared_ok) = gw
+                    .store_atomic_with_shared_mirror(
+                        &atom_ctx.assessment,
+                        share_atom.then_some(atom_ctx.atomic_ns.as_str()),
+                        false,
+                        &aq,
+                        &aa,
+                        Some("stop"),
+                        false,
+                        None,
+                        atom_ctx.expects_json,
+                        ahybrid.dense,
+                        ahybrid.sparse,
+                        &afp,
+                        &atom_ctx.model_version,
+                        ap_tok,
+                        aa_tok,
+                        &config,
+                    )
+                    .await;
+                if primary_ok || shared_ok {
+                    gw.counters
+                        .dag_atomized_entries
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    /// Spawn a dedicated live SSE upstream stream without singleflight coalescing (used for
+    /// Bypass, LatentProbe bypass, budget fail-open, non-singleflight misses, and prefix-safe
+    /// tool partial-hit streaming so `stream: true` NEVER degrades into blocking fake-streaming).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_direct_live_stream(
+        self: &Arc<Self>,
+        upstream_prompt: String,
+        upstream_context: Option<UpstreamChatContext>,
+        config: EdkvmConfig,
+        reference_qa: Arc<BTreeMap<String, String>>,
+        writeback_ctx: Option<DetachedWritebackContext>,
+        prefill_chunks: Vec<String>,
+        route: RouteTier,
+        cache_tier: CacheTier,
+        namespace: String,
+        guard_reason: BypassReason,
+        decision_stage: &'static str,
+        writeback_skipped: bool,
+        was_partial_hit: bool,
+        was_decontextualized: bool,
+        fail_open_triggered: bool,
+        reranker_triggered: bool,
+        reranker_score: Option<f64>,
+        dag_node_count: usize,
+        dag_cached_nodes: usize,
+        dag_miss_nodes: usize,
+        dag_decision: Option<&'static str>,
+        risk_score: f64,
+        lambda_t: f64,
+        prompt_tokens_est: usize,
+        middleware_overhead_ms: f64,
+        embed_ms: f64,
+        rerank_ms: f64,
+        include_usage: bool,
+    ) -> SharedStreamSubscription {
+        let (tx, rx) = tokio::sync::broadcast::channel::<SingleflightEvent>(128);
+        let gw = Arc::clone(self);
+        let fallback_model = upstream_context
+            .as_ref()
+            .and_then(|c| c.model.clone())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| config.openai_model.clone());
+        tokio::spawn(async move {
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let tx_relay = tx.clone();
+            let oracle_fut = gw.call_upstream_oracle_stream(
+                &upstream_prompt,
+                upstream_context.as_ref(),
+                &config,
+                &reference_qa,
+                chunk_tx,
+            );
+            let relay_fut = async move {
+                while let Some(piece) = chunk_rx.recv().await {
+                    if tx_relay.receiver_count() == 0 {
+                        return false;
+                    }
+                    let _ = tx_relay.send(SingleflightEvent::Chunk(piece));
+                }
+                true
+            };
+            let (res, _) = tokio::join!(oracle_fut, relay_fut);
+            match res {
+                Ok(up) => {
+                    let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
+                    let has_tools = up.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
+                    let mut wb_admitted = false;
+                    let mut sf_model = fallback_model;
+                    if let Some(wb) = writeback_ctx {
+                        sf_model = wb.model_version.clone();
+                        let atomic_ok = if wb.write_atomic {
+                            let (ok, _) = gw
+                                .store_atomic_with_shared_mirror(
+                                    &wb.assessment,
+                                    wb.shared_atomic_ns.as_deref(),
+                                    true,
+                                    &wb.effective_query,
+                                    &up.answer,
+                                    up.finish_reason.as_deref(),
+                                    has_tools,
+                                    up.tool_calls.as_deref(),
+                                    wb.expects_json,
+                                    wb.embedding,
+                                    wb.sparse_weights,
+                                    &wb.fp,
+                                    &sf_model,
+                                    up.prompt_tokens,
+                                    out_est,
+                                    &config,
+                                )
+                                .await;
+                            ok
+                        } else {
+                            false
+                        };
+                        let traj_ok = if let Some((ref t_ns, ref t_key)) = wb.trajectory_target {
+                            gw.store_exact_trajectory(
+                                t_ns,
+                                t_key,
+                                wb.assessment.tier,
+                                wb.assessment.half_life,
+                                wb.assessment.half_life_secs,
+                                &wb.effective_query,
+                                &up.answer,
+                                up.finish_reason.as_deref(),
+                                has_tools,
+                                up.tool_calls.as_deref(),
+                                wb.expects_json,
+                                &sf_model,
+                                up.prompt_tokens,
+                                out_est,
+                                &config,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
+                        if let Some(ref nm) = wb.near_miss {
+                            gw.run_counterfactual_near_miss_audit(
+                                &wb.assessment.effective_namespace,
+                                nm,
+                                &up.answer,
+                                &config,
+                            );
+                        }
+                        if (atomic_ok || traj_ok) && !has_tools {
+                            if let Some(atom_ctx) = wb.atomize_dag {
+                                gw.spawn_background_atomize(
+                                    atom_ctx,
+                                    up.answer.clone(),
+                                    config.clone(),
+                                );
+                            }
+                        }
+                        gw.roi_gate
+                            .observe_output_tokens(&wb.assessment.effective_namespace, out_est);
+                        wb_admitted = atomic_ok || traj_ok;
+                    }
+                    let _ = tx.send(SingleflightEvent::Complete(SingleflightPayload {
+                        answer: up.answer,
+                        prompt_tokens: up.prompt_tokens,
+                        output_tokens: up.output_tokens,
+                        model: sf_model,
+                        finish_reason: up.finish_reason,
+                        tool_calls: up.tool_calls,
+                        writeback_admitted: wb_admitted,
+                        upstream_cached_tokens: up.upstream_cached_tokens,
+                        upstream_ttft_ms: up.upstream_ttft_ms,
+                        upstream_total_ms: up.upstream_total_ms,
+                    }));
+                }
+                Err(err) => {
+                    let _ = tx.send(SingleflightEvent::Error(err.to_string()));
+                }
+            }
+        });
+        SharedStreamSubscription {
+            prefill_chunks,
+            rx,
+            route,
+            cache_tier,
+            namespace,
+            guard_reason,
+            decision_stage,
+            writeback_skipped,
+            was_partial_hit,
+            was_coalesced: false,
+            was_decontextualized,
+            fail_open_triggered,
+            reranker_triggered,
+            reranker_score,
+            dag_node_count,
+            dag_cached_nodes,
+            dag_miss_nodes,
+            dag_decision,
+            risk_score,
+            lambda_t,
+            prompt_tokens_est,
+            middleware_overhead_ms,
+            embed_ms,
+            rerank_ms,
+            include_usage,
+            singleflight: Arc::clone(&self.singleflight),
+        }
     }
 
     /// Execute an atomic miss through Detached Semantic Singleflight so concurrent paraphrased
@@ -2472,6 +2980,8 @@ impl SharedKvGateway {
                         finish_reason: payload.finish_reason,
                         tool_calls: payload.tool_calls,
                         upstream_cached_tokens: payload.upstream_cached_tokens,
+                        upstream_ttft_ms: payload.upstream_ttft_ms,
+                        upstream_total_ms: payload.upstream_total_ms,
                     },
                     false,
                     payload.writeback_admitted,
@@ -2489,6 +2999,8 @@ impl SharedKvGateway {
                             finish_reason: payload.finish_reason,
                             tool_calls: payload.tool_calls,
                             upstream_cached_tokens: 0,
+                            upstream_ttft_ms: 0.0,
+                            upstream_total_ms: 0.0,
                         },
                         true,
                         payload.writeback_admitted,
@@ -2550,6 +3062,57 @@ impl SharedKvGateway {
             Self::can_probe_shared_atomic(assessment, has_predecessors, query, config)
                 && atomic_ns != *primary_ns;
 
+        // Fast-path Stage-0 concurrent exact probe across L1 + L2 before any vector or CE work.
+        if allow_shared && self.storage_breaker.allow_call() {
+            let key = canonical_cache_key(query);
+            let (p_exact, s_exact) = tokio::join!(
+                self.storage.get_exact(primary_ns, &key),
+                self.storage.get_exact(&atomic_ns, &key)
+            );
+            if let Some(exact) = p_exact {
+                self.storage_breaker.record_success();
+                let exact_q = exact.normalized_query.clone();
+                return (
+                    AtomicLookupOutcome {
+                        hit: Some((exact, 1.0, 0.0)),
+                        hit_path: HitRoutePath::FastNoCe,
+                        decision_stage: "HIT_EXACT",
+                        reranker_triggered: false,
+                        reranker_score: None,
+                        rerank_ms: 0.0,
+                        roi_gate_bypassed: false,
+                        best_fused_risk: 0.0,
+                        active_lambda: config.crc_fast_risk_threshold,
+                        top1_sim: 1.0,
+                        top1_candidate_query: Some(exact_q),
+                        near_miss: None,
+                    },
+                    primary_ns.clone(),
+                );
+            }
+            if let Some(exact) = s_exact {
+                self.storage_breaker.record_success();
+                let exact_q = exact.normalized_query.clone();
+                return (
+                    AtomicLookupOutcome {
+                        hit: Some((exact, 1.0, 0.0)),
+                        hit_path: HitRoutePath::FastNoCe,
+                        decision_stage: "HIT_EXACT",
+                        reranker_triggered: false,
+                        reranker_score: None,
+                        rerank_ms: 0.0,
+                        roi_gate_bypassed: false,
+                        best_fused_risk: 0.0,
+                        active_lambda: config.crc_fast_risk_threshold,
+                        top1_sim: 1.0,
+                        top1_candidate_query: Some(exact_q),
+                        near_miss: None,
+                    },
+                    atomic_ns,
+                );
+            }
+        }
+
         let mut scored_ce_queries = std::collections::HashSet::new();
         let primary_out = self
             .lookup_atomic_with_options(
@@ -2587,6 +3150,8 @@ impl SharedKvGateway {
             )
             .await;
 
+        let total_rerank_ms = primary_out.rerank_ms + shared_out.rerank_ms;
+        shared_out.rerank_ms = total_rerank_ms;
         if primary_out.reranker_triggered {
             shared_out.reranker_triggered = true;
             if shared_out.reranker_score.is_none() {
@@ -2600,7 +3165,9 @@ impl SharedKvGateway {
         {
             (shared_out, atomic_ns)
         } else {
-            (primary_out, primary_ns.clone())
+            let mut p_out = primary_out;
+            p_out.rerank_ms = total_rerank_ms;
+            (p_out, primary_ns.clone())
         }
     }
 
@@ -2617,13 +3184,25 @@ impl SharedKvGateway {
         config: &EdkvmConfig,
     ) -> DagPreviewDiagnostics {
         let assessment = assess_epistemic_scope(query, scope, config);
-        let effective_query = assessment.content_key_query.as_str();
-        let dag = CausalDagDecomposer::decompose(effective_query);
+        // P0-1: DAG decomposition ALWAYS runs strictly on `raw_user_query` (never `[ctx]`).
+        let dag = CausalDagDecomposer::decompose(&assessment.raw_user_query);
         let atomic_ns = shared_atomic_namespace(scope);
         let waves = dag.topological_wavefronts();
         let mut hit_mask = vec![false; dag.nodes.len()];
         let mut cached_answers: BTreeMap<usize, String> = BTreeMap::new();
         let mut diagnostics: Vec<Option<DagNodeDiagnostic>> = vec![None; dag.nodes.len()];
+
+        // P0-3: Batch-embed all initial node queries in ONE roundtrip.
+        let initial_queries: Vec<String> = dag
+            .nodes
+            .iter()
+            .map(|n| n.normalized_query.clone())
+            .collect();
+        let (initial_hybrids, _, _) = self
+            .embed_hybrid_batch_fail_open(&initial_queries, config)
+            .await;
+        let mut precomputed: BTreeMap<String, HybridEmbeddingResult> =
+            initial_queries.into_iter().zip(initial_hybrids).collect();
 
         for wave in waves {
             for node_id in wave {
@@ -2651,7 +3230,11 @@ impl SharedKvGateway {
                     }
                 }
 
-                let (hybrid, _) = self.embed_hybrid_fail_open(&resolved_q, config).await;
+                let hybrid = if let Some(h) = precomputed.remove(&resolved_q) {
+                    h
+                } else {
+                    self.embed_hybrid_fail_open(&resolved_q, config).await.0
+                };
                 let fp = extract_symbolic_fingerprint_with_sparse(
                     &resolved_q,
                     hybrid.sparse_tokens.clone(),
@@ -2759,6 +3342,249 @@ impl SharedKvGateway {
         }
     }
 
+    /// Batched, wavefront-parallel, per-node volatile-safe DAG probe shared by streaming and non-streaming paths.
+    #[allow(clippy::too_many_arguments)]
+    async fn probe_compound_dag(
+        &self,
+        mut dag: CausalQueryDag,
+        assessment: &EpistemicAssessment,
+        scope: &RequestScope,
+        config: &EdkvmConfig,
+        initial_ce_triggered: bool,
+        initial_roi_bypassed: bool,
+    ) -> (
+        CausalQueryDag,
+        VoIDecision,
+        Vec<bool>,
+        bool,
+        bool,
+        BTreeMap<usize, String>,
+        usize,
+        BTreeMap<usize, Vec<f32>>,
+        BTreeMap<usize, BTreeMap<String, f32>>,
+        BTreeMap<usize, SymbolicFingerprint>,
+        f64,
+        bool,
+        bool,
+        f64,
+        f64,
+    ) {
+        let mut total_embed_ms = 0.0_f64;
+        let mut total_rerank_ms = 0.0_f64;
+
+        // Collect all node queries (+ optional geometric coref concats) for ONE batched HTTP call (P0-3).
+        let needs_geo_coref = dag
+            .nodes
+            .iter()
+            .skip(1)
+            .any(|n| !n.has_coref_premise && n.normalized_query.chars().count() <= 30);
+        let mut batch_texts: Vec<String> = dag
+            .nodes
+            .iter()
+            .map(|n| n.normalized_query.clone())
+            .collect();
+        let mut concat_indices: Vec<Option<usize>> = vec![None; dag.nodes.len()];
+        if needs_geo_coref {
+            for (idx, n) in dag.nodes.iter().enumerate() {
+                if idx > 0 && !n.has_coref_premise && n.normalized_query.chars().count() <= 30 {
+                    concat_indices[idx] = Some(batch_texts.len());
+                    batch_texts.push(format!(
+                        "{} {}",
+                        dag.nodes[idx - 1].normalized_query,
+                        n.normalized_query
+                    ));
+                }
+            }
+        }
+        let (batch_hybrids, _, b_ms) = self
+            .embed_hybrid_batch_fail_open(&batch_texts, config)
+            .await;
+        total_embed_ms += b_ms;
+
+        if needs_geo_coref && batch_hybrids.len() >= dag.nodes.len() {
+            let geo_embs: Vec<Vec<f32>> = batch_hybrids
+                .iter()
+                .take(dag.nodes.len())
+                .map(|h| h.dense.clone())
+                .collect();
+            let geo_sparse: Vec<_> = batch_hybrids
+                .iter()
+                .take(dag.nodes.len())
+                .map(|h| h.sparse_tokens.clone())
+                .collect();
+            let geo_ctx_embs: Vec<Option<Vec<f32>>> = concat_indices
+                .iter()
+                .map(|opt_i| opt_i.and_then(|i| batch_hybrids.get(i).map(|h| h.dense.clone())))
+                .collect();
+            dag.refine_edges_geometrically(&geo_embs, &geo_ctx_embs, &geo_sparse);
+        }
+
+        let mut precomputed: BTreeMap<String, HybridEmbeddingResult> = BTreeMap::new();
+        for (q, h) in batch_texts.into_iter().zip(batch_hybrids) {
+            precomputed.entry(q).or_insert(h);
+        }
+
+        let waves = dag.topological_wavefronts();
+        let mut hit_mask = vec![false; dag.nodes.len()];
+        let mut node_volatile = vec![false; dag.nodes.len()];
+        let mut any_node_volatile = false;
+        let mut any_node_pii = false;
+        let mut cached_answers: BTreeMap<usize, String> = BTreeMap::new();
+        let mut cached_output_tokens = 0_usize;
+        let mut node_embs: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut node_sparses: BTreeMap<usize, BTreeMap<String, f32>> = BTreeMap::new();
+        let mut node_fps: BTreeMap<usize, SymbolicFingerprint> = BTreeMap::new();
+        let mut min_hit_score = 1.0_f64;
+        let mut any_ce_triggered = initial_ce_triggered;
+        let mut any_roi_bypassed = initial_roi_bypassed;
+
+        for wave in waves {
+            // Resolve text for all nodes in this wavefront and batch-embed any newly rewritten clauses.
+            let mut wave_items: Vec<(usize, String, Vec<usize>, usize)> =
+                Vec::with_capacity(wave.len());
+            let mut missing_texts: Vec<String> = Vec::new();
+            for node_id in wave {
+                let node = &dag.nodes[node_id];
+                let preds = dag.premise_predecessors(node_id);
+                let mut resolved_q = node.normalized_query.clone();
+                for &pred in &preds {
+                    if let Some(pred_ans) = cached_answers.get(&pred) {
+                        let marker = format!("#{}", pred + 1);
+                        if resolved_q.contains(&marker) {
+                            resolved_q = resolved_q.replace(&marker, pred_ans.trim());
+                        }
+                    }
+                }
+                if !precomputed.contains_key(&resolved_q) {
+                    missing_texts.push(resolved_q.clone());
+                }
+                wave_items.push((
+                    node_id,
+                    resolved_q,
+                    preds,
+                    node.estimated_prompt_tokens.max(6),
+                ));
+            }
+            if !missing_texts.is_empty() {
+                let (extra_hybrids, _, e_ms) = self
+                    .embed_hybrid_batch_fail_open(&missing_texts, config)
+                    .await;
+                total_embed_ms += e_ms;
+                for (q, h) in missing_texts.into_iter().zip(extra_hybrids) {
+                    precomputed.entry(q).or_insert(h);
+                }
+            }
+
+            // Prepare per-node latent probe check & concurrent L1/L2 lookup futures within this wavefront.
+            let mut probe_futs = Vec::new();
+            for (node_id, resolved_q, preds, est_tok) in wave_items {
+                let hybrid =
+                    precomputed
+                        .remove(&resolved_q)
+                        .unwrap_or_else(|| HybridEmbeddingResult {
+                            dense: vec![0.0_f32; self.embedder.dim().max(1)],
+                            sparse: BTreeMap::new(),
+                            sparse_tokens: Vec::new(),
+                            embed_model_id: "fallback".to_string(),
+                            used_remote: false,
+                            used_remote_sparse: false,
+                        });
+                let mut is_node_vol = false;
+                let mut is_node_pii = false;
+                if let Some(ps) = self.probes.score_query(&hybrid.dense) {
+                    if config.enable_pii_guard && ps.is_pii {
+                        is_node_pii = true;
+                        any_node_pii = true;
+                    }
+                    if config.bypass_volatile_intents && ps.is_volatile {
+                        is_node_vol = true;
+                        any_node_volatile = true;
+                    }
+                }
+                let fp = extract_symbolic_fingerprint_with_sparse(
+                    &resolved_q,
+                    hybrid.sparse_tokens.clone(),
+                );
+                if is_node_vol || is_node_pii {
+                    node_volatile[node_id] = true;
+                    node_embs.insert(node_id, hybrid.dense);
+                    node_sparses.insert(node_id, hybrid.sparse);
+                    node_fps.insert(node_id, fp);
+                    continue;
+                }
+                probe_futs.push(async move {
+                    let (sub_probe, probe_ns) = self
+                        .lookup_atomic_with_shared_fallback(
+                            assessment,
+                            scope,
+                            &resolved_q,
+                            &hybrid.dense,
+                            &hybrid.sparse,
+                            &fp,
+                            est_tok,
+                            !preds.is_empty(),
+                            config,
+                            true,
+                            false,
+                        )
+                        .await;
+                    (node_id, resolved_q, hybrid, fp, sub_probe, probe_ns)
+                });
+            }
+
+            let wave_results = futures::future::join_all(probe_futs).await;
+            for (node_id, resolved_q, hybrid, fp, sub_probe, probe_ns) in wave_results {
+                any_ce_triggered |= sub_probe.reranker_triggered;
+                any_roi_bypassed |= sub_probe.roi_gate_bypassed;
+                total_rerank_ms += sub_probe.rerank_ms;
+                let hit_flag = sub_probe.hit.is_some();
+                tracing::info!(
+                    target: "edkvm::dag_diag",
+                    node_id = node_id,
+                    raw_clause = %dag.nodes[node_id].raw_text,
+                    cleaned_atom_query = %resolved_q,
+                    namespace = %probe_ns,
+                    top1_sim = round_n(sub_probe.top1_sim, 4),
+                    top1_cand = ?sub_probe.top1_candidate_query,
+                    risk_score = round_n(sub_probe.best_fused_risk, 4),
+                    active_lambda = round_n(sub_probe.active_lambda, 4),
+                    hit_status = if hit_flag { sub_probe.decision_stage } else { "MISS" },
+                    reject_reason = if hit_flag { "NONE" } else { sub_probe.decision_stage },
+                    "DAG node probe"
+                );
+                if let Some((rec, score, _)) = sub_probe.hit {
+                    hit_mask[node_id] = true;
+                    min_hit_score = min_hit_score.min(score);
+                    cached_output_tokens +=
+                        rec.output_tokens.max(estimate_tokens(&rec.answer).max(4));
+                    cached_answers.insert(node_id, rec.answer);
+                }
+                node_embs.insert(node_id, hybrid.dense);
+                node_sparses.insert(node_id, hybrid.sparse);
+                node_fps.insert(node_id, fp);
+            }
+        }
+
+        let decision = VoIDeltaRouter::evaluate(&dag, &hit_mask, VoIConfig::default());
+        (
+            dag,
+            decision,
+            node_volatile,
+            any_node_volatile,
+            any_node_pii,
+            cached_answers,
+            cached_output_tokens,
+            node_embs,
+            node_sparses,
+            node_fps,
+            min_hit_score,
+            any_ce_triggered,
+            any_roi_bypassed,
+            total_embed_ms,
+            total_rerank_ms,
+        )
+    }
+
     /// Main production request pipeline for `POST /v1/chat/completions`.
     ///
     /// Guarantees strict **Fail-Open**: any internal embedding/reranker/storage error gracefully
@@ -2775,7 +3601,8 @@ impl SharedKvGateway {
         self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
 
         let mut assessment = assess_epistemic_scope(raw_query, scope, config);
-        let prompt_tokens_est = estimate_tokens(raw_query).max(6);
+        let prompt_tokens_est = estimate_chat_context_tokens(raw_query, upstream_context).max(6);
+        let mut total_embed_ms = 0.0_f64;
 
         // 1. Hard Bypass path (PII/credentials, Agent tool loops when disabled, high temperature, n>1, multimodal, volatile).
         if assessment.tier == CacheTier::Bypass {
@@ -2796,12 +3623,18 @@ impl SharedKvGateway {
                 .bypass_reason_counts
                 .entry(guard_reason)
                 .or_insert(0) += 1;
+            let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
             let up = self
                 .call_upstream_oracle(raw_query, upstream_context, config, reference_qa)
                 .await?;
             let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+            let reported_prompt = if up.prompt_tokens > 0 {
+                up.prompt_tokens.max(up.upstream_cached_tokens)
+            } else {
+                prompt_tokens_est.max(up.upstream_cached_tokens)
+            };
             self.record_token_totals(
-                prompt_tokens_est,
+                reported_prompt,
                 up.output_tokens,
                 up.prompt_tokens,
                 up.output_tokens,
@@ -2823,7 +3656,7 @@ impl SharedKvGateway {
                 similarity_score: 0.0,
                 risk_score: 1.0,
                 lambda_t: config.crc_risk_threshold,
-                prompt_tokens_est,
+                prompt_tokens_est: reported_prompt,
                 output_tokens_est: up.output_tokens,
                 upstream_prompt_tokens: up.prompt_tokens,
                 upstream_output_tokens: up.output_tokens,
@@ -2832,6 +3665,11 @@ impl SharedKvGateway {
                 tokens_saved_est: 0,
                 output_tokens_saved_est: 0,
                 latency_ms,
+                middleware_overhead_ms: mw_ms,
+                embed_ms: 0.0,
+                rerank_ms: 0.0,
+                upstream_ttft_ms: up.upstream_ttft_ms,
+                upstream_total_ms: up.upstream_total_ms,
                 tool_calls: up.tool_calls,
                 finish_reason: up.finish_reason,
                 fail_open_triggered: false,
@@ -2864,6 +3702,7 @@ impl SharedKvGateway {
                 {
                     return Ok(hit);
                 }
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
                 let up = self
                     .call_upstream_oracle(raw_query, upstream_context, config, reference_qa)
                     .await?;
@@ -2889,10 +3728,15 @@ impl SharedKvGateway {
                         config,
                     )
                     .await;
+                let reported_prompt = if up.prompt_tokens > 0 {
+                    up.prompt_tokens.max(up.upstream_cached_tokens)
+                } else {
+                    prompt_tokens_est.max(up.upstream_cached_tokens)
+                };
                 self.roi_gate
                     .observe_output_tokens(&assessment.effective_namespace, out_est);
                 self.record_token_totals(
-                    prompt_tokens_est,
+                    reported_prompt,
                     out_est,
                     up.prompt_tokens,
                     up.output_tokens,
@@ -2915,7 +3759,7 @@ impl SharedKvGateway {
                     similarity_score: 0.0,
                     risk_score: 0.0,
                     lambda_t: config.crc_risk_threshold,
-                    prompt_tokens_est,
+                    prompt_tokens_est: reported_prompt,
                     output_tokens_est: out_est,
                     upstream_prompt_tokens: up.prompt_tokens,
                     upstream_output_tokens: up.output_tokens,
@@ -2924,6 +3768,11 @@ impl SharedKvGateway {
                     tokens_saved_est: 0,
                     output_tokens_saved_est: 0,
                     latency_ms,
+                    middleware_overhead_ms: mw_ms,
+                    embed_ms: 0.0,
+                    rerank_ms: 0.0,
+                    upstream_ttft_ms: up.upstream_ttft_ms,
+                    upstream_total_ms: up.upstream_total_ms,
                     tool_calls: up.tool_calls,
                     finish_reason: up.finish_reason,
                     fail_open_triggered: false,
@@ -2958,7 +3807,8 @@ impl SharedKvGateway {
                     return Ok(hit);
                 }
             }
-            self.maybe_promote_topic_switch_assessment(raw_query, scope, config, &mut assessment)
+            total_embed_ms += self
+                .maybe_promote_topic_switch_assessment(raw_query, scope, config, &mut assessment)
                 .await;
         }
         if assessment.was_decontextualized && assessment.tier == CacheTier::L2GlobalShared {
@@ -2968,24 +3818,50 @@ impl SharedKvGateway {
         }
 
         let effective_query = assessment.content_key_query.as_str();
+        let raw_user_query = assessment.raw_user_query.as_str();
 
-        // 2. Full-Query Fast Probe (L1 or L2) + Phase 6 Post-Embedding Latent Probes (`w_pii`, `w_volatile`).
-        let (full_hybrid, emb_fail_open) =
-            self.embed_hybrid_fail_open(effective_query, config).await;
+        // 2. Full-Query Embedding + Phase 6 Post-Embedding Latent Probes STRICTLY on `raw_user_query` (P0-1).
+        let (full_hybrid, raw_emb_dense, emb_fail_open, q_emb_ms) =
+            if effective_query == raw_user_query {
+                let (h, fo, ms) = self.embed_hybrid_timed(effective_query, config).await;
+                let rd = h.dense.clone();
+                (h, rd, fo, ms)
+            } else {
+                let pair = vec![effective_query.to_string(), raw_user_query.to_string()];
+                let (mut hs, fo, ms) = self.embed_hybrid_batch_fail_open(&pair, config).await;
+                let raw_h = hs.pop().unwrap_or_else(|| HybridEmbeddingResult {
+                    dense: vec![0.0_f32; self.embedder.dim().max(1)],
+                    sparse: BTreeMap::new(),
+                    sparse_tokens: Vec::new(),
+                    embed_model_id: "fallback".to_string(),
+                    used_remote: false,
+                    used_remote_sparse: false,
+                });
+                let eff_h = hs.pop().unwrap_or_else(|| raw_h.clone());
+                (eff_h, raw_h.dense, fo, ms)
+            };
+        total_embed_ms += q_emb_ms;
         if emb_fail_open {
             self.counters
                 .fail_open_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(probe_scores) = self.probes.score_query(&full_hybrid.dense) {
-            let probe_bypass = if config.enable_pii_guard && probe_scores.is_pii {
-                Some(BypassReason::PiiCredential)
-            } else if config.bypass_volatile_intents && probe_scores.is_volatile {
-                Some(BypassReason::VolatileIntent)
-            } else {
-                None
-            };
-            if let Some(guard_reason) = probe_bypass {
+
+        let mut raw_probe_volatile = false;
+        if let Some(probe_scores) = self.probes.score_query(&raw_emb_dense) {
+            let is_pii = config.enable_pii_guard && probe_scores.is_pii;
+            let is_vol = config.bypass_volatile_intents && probe_scores.is_volatile;
+            let compound_dag_candidate = !is_pii
+                && is_vol
+                && config.enable_dag_partial_hit
+                && !scope.expects_json
+                && CausalDagDecomposer::decompose(raw_user_query).is_compound;
+            if is_pii || (is_vol && !compound_dag_candidate) {
+                let guard_reason = if is_pii {
+                    BypassReason::PiiCredential
+                } else {
+                    BypassReason::VolatileIntent
+                };
                 self.counters
                     .bypass_requests
                     .fetch_add(1, Ordering::Relaxed);
@@ -2994,12 +3870,18 @@ impl SharedKvGateway {
                     .bypass_reason_counts
                     .entry(guard_reason)
                     .or_insert(0) += 1;
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
                 let up = self
                     .call_upstream_oracle(raw_query, upstream_context, config, reference_qa)
                     .await?;
                 let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                let reported_prompt = if up.prompt_tokens > 0 {
+                    up.prompt_tokens.max(up.upstream_cached_tokens)
+                } else {
+                    prompt_tokens_est.max(up.upstream_cached_tokens)
+                };
                 self.record_token_totals(
-                    prompt_tokens_est,
+                    reported_prompt,
                     up.output_tokens,
                     up.prompt_tokens,
                     up.output_tokens,
@@ -3021,7 +3903,7 @@ impl SharedKvGateway {
                     similarity_score: 0.0,
                     risk_score: 1.0,
                     lambda_t: config.crc_risk_threshold,
-                    prompt_tokens_est,
+                    prompt_tokens_est: reported_prompt,
                     output_tokens_est: up.output_tokens,
                     upstream_prompt_tokens: up.prompt_tokens,
                     upstream_output_tokens: up.output_tokens,
@@ -3030,6 +3912,11 @@ impl SharedKvGateway {
                     tokens_saved_est: 0,
                     output_tokens_saved_est: 0,
                     latency_ms,
+                    middleware_overhead_ms: mw_ms,
+                    embed_ms: round_n(total_embed_ms, 2),
+                    rerank_ms: 0.0,
+                    upstream_ttft_ms: up.upstream_ttft_ms,
+                    upstream_total_ms: up.upstream_total_ms,
                     tool_calls: up.tool_calls,
                     finish_reason: up.finish_reason,
                     fail_open_triggered: emb_fail_open,
@@ -3040,13 +3927,31 @@ impl SharedKvGateway {
                     dag_decision: None,
                 });
             }
+            raw_probe_volatile = is_vol;
         }
+
         let full_fp = extract_symbolic_fingerprint_with_sparse(
             effective_query,
             full_hybrid.sparse_tokens.clone(),
         );
-        let (full_probe, _) = self
-            .lookup_atomic_with_shared_fallback(
+        // Never serve full-query cache hit if the query was flagged volatile (must run per-node DAG!).
+        let full_probe = if raw_probe_volatile {
+            AtomicLookupOutcome {
+                hit: None,
+                hit_path: HitRoutePath::FastNoCe,
+                decision_stage: "BYPASS_LATENT_PROBE",
+                reranker_triggered: false,
+                reranker_score: None,
+                rerank_ms: 0.0,
+                roi_gate_bypassed: false,
+                best_fused_risk: 1.0,
+                active_lambda: config.crc_risk_threshold,
+                top1_sim: 0.0,
+                top1_candidate_query: None,
+                near_miss: None,
+            }
+        } else {
+            self.lookup_atomic_with_shared_fallback(
                 &assessment,
                 scope,
                 effective_query,
@@ -3059,7 +3964,9 @@ impl SharedKvGateway {
                 true,
                 false,
             )
-            .await;
+            .await
+            .0
+        };
 
         self.handle_chat_query_prepared(
             t0,
@@ -3074,6 +3981,8 @@ impl SharedKvGateway {
             emb_fail_open,
             full_fp,
             full_probe,
+            total_embed_ms,
+            raw_probe_volatile,
         )
         .await
     }
@@ -3093,12 +4002,16 @@ impl SharedKvGateway {
         emb_fail_open: bool,
         full_fp: SymbolicFingerprint,
         full_probe: AtomicLookupOutcome,
+        mut total_embed_ms: f64,
+        raw_probe_volatile: bool,
     ) -> EdkvmResult<SharedGatewayOutcome> {
         let effective_query = assessment.content_key_query.as_str();
+        let raw_user_query = assessment.raw_user_query.as_str();
         let atomic_ns = shared_atomic_namespace(scope);
         let active_model = resolve_active_model(scope, upstream_context, config);
         let full_emb = full_hybrid.dense;
         let full_sparse = full_hybrid.sparse;
+        let mut total_rerank_ms = full_probe.rerank_ms;
 
         if let Some((hit_rec, raw_cos, fused_risk)) = full_probe.hit {
             match assessment.tier {
@@ -3164,6 +4077,11 @@ impl SharedKvGateway {
                 tokens_saved_est: prompt_tokens_est + out_est,
                 output_tokens_saved_est: out_est,
                 latency_ms,
+                middleware_overhead_ms: latency_ms,
+                embed_ms: round_n(total_embed_ms, 2),
+                rerank_ms: round_n(total_rerank_ms, 2),
+                upstream_ttft_ms: 0.0,
+                upstream_total_ms: 0.0,
                 tool_calls: replayed_tool_calls,
                 finish_reason: replayed_finish,
                 fail_open_triggered: emb_fail_open,
@@ -3175,120 +4093,107 @@ impl SharedKvGateway {
             });
         }
 
-        // 3. Causal Semantic DAG Decomposition + Geometric Coref + Topological Wavefront Lookup.
+        // 3. Causal Semantic DAG Decomposition strictly on `raw_user_query` (P0-1) + Batched Wavefront Lookup (P0-3/P0-4).
         if config.enable_dag_partial_hit && !scope.expects_json {
-            let mut dag = CausalDagDecomposer::decompose(effective_query);
+            let dag = CausalDagDecomposer::decompose(raw_user_query);
             if dag.is_compound && dag.nodes.len() >= 2 {
-                // Phase 6 Zero-Lexicon Geometric Coref check on short/underspecified follow-up nodes.
-                let needs_geo_coref = dag
-                    .nodes
-                    .iter()
-                    .skip(1)
-                    .any(|n| !n.has_coref_premise && n.normalized_query.chars().count() <= 30);
-                if needs_geo_coref {
-                    let mut geo_embs = Vec::with_capacity(dag.nodes.len());
-                    let mut geo_ctx_embs: Vec<Option<Vec<f32>>> =
-                        Vec::with_capacity(dag.nodes.len());
-                    let mut geo_sparse = Vec::with_capacity(dag.nodes.len());
-                    for (idx, n) in dag.nodes.iter().enumerate() {
-                        let (h, _) = self
-                            .embed_hybrid_fail_open(&n.normalized_query, config)
-                            .await;
-                        geo_embs.push(h.dense);
-                        geo_sparse.push(h.sparse_tokens);
-                        if idx > 0
-                            && !n.has_coref_premise
-                            && n.normalized_query.chars().count() <= 30
-                        {
-                            let concat = format!(
-                                "{} {}",
-                                dag.nodes[idx - 1].normalized_query,
-                                n.normalized_query
-                            );
-                            let (hc, _) = self.embed_hybrid_fail_open(&concat, config).await;
-                            geo_ctx_embs.push(Some(hc.dense));
-                        } else {
-                            geo_ctx_embs.push(None);
-                        }
-                    }
-                    dag.refine_edges_geometrically(&geo_embs, &geo_ctx_embs, &geo_sparse);
+                let (
+                    dag,
+                    decision,
+                    node_volatile,
+                    any_node_volatile,
+                    any_node_pii,
+                    cached_answers,
+                    cached_output_tokens,
+                    mut node_embs,
+                    mut node_sparses,
+                    mut node_fps,
+                    min_hit_score,
+                    any_ce_triggered,
+                    any_roi_bypassed,
+                    dag_emb_ms,
+                    dag_rerank_ms,
+                ) = self
+                    .probe_compound_dag(
+                        dag,
+                        &assessment,
+                        scope,
+                        config,
+                        full_probe.reranker_triggered,
+                        full_probe.roi_gate_bypassed,
+                    )
+                    .await;
+                total_embed_ms += dag_emb_ms;
+                total_rerank_ms += dag_rerank_ms;
+
+                if any_node_pii {
+                    self.counters
+                        .bypass_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    *self
+                        .counters
+                        .bypass_reason_counts
+                        .entry(BypassReason::PiiCredential)
+                        .or_insert(0) += 1;
+                    let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                    let up = self
+                        .call_upstream_oracle(raw_query, upstream_context, config, reference_qa)
+                        .await?;
+                    let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                    let reported_prompt = if up.prompt_tokens > 0 {
+                        up.prompt_tokens.max(up.upstream_cached_tokens)
+                    } else {
+                        prompt_tokens_est.max(up.upstream_cached_tokens)
+                    };
+                    self.record_token_totals(
+                        reported_prompt,
+                        up.output_tokens,
+                        up.prompt_tokens,
+                        up.output_tokens,
+                        t0,
+                    );
+                    return Ok(SharedGatewayOutcome {
+                        response_text: up.answer,
+                        route: RouteTier::FullOracle,
+                        cache_tier: CacheTier::Bypass,
+                        namespace: assessment.effective_namespace,
+                        guard_reason: BypassReason::PiiCredential,
+                        writeback_skipped: true,
+                        was_partial_hit: false,
+                        was_coalesced: false,
+                        was_decontextualized: assessment.was_decontextualized,
+                        dag_node_count: dag.nodes.len(),
+                        dag_cached_nodes: 0,
+                        dag_miss_nodes: dag.nodes.len(),
+                        similarity_score: 0.0,
+                        risk_score: 1.0,
+                        lambda_t: config.crc_risk_threshold,
+                        prompt_tokens_est: reported_prompt,
+                        output_tokens_est: up.output_tokens,
+                        upstream_prompt_tokens: up.prompt_tokens,
+                        upstream_output_tokens: up.output_tokens,
+                        upstream_cached_tokens: up.upstream_cached_tokens,
+                        path_b_anchor_tokens: 0,
+                        tokens_saved_est: 0,
+                        output_tokens_saved_est: 0,
+                        latency_ms,
+                        middleware_overhead_ms: mw_ms,
+                        embed_ms: round_n(total_embed_ms, 2),
+                        rerank_ms: round_n(total_rerank_ms, 2),
+                        upstream_ttft_ms: up.upstream_ttft_ms,
+                        upstream_total_ms: up.upstream_total_ms,
+                        tool_calls: up.tool_calls,
+                        finish_reason: up.finish_reason,
+                        fail_open_triggered: emb_fail_open,
+                        decision_stage: "BYPASS_LATENT_PROBE",
+                        reranker_triggered: any_ce_triggered,
+                        reranker_score: full_probe.reranker_score,
+                        roi_gate_bypassed: any_roi_bypassed,
+                        dag_decision: Some("FALLBACK_FULL_ORACLE"),
+                    });
                 }
 
-                let waves = dag.topological_wavefronts();
-                let mut hit_mask = vec![false; dag.nodes.len()];
-                let mut cached_answers: BTreeMap<usize, String> = BTreeMap::new();
-                let mut cached_output_tokens = 0_usize;
-                let mut node_embs: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
-                let mut node_sparses: BTreeMap<usize, BTreeMap<String, f32>> = BTreeMap::new();
-                let mut node_fps: BTreeMap<usize, SymbolicFingerprint> = BTreeMap::new();
-                let mut min_hit_score = 1.0_f64;
-                let mut any_ce_triggered = full_probe.reranker_triggered;
-                let mut any_roi_bypassed = full_probe.roi_gate_bypassed;
-
-                for wave in waves {
-                    for node_id in wave {
-                        let node = &dag.nodes[node_id];
-                        let preds = dag.premise_predecessors(node_id);
-                        let mut resolved_q = node.normalized_query.clone();
-                        for &pred in &preds {
-                            if let Some(pred_ans) = cached_answers.get(&pred) {
-                                let marker = format!("#{}", pred + 1);
-                                if resolved_q.contains(&marker) {
-                                    resolved_q = resolved_q.replace(&marker, pred_ans.trim());
-                                }
-                            }
-                        }
-                        let (hybrid, _) = self.embed_hybrid_fail_open(&resolved_q, config).await;
-                        let fp = extract_symbolic_fingerprint_with_sparse(
-                            &resolved_q,
-                            hybrid.sparse_tokens.clone(),
-                        );
-                        let (sub_probe, probe_ns) = self
-                            .lookup_atomic_with_shared_fallback(
-                                &assessment,
-                                scope,
-                                &resolved_q,
-                                &hybrid.dense,
-                                &hybrid.sparse,
-                                &fp,
-                                node.estimated_prompt_tokens.max(6),
-                                !preds.is_empty(),
-                                config,
-                                true,
-                                false,
-                            )
-                            .await;
-                        any_ce_triggered |= sub_probe.reranker_triggered;
-                        any_roi_bypassed |= sub_probe.roi_gate_bypassed;
-                        let hit_flag = sub_probe.hit.is_some();
-                        tracing::info!(
-                            target: "edkvm::dag_diag",
-                            node_id = node_id,
-                            raw_clause = %node.raw_text,
-                            cleaned_atom_query = %resolved_q,
-                            namespace = %probe_ns,
-                            top1_sim = round_n(sub_probe.top1_sim, 4),
-                            top1_cand = ?sub_probe.top1_candidate_query,
-                            risk_score = round_n(sub_probe.best_fused_risk, 4),
-                            active_lambda = round_n(sub_probe.active_lambda, 4),
-                            hit_status = if hit_flag { sub_probe.decision_stage } else { "MISS" },
-                            reject_reason = if hit_flag { "NONE" } else { sub_probe.decision_stage },
-                            "DAG node probe"
-                        );
-                        if let Some((rec, score, _)) = sub_probe.hit {
-                            hit_mask[node_id] = true;
-                            min_hit_score = min_hit_score.min(score);
-                            cached_output_tokens +=
-                                rec.output_tokens.max(estimate_tokens(&rec.answer).max(4));
-                            cached_answers.insert(node_id, rec.answer);
-                        }
-                        node_embs.insert(node_id, hybrid.dense);
-                        node_sparses.insert(node_id, hybrid.sparse);
-                        node_fps.insert(node_id, fp);
-                    }
-                }
-
-                let decision = VoIDeltaRouter::evaluate(&dag, &hit_mask, VoIConfig::default());
+                let skip_composite_writeback = raw_probe_volatile || any_node_volatile;
                 match &decision {
                     VoIDecision::AllCached {
                         hit_nodes,
@@ -3365,24 +4270,26 @@ impl SharedKvGateway {
                             .dag_partial_hits
                             .fetch_add(1, Ordering::Relaxed);
                         let out_est = estimate_tokens(&fused.text).max(cached_output_tokens);
-                        let _ = self
-                            .store_atomic(
-                                &assessment,
-                                effective_query,
-                                &fused.text,
-                                Some("stop"),
-                                false,
-                                None,
-                                scope.expects_json,
-                                full_emb,
-                                full_sparse,
-                                &full_fp,
-                                &active_model,
-                                prompt_tokens_est,
-                                out_est,
-                                config,
-                            )
-                            .await;
+                        if !skip_composite_writeback {
+                            let _ = self
+                                .store_atomic(
+                                    &assessment,
+                                    effective_query,
+                                    &fused.text,
+                                    Some("stop"),
+                                    false,
+                                    None,
+                                    scope.expects_json,
+                                    full_emb,
+                                    full_sparse,
+                                    &full_fp,
+                                    &active_model,
+                                    prompt_tokens_est,
+                                    out_est,
+                                    config,
+                                )
+                                .await;
+                        }
                         self.roi_gate
                             .observe_output_tokens(&assessment.effective_namespace, out_est);
                         self.record_token_totals(prompt_tokens_est, out_est, 0, 0, t0);
@@ -3393,7 +4300,7 @@ impl SharedKvGateway {
                             cache_tier: assessment.tier,
                             namespace: assessment.effective_namespace,
                             guard_reason: BypassReason::None,
-                            writeback_skipped: false,
+                            writeback_skipped: skip_composite_writeback,
                             was_partial_hit: true,
                             was_coalesced: false,
                             was_decontextualized: assessment.was_decontextualized,
@@ -3412,6 +4319,11 @@ impl SharedKvGateway {
                             tokens_saved_est: prompt_tokens_est + out_est,
                             output_tokens_saved_est: out_est,
                             latency_ms,
+                            middleware_overhead_ms: latency_ms,
+                            embed_ms: round_n(total_embed_ms, 2),
+                            rerank_ms: round_n(total_rerank_ms, 2),
+                            upstream_ttft_ms: 0.0,
+                            upstream_total_ms: 0.0,
                             tool_calls: None,
                             finish_reason: Some("stop".to_string()),
                             fail_open_triggered: emb_fail_open,
@@ -3427,6 +4339,106 @@ impl SharedKvGateway {
                         miss_nodes,
                         ..
                     } => {
+                        // Tool-enabled partial-hit path (P0-4 + P0-5): preserve system + tools + prior turns prefix!
+                        if scope.has_tools {
+                            let prefix_tool_ctx = if config.enable_tool_partial_delta_hint
+                                && upstream_context
+                                    .and_then(|c| c.tool_choice.as_ref())
+                                    .and_then(|v| v.as_str())
+                                    != Some("required")
+                            {
+                                build_prefix_safe_tool_delta_context(
+                                    upstream_context,
+                                    &dag,
+                                    &cached_answers,
+                                    &hit_nodes,
+                                )
+                            } else {
+                                None
+                            };
+                            let used_prefix_hint = prefix_tool_ctx.is_some();
+                            let call_ctx = prefix_tool_ctx.as_ref().or(upstream_context);
+                            let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                            let up = self
+                                .call_upstream_oracle(raw_query, call_ctx, config, reference_qa)
+                                .await?;
+                            let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
+                            let reported_prompt = if up.prompt_tokens > 0 {
+                                up.prompt_tokens.max(up.upstream_cached_tokens)
+                            } else {
+                                prompt_tokens_est.max(up.upstream_cached_tokens)
+                            };
+                            if used_prefix_hint {
+                                self.counters
+                                    .dag_partial_delta_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                                self.counters
+                                    .dag_partial_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.roi_gate
+                                .observe_output_tokens(&assessment.effective_namespace, out_est);
+                            self.record_token_totals(
+                                reported_prompt,
+                                out_est,
+                                up.prompt_tokens,
+                                up.output_tokens,
+                                t0,
+                            );
+                            let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                            return Ok(SharedGatewayOutcome {
+                                response_text: up.answer,
+                                route: if used_prefix_hint {
+                                    RouteTier::SurgicalPatch
+                                } else {
+                                    RouteTier::FullOracle
+                                },
+                                cache_tier: assessment.tier,
+                                namespace: assessment.effective_namespace,
+                                guard_reason: BypassReason::None,
+                                writeback_skipped: true,
+                                was_partial_hit: used_prefix_hint,
+                                was_coalesced: false,
+                                was_decontextualized: assessment.was_decontextualized,
+                                dag_node_count: dag.nodes.len(),
+                                dag_cached_nodes: hit_nodes.len(),
+                                dag_miss_nodes: miss_nodes.len(),
+                                similarity_score: round_n(min_hit_score, 4),
+                                risk_score: round_n(dag.coherence_energy, 4),
+                                lambda_t: full_probe.active_lambda,
+                                prompt_tokens_est: reported_prompt,
+                                output_tokens_est: out_est,
+                                upstream_prompt_tokens: up.prompt_tokens,
+                                upstream_output_tokens: up.output_tokens,
+                                upstream_cached_tokens: up.upstream_cached_tokens,
+                                path_b_anchor_tokens: 0,
+                                tokens_saved_est: 0,
+                                output_tokens_saved_est: 0,
+                                latency_ms,
+                                middleware_overhead_ms: mw_ms,
+                                embed_ms: round_n(total_embed_ms, 2),
+                                rerank_ms: round_n(total_rerank_ms, 2),
+                                upstream_ttft_ms: up.upstream_ttft_ms,
+                                upstream_total_ms: up.upstream_total_ms,
+                                tool_calls: up.tool_calls,
+                                finish_reason: up.finish_reason,
+                                fail_open_triggered: emb_fail_open,
+                                decision_stage: if used_prefix_hint {
+                                    "DAG_TOOL_PREFIX_DELTA"
+                                } else {
+                                    "FALLBACK_FULL_ORACLE"
+                                },
+                                reranker_triggered: any_ce_triggered,
+                                reranker_score: full_probe.reranker_score,
+                                roi_gate_bypassed: any_roi_bypassed,
+                                dag_decision: Some(if used_prefix_hint {
+                                    "DAG_TOOL_PREFIX_DELTA"
+                                } else {
+                                    "FALLBACK_FULL_ORACLE"
+                                }),
+                            });
+                        }
+
                         let delta_prompt = DualTrackFusionEngine::build_delta_prompt(
                             &dag,
                             &cached_answers,
@@ -3440,8 +4452,9 @@ impl SharedKvGateway {
                         let delta_prompt_tokens = estimate_tokens(&delta_prompt).max(6);
                         let anchor_overhead = delta_prompt_tokens.saturating_sub(miss_only_tokens);
 
-                        let (delta_hybrid, _) =
-                            self.embed_hybrid_fail_open(&delta_prompt, config).await;
+                        let (delta_hybrid, _, d_emb_ms) =
+                            self.embed_hybrid_timed(&delta_prompt, config).await;
+                        total_embed_ms += d_emb_ms;
                         let delta_emb = delta_hybrid.dense;
                         let delta_fp = extract_symbolic_fingerprint_with_sparse(
                             &delta_prompt,
@@ -3452,6 +4465,7 @@ impl SharedKvGateway {
                             &delta_prompt,
                             &active_model,
                         );
+                        let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
                         let (delta_res, was_coalesced, _) = self
                             .resolve_with_singleflight(
                                 &assessment,
@@ -3483,6 +4497,9 @@ impl SharedKvGateway {
                         let mut resolved_all = cached_answers.clone();
                         for (&mid, ans) in &delta_parts {
                             resolved_all.insert(mid, ans.clone());
+                            if node_volatile.get(mid).copied().unwrap_or(false) {
+                                continue;
+                            }
                             if let Some(node) = dag.nodes.get(mid) {
                                 let emb =
                                     node_embs.remove(&mid).unwrap_or_else(|| delta_emb.clone());
@@ -3533,28 +4550,32 @@ impl SharedKvGateway {
                         .await;
                         let total_out_est = estimate_tokens(&fused.text)
                             .max(cached_output_tokens + delta_res.output_tokens);
+                        let reported_prompt =
+                            prompt_tokens_est.max(delta_res.upstream_cached_tokens);
                         let out_saved = total_out_est.saturating_sub(delta_res.output_tokens);
-                        let total_saved = (prompt_tokens_est + total_out_est)
+                        let total_saved = (reported_prompt + total_out_est)
                             .saturating_sub(delta_res.prompt_tokens + delta_res.output_tokens);
 
-                        let _ = self
-                            .store_atomic(
-                                &assessment,
-                                effective_query,
-                                &fused.text,
-                                delta_res.finish_reason.as_deref(),
-                                has_tools,
-                                delta_res.tool_calls.as_deref(),
-                                scope.expects_json,
-                                full_emb,
-                                full_sparse,
-                                &full_fp,
-                                &active_model,
-                                prompt_tokens_est,
-                                total_out_est,
-                                config,
-                            )
-                            .await;
+                        if !skip_composite_writeback {
+                            let _ = self
+                                .store_atomic(
+                                    &assessment,
+                                    effective_query,
+                                    &fused.text,
+                                    delta_res.finish_reason.as_deref(),
+                                    has_tools,
+                                    delta_res.tool_calls.as_deref(),
+                                    scope.expects_json,
+                                    full_emb,
+                                    full_sparse,
+                                    &full_fp,
+                                    &active_model,
+                                    reported_prompt,
+                                    total_out_est,
+                                    config,
+                                )
+                                .await;
+                        }
 
                         self.counters
                             .dag_partial_delta_hits
@@ -3565,7 +4586,7 @@ impl SharedKvGateway {
                         self.roi_gate
                             .observe_output_tokens(&assessment.effective_namespace, total_out_est);
                         self.record_token_totals(
-                            prompt_tokens_est,
+                            reported_prompt,
                             total_out_est,
                             delta_res.prompt_tokens,
                             delta_res.output_tokens,
@@ -3578,7 +4599,7 @@ impl SharedKvGateway {
                             cache_tier: assessment.tier,
                             namespace: assessment.effective_namespace,
                             guard_reason: BypassReason::None,
-                            writeback_skipped: false,
+                            writeback_skipped: skip_composite_writeback,
                             was_partial_hit: true,
                             was_coalesced,
                             was_decontextualized: assessment.was_decontextualized,
@@ -3588,7 +4609,7 @@ impl SharedKvGateway {
                             similarity_score: round_n(min_hit_score, 4),
                             risk_score: round_n(dag.coherence_energy, 4),
                             lambda_t: full_probe.active_lambda,
-                            prompt_tokens_est,
+                            prompt_tokens_est: reported_prompt,
                             output_tokens_est: total_out_est,
                             upstream_prompt_tokens: delta_res.prompt_tokens,
                             upstream_output_tokens: delta_res.output_tokens,
@@ -3597,6 +4618,11 @@ impl SharedKvGateway {
                             tokens_saved_est: total_saved,
                             output_tokens_saved_est: out_saved,
                             latency_ms,
+                            middleware_overhead_ms: mw_ms,
+                            embed_ms: round_n(total_embed_ms, 2),
+                            rerank_ms: round_n(total_rerank_ms, 2),
+                            upstream_ttft_ms: delta_res.upstream_ttft_ms,
+                            upstream_total_ms: delta_res.upstream_total_ms,
                             tool_calls: delta_res.tool_calls,
                             finish_reason: delta_res.finish_reason,
                             fail_open_triggered: emb_fail_open,
@@ -3615,19 +4641,22 @@ impl SharedKvGateway {
                             .entry(norm_reason.to_string())
                             .or_insert(0) += 1;
 
-                        let wb_ctx = DetachedWritebackContext {
-                            assessment: assessment.clone(),
-                            shared_atomic_ns: None,
-                            effective_query: effective_query.to_string(),
-                            embedding: full_emb.clone(),
-                            sparse_weights: full_sparse.clone(),
-                            fp: full_fp.clone(),
-                            expects_json: scope.expects_json,
-                            model_version: active_model.clone(),
-                            near_miss: full_probe.near_miss.clone(),
-                            write_atomic: true,
-                            trajectory_target: None,
-                        };
+                        let wb_ctx =
+                            (!skip_composite_writeback).then(|| DetachedWritebackContext {
+                                assessment: assessment.clone(),
+                                shared_atomic_ns: None,
+                                effective_query: effective_query.to_string(),
+                                embedding: full_emb.clone(),
+                                sparse_weights: full_sparse.clone(),
+                                fp: full_fp.clone(),
+                                expects_json: scope.expects_json,
+                                model_version: active_model.clone(),
+                                near_miss: full_probe.near_miss.clone(),
+                                write_atomic: true,
+                                trajectory_target: None,
+                                atomize_dag: None,
+                            });
+                        let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
                         let (up, was_coalesced, wb_ok) = self
                             .resolve_with_singleflight(
                                 &assessment,
@@ -3638,63 +4667,34 @@ impl SharedKvGateway {
                                 upstream_context,
                                 config,
                                 reference_qa,
-                                Some(wb_ctx),
+                                wb_ctx,
                             )
                             .await?;
 
                         let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
-                        let atoms = atomize_full_response(&dag, &up.answer);
-                        let expects_json = scope.expects_json;
-                        if !atoms.is_empty() && wb_ok {
-                            let gw = Arc::clone(self);
-                            let assess_cl = assessment.clone();
-                            let cfg_cl = config.clone();
-                            let atomic_ns_cl = atomic_ns.clone();
-                            let model_cl = active_model.clone();
-                            tokio::spawn(async move {
-                                for (aq, aa) in atoms {
-                                    let (ahybrid, _) =
-                                        gw.embed_hybrid_fail_open(&aq, &cfg_cl).await;
-                                    let afp = extract_symbolic_fingerprint_with_sparse(
-                                        &aq,
-                                        ahybrid.sparse_tokens,
-                                    );
-                                    let ap_tok = estimate_tokens(&aq).max(6);
-                                    let aa_tok = estimate_tokens(&aa).max(4);
-                                    let share_atom = SharedKvGateway::can_probe_shared_atomic(
-                                        &assess_cl, false, &aq, &cfg_cl,
-                                    );
-                                    let (primary_ok, shared_ok) = gw
-                                        .store_atomic_with_shared_mirror(
-                                            &assess_cl,
-                                            share_atom.then_some(atomic_ns_cl.as_str()),
-                                            false,
-                                            &aq,
-                                            &aa,
-                                            Some("stop"),
-                                            false,
-                                            None,
-                                            expects_json,
-                                            ahybrid.dense,
-                                            ahybrid.sparse,
-                                            &afp,
-                                            &model_cl,
-                                            ap_tok,
-                                            aa_tok,
-                                            &cfg_cl,
-                                        )
-                                        .await;
-                                    if primary_ok || shared_ok {
-                                        gw.counters
-                                            .dag_atomized_entries
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            });
+                        let has_tools = up.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
+                        if wb_ok && !has_tools {
+                            self.spawn_background_atomize(
+                                DetachedAtomizeContext {
+                                    dag: dag.clone(),
+                                    node_volatile,
+                                    assessment: assessment.clone(),
+                                    atomic_ns: atomic_ns.clone(),
+                                    expects_json: scope.expects_json,
+                                    model_version: active_model.clone(),
+                                },
+                                up.answer.clone(),
+                                config.clone(),
+                            );
                         }
 
+                        let reported_prompt = if up.prompt_tokens > 0 {
+                            up.prompt_tokens.max(up.upstream_cached_tokens)
+                        } else {
+                            prompt_tokens_est.max(up.upstream_cached_tokens)
+                        };
                         let tokens_saved = if was_coalesced {
-                            prompt_tokens_est + out_est
+                            reported_prompt + out_est
                         } else {
                             0
                         };
@@ -3702,7 +4702,7 @@ impl SharedKvGateway {
                         self.roi_gate
                             .observe_output_tokens(&assessment.effective_namespace, out_est);
                         self.record_token_totals(
-                            prompt_tokens_est,
+                            reported_prompt,
                             out_est,
                             up.prompt_tokens,
                             up.output_tokens,
@@ -3719,7 +4719,7 @@ impl SharedKvGateway {
                             cache_tier: assessment.tier,
                             namespace: assessment.effective_namespace,
                             guard_reason: BypassReason::None,
-                            writeback_skipped: !wb_ok,
+                            writeback_skipped: skip_composite_writeback || !wb_ok,
                             was_partial_hit: false,
                             was_coalesced,
                             was_decontextualized: assessment.was_decontextualized,
@@ -3729,7 +4729,7 @@ impl SharedKvGateway {
                             similarity_score: 0.0,
                             risk_score: round_n(dag.coherence_energy.max(0.5), 4),
                             lambda_t: full_probe.active_lambda,
-                            prompt_tokens_est,
+                            prompt_tokens_est: reported_prompt,
                             output_tokens_est: out_est,
                             upstream_prompt_tokens: up.prompt_tokens,
                             upstream_output_tokens: up.output_tokens,
@@ -3738,6 +4738,11 @@ impl SharedKvGateway {
                             tokens_saved_est: tokens_saved,
                             output_tokens_saved_est: out_saved,
                             latency_ms,
+                            middleware_overhead_ms: mw_ms,
+                            embed_ms: round_n(total_embed_ms, 2),
+                            rerank_ms: round_n(total_rerank_ms, 2),
+                            upstream_ttft_ms: up.upstream_ttft_ms,
+                            upstream_total_ms: up.upstream_total_ms,
                             tool_calls: up.tool_calls,
                             finish_reason: up.finish_reason,
                             fail_open_triggered: emb_fail_open,
@@ -3767,7 +4772,7 @@ impl SharedKvGateway {
                 upstream_context,
             )
         });
-        let wb_ctx = DetachedWritebackContext {
+        let wb_ctx = (!raw_probe_volatile).then(|| DetachedWritebackContext {
             assessment: assessment.clone(),
             shared_atomic_ns: shared_ns_mirror,
             effective_query: effective_query.to_string(),
@@ -3779,7 +4784,9 @@ impl SharedKvGateway {
             near_miss: full_probe.near_miss,
             write_atomic: true,
             trajectory_target,
-        };
+            atomize_dag: None,
+        });
+        let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
         let (up, was_coalesced, wb_ok) = self
             .resolve_with_singleflight(
                 &assessment,
@@ -3790,13 +4797,18 @@ impl SharedKvGateway {
                 upstream_context,
                 config,
                 reference_qa,
-                Some(wb_ctx),
+                wb_ctx,
             )
             .await?;
 
         let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
+        let reported_prompt = if up.prompt_tokens > 0 {
+            up.prompt_tokens.max(up.upstream_cached_tokens)
+        } else {
+            prompt_tokens_est.max(up.upstream_cached_tokens)
+        };
         let tokens_saved = if was_coalesced {
-            prompt_tokens_est + out_est
+            reported_prompt + out_est
         } else {
             0
         };
@@ -3804,7 +4816,7 @@ impl SharedKvGateway {
         self.roi_gate
             .observe_output_tokens(&assessment.effective_namespace, out_est);
         self.record_token_totals(
-            prompt_tokens_est,
+            reported_prompt,
             out_est,
             up.prompt_tokens,
             up.output_tokens,
@@ -3822,7 +4834,7 @@ impl SharedKvGateway {
             cache_tier: assessment.tier,
             namespace: assessment.effective_namespace,
             guard_reason: BypassReason::None,
-            writeback_skipped: !wb_ok,
+            writeback_skipped: raw_probe_volatile || !wb_ok,
             was_partial_hit: false,
             was_coalesced,
             was_decontextualized: assessment.was_decontextualized,
@@ -3836,7 +4848,7 @@ impl SharedKvGateway {
                 round_n(full_probe.best_fused_risk, 4)
             },
             lambda_t: full_probe.active_lambda,
-            prompt_tokens_est,
+            prompt_tokens_est: reported_prompt,
             output_tokens_est: out_est,
             upstream_prompt_tokens: up.prompt_tokens,
             upstream_output_tokens: up.output_tokens,
@@ -3845,6 +4857,11 @@ impl SharedKvGateway {
             tokens_saved_est: tokens_saved,
             output_tokens_saved_est: out_saved,
             latency_ms,
+            middleware_overhead_ms: mw_ms,
+            embed_ms: round_n(total_embed_ms, 2),
+            rerank_ms: round_n(total_rerank_ms, 2),
+            upstream_ttft_ms: up.upstream_ttft_ms,
+            upstream_total_ms: up.upstream_total_ms,
             tool_calls: up.tool_calls,
             finish_reason: up.finish_reason,
             fail_open_triggered: emb_fail_open,
@@ -3860,9 +4877,11 @@ impl SharedKvGateway {
         })
     }
 
-    /// Streaming entrypoint for `POST /v1/chat/completions` (`stream: true`) backed by
-    /// Detached Semantic Singleflight so dropping the triggering Leader HTTP client mid-stream
-    /// never aborts surviving Followers or L2 cache writeback!
+    /// Streaming entrypoint for `POST /v1/chat/completions` (`stream: true`).
+    ///
+    /// **P0-2 Guarantee**: NEVER degrades any upstream path (`Bypass`, `LatentProbe`, compound DAG
+    /// miss/partial-hit, budget fail-open, or `!enable_semantic_singleflight`) into blocking
+    /// fake-streaming. Every upstream path streams live SSE chunks as soon as upstream emits them.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_chat_query_stream(
         self: &Arc<Self>,
@@ -3874,16 +4893,65 @@ impl SharedKvGateway {
         reference_qa: &Arc<BTreeMap<String, String>>,
     ) -> EdkvmResult<SharedStreamPlan> {
         let t0 = Instant::now();
-        let mut assessment = assess_epistemic_scope(raw_query, scope, config);
-        let prompt_tokens_est = estimate_tokens(raw_query).max(6);
-        if assessment.tier == CacheTier::Bypass || !config.enable_semantic_singleflight {
-            let outcome = self
-                .handle_chat_query(raw_query, scope, upstream_context, config, reference_qa)
-                .await?;
-            return Ok(SharedStreamPlan::Immediate(outcome));
+        let assessment = assess_epistemic_scope(raw_query, scope, config);
+        let prompt_tokens_est = estimate_chat_context_tokens(raw_query, upstream_context).max(6);
+
+        // 1. Hard Bypass -> immediate live upstream stream (<2 ms middleware overhead, zero blocking!).
+        if assessment.tier == CacheTier::Bypass {
+            self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .bypass_requests
+                .fetch_add(1, Ordering::Relaxed);
+            let mut guard_reason = SecurityGuard::inspect_request(raw_query, scope, config);
+            if guard_reason == BypassReason::None
+                && assessment
+                    .taint_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("VOLATILE"))
+            {
+                guard_reason = BypassReason::VolatileIntent;
+            }
+            *self
+                .counters
+                .bypass_reason_counts
+                .entry(guard_reason)
+                .or_insert(0) += 1;
+            let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+            return Ok(SharedStreamPlan::LiveSingleflight(
+                self.spawn_direct_live_stream(
+                    raw_query.to_string(),
+                    upstream_context.cloned(),
+                    config.clone(),
+                    Arc::clone(reference_qa),
+                    None,
+                    Vec::new(),
+                    RouteTier::FullOracle,
+                    CacheTier::Bypass,
+                    assessment.effective_namespace,
+                    guard_reason,
+                    "BYPASS",
+                    true,
+                    false,
+                    assessment.was_decontextualized,
+                    false,
+                    false,
+                    None,
+                    1,
+                    0,
+                    1,
+                    None,
+                    1.0,
+                    config.crc_risk_threshold,
+                    prompt_tokens_est,
+                    mw_ms,
+                    0.0,
+                    0.0,
+                    include_usage,
+                ),
+            ));
         }
 
-        // Tier 1 Exact Trajectory Cache for streaming Agent `role: tool` observation loops.
+        // 2. Tier 1 Exact Trajectory Cache for streaming Agent `role: tool` observation loops.
         if scope.has_tool_messages && config.cache_tool_calls {
             if let Some((traj_ns, traj_key)) = Self::trajectory_namespace_and_key(
                 scope,
@@ -3906,35 +4974,70 @@ impl SharedKvGateway {
                     return Ok(SharedStreamPlan::Immediate(hit));
                 }
                 self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                let active_model = resolve_active_model(scope, upstream_context, config);
                 let dim = self.embedder.dim().max(config.embed_vector_dim).max(1);
                 let mut sentinel_emb = vec![0.0_f32; dim];
                 sentinel_emb[0] = 1.0;
+                let wb_ctx = DetachedWritebackContext {
+                    assessment: assessment.clone(),
+                    shared_atomic_ns: None,
+                    effective_query: raw_query.trim().to_string(),
+                    embedding: sentinel_emb.clone(),
+                    sparse_weights: BTreeMap::new(),
+                    fp: SymbolicFingerprint::default(),
+                    expects_json: scope.expects_json,
+                    model_version: active_model,
+                    near_miss: None,
+                    write_atomic: false,
+                    trajectory_target: Some((traj_ns.clone(), traj_key.clone())),
+                    atomize_dag: None,
+                };
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                if !config.enable_semantic_singleflight {
+                    return Ok(SharedStreamPlan::LiveSingleflight(
+                        self.spawn_direct_live_stream(
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            Some(wb_ctx),
+                            Vec::new(),
+                            RouteTier::FullOracle,
+                            assessment.tier,
+                            assessment.effective_namespace,
+                            BypassReason::None,
+                            "MISS_TRAJECTORY",
+                            false,
+                            false,
+                            assessment.was_decontextualized,
+                            false,
+                            false,
+                            None,
+                            1,
+                            0,
+                            1,
+                            None,
+                            0.0,
+                            config.crc_risk_threshold,
+                            prompt_tokens_est,
+                            mw_ms,
+                            0.0,
+                            0.0,
+                            include_usage,
+                        ),
+                    ));
+                }
                 let sym_hash = fnv1a32(&traj_key) as u64;
                 let sig = InFlightSignature {
-                    bucket_key: traj_ns.clone(),
+                    bucket_key: traj_ns,
                     canonical_query: traj_key.clone(),
-                    embedding: sentinel_emb.clone(),
+                    embedding: sentinel_emb,
                     symbolic_hash: sym_hash,
                 };
                 match self.singleflight.acquire(sig, |leader| {
                     leader.symbolic_hash == sym_hash && leader.canonical_query == traj_key
                 }) {
                     FlightTicket::Leader(guard, rx) => {
-                        let active_model = resolve_active_model(scope, upstream_context, config);
-                        let fp = SymbolicFingerprint::default();
-                        let wb_ctx = DetachedWritebackContext {
-                            assessment: assessment.clone(),
-                            shared_atomic_ns: None,
-                            effective_query: raw_query.trim().to_string(),
-                            embedding: sentinel_emb,
-                            sparse_weights: BTreeMap::new(),
-                            fp,
-                            expects_json: scope.expects_json,
-                            model_version: active_model,
-                            near_miss: None,
-                            write_atomic: false,
-                            trajectory_target: Some((traj_ns, traj_key)),
-                        };
                         self.spawn_detached_singleflight_leader(
                             guard,
                             raw_query.to_string(),
@@ -3951,10 +5054,24 @@ impl SharedKvGateway {
                                 cache_tier: assessment.tier,
                                 namespace: assessment.effective_namespace,
                                 guard_reason: BypassReason::None,
+                                decision_stage: "MISS_TRAJECTORY",
+                                writeback_skipped: false,
+                                was_partial_hit: false,
                                 was_coalesced: false,
+                                was_decontextualized: assessment.was_decontextualized,
+                                fail_open_triggered: false,
+                                reranker_triggered: false,
+                                reranker_score: None,
+                                dag_node_count: 1,
+                                dag_cached_nodes: 0,
+                                dag_miss_nodes: 1,
+                                dag_decision: None,
                                 risk_score: 0.0,
                                 lambda_t: config.crc_risk_threshold,
                                 prompt_tokens_est,
+                                middleware_overhead_ms: mw_ms,
+                                embed_ms: 0.0,
+                                rerank_ms: 0.0,
                                 include_usage,
                                 singleflight: Arc::clone(&self.singleflight),
                             },
@@ -3969,10 +5086,24 @@ impl SharedKvGateway {
                                 cache_tier: assessment.tier,
                                 namespace: assessment.effective_namespace,
                                 guard_reason: BypassReason::None,
+                                decision_stage: "HIT_SINGLEFLIGHT",
+                                writeback_skipped: false,
+                                was_partial_hit: false,
                                 was_coalesced: true,
+                                was_decontextualized: assessment.was_decontextualized,
+                                fail_open_triggered: false,
+                                reranker_triggered: false,
+                                reranker_score: None,
+                                dag_node_count: 1,
+                                dag_cached_nodes: 1,
+                                dag_miss_nodes: 0,
+                                dag_decision: None,
                                 risk_score: 0.0,
                                 lambda_t: config.crc_risk_threshold,
                                 prompt_tokens_est,
+                                middleware_overhead_ms: mw_ms,
+                                embed_ms: 0.0,
+                                rerank_ms: 0.0,
                                 include_usage,
                                 singleflight: Arc::clone(&self.singleflight),
                             },
@@ -3982,128 +5113,1016 @@ impl SharedKvGateway {
             }
         }
 
-        // Exact multi-turn trajectory check + Topic-Switch L2 Promotion.
-        if !scope.has_tool_messages && scope.multi_turn_context.is_some() {
-            if let Some((traj_ns, traj_key)) = Self::trajectory_namespace_and_key(
-                scope,
-                &assessment.effective_namespace,
-                upstream_context,
-            ) {
-                if let Some(hit) = self
-                    .try_lookup_exact_trajectory(
-                        &traj_ns,
-                        &traj_key,
-                        prompt_tokens_est,
-                        t0,
-                        assessment.tier,
-                        &assessment.effective_namespace,
-                        config,
-                    )
-                    .await
-                {
-                    self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
-                    return Ok(SharedStreamPlan::Immediate(hit));
-                }
-            }
-            self.maybe_promote_topic_switch_assessment(raw_query, scope, config, &mut assessment)
-                .await;
+        // 3. Hard-budgeted lookup phase (P0-2): if sidecar/lookup exceeds `cache_lookup_budget_ms`,
+        // fail open IMMEDIATELY into a live upstream SSE stream without blocking TTFT!
+        enum StreamLookupResult {
+            ImmediateHit(SharedGatewayOutcome),
+            LatentBypass {
+                guard_reason: BypassReason,
+                assessment: EpistemicAssessment,
+                emb_fail_open: bool,
+                total_embed_ms: f64,
+                total_rerank_ms: f64,
+                dag_node_count: usize,
+                any_ce_triggered: bool,
+                reranker_score: Option<f64>,
+            },
+            FullAtomicHit {
+                assessment: EpistemicAssessment,
+                full_hybrid: HybridEmbeddingResult,
+                emb_fail_open: bool,
+                full_fp: SymbolicFingerprint,
+                full_probe: AtomicLookupOutcome,
+                total_embed_ms: f64,
+            },
+            DagAllCached {
+                assessment: EpistemicAssessment,
+                dag: CausalQueryDag,
+                hit_nodes: Vec<usize>,
+                cached_answers: BTreeMap<usize, String>,
+                cached_output_tokens: usize,
+                min_hit_score: f64,
+                full_hybrid: HybridEmbeddingResult,
+                full_fp: SymbolicFingerprint,
+                full_probe: AtomicLookupOutcome,
+                emb_fail_open: bool,
+                any_ce_triggered: bool,
+                any_roi_bypassed: bool,
+                skip_composite_writeback: bool,
+                total_embed_ms: f64,
+                total_rerank_ms: f64,
+            },
+            DagDeltaPartialHit {
+                assessment: EpistemicAssessment,
+                dag: CausalQueryDag,
+                node_volatile: Vec<bool>,
+                hit_nodes: Vec<usize>,
+                miss_nodes: Vec<usize>,
+                cached_answers: BTreeMap<usize, String>,
+                full_hybrid: HybridEmbeddingResult,
+                full_fp: SymbolicFingerprint,
+                full_probe: AtomicLookupOutcome,
+                emb_fail_open: bool,
+                any_ce_triggered: bool,
+                skip_composite_writeback: bool,
+                total_embed_ms: f64,
+                total_rerank_ms: f64,
+            },
+            DagFullBypass {
+                assessment: EpistemicAssessment,
+                dag: CausalQueryDag,
+                node_volatile: Vec<bool>,
+                norm_reason: &'static str,
+                full_hybrid: HybridEmbeddingResult,
+                full_fp: SymbolicFingerprint,
+                full_probe: AtomicLookupOutcome,
+                emb_fail_open: bool,
+                any_ce_triggered: bool,
+                skip_composite_writeback: bool,
+                total_embed_ms: f64,
+                total_rerank_ms: f64,
+            },
+            AtomicMiss {
+                assessment: EpistemicAssessment,
+                full_hybrid: HybridEmbeddingResult,
+                full_fp: SymbolicFingerprint,
+                full_probe: AtomicLookupOutcome,
+                emb_fail_open: bool,
+                raw_probe_volatile: bool,
+                total_embed_ms: f64,
+                total_rerank_ms: f64,
+            },
         }
 
-        let effective_query = assessment.content_key_query.as_str();
-        let (full_hybrid, emb_fail_open) =
-            self.embed_hybrid_fail_open(effective_query, config).await;
-        if let Some(probe_scores) = self.probes.score_query(&full_hybrid.dense) {
-            if (config.enable_pii_guard && probe_scores.is_pii)
-                || (config.bypass_volatile_intents && probe_scores.is_volatile)
-            {
-                let outcome = self
-                    .handle_chat_query(raw_query, scope, upstream_context, config, reference_qa)
-                    .await?;
-                return Ok(SharedStreamPlan::Immediate(outcome));
-            }
-        }
-        let full_fp = extract_symbolic_fingerprint_with_sparse(
-            effective_query,
-            full_hybrid.sparse_tokens.clone(),
-        );
-        let (full_probe, _) = self
-            .lookup_atomic_with_shared_fallback(
-                &assessment,
-                scope,
-                effective_query,
-                &full_hybrid.dense,
-                &full_hybrid.sparse,
-                &full_fp,
-                prompt_tokens_est,
-                false,
-                config,
-                true,
-                false,
-            )
-            .await;
+        let budget_ms = config.cache_lookup_budget_ms.max(20);
+        let fallback_ns = assessment.effective_namespace.clone();
+        let fallback_tier = assessment.tier;
+        let fallback_dectx = assessment.was_decontextualized;
 
-        // Cache hit or compound DAG -> resolve immediately from already-probed state and stream from memory.
-        if full_probe.hit.is_some()
-            || (config.enable_dag_partial_hit
-                && !scope.expects_json
-                && CausalDagDecomposer::decompose(effective_query).is_compound)
-        {
-            self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
-            if assessment.was_decontextualized && assessment.tier == CacheTier::L2GlobalShared {
-                self.counters
-                    .decontextualized_promotions
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            if emb_fail_open {
-                self.counters
-                    .fail_open_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let outcome = self
-                .handle_chat_query_prepared(
-                    t0,
-                    raw_query,
+        let lookup_fut = async {
+            let mut assessment = assessment;
+            let mut total_embed_ms = 0.0_f64;
+
+            // Exact multi-turn trajectory check + Topic-Switch L2 Promotion.
+            if !scope.has_tool_messages && scope.multi_turn_context.is_some() {
+                if let Some((traj_ns, traj_key)) = Self::trajectory_namespace_and_key(
                     scope,
+                    &assessment.effective_namespace,
                     upstream_context,
-                    config,
-                    reference_qa,
-                    assessment,
+                ) {
+                    if let Some(hit) = self
+                        .try_lookup_exact_trajectory(
+                            &traj_ns,
+                            &traj_key,
+                            prompt_tokens_est,
+                            t0,
+                            assessment.tier,
+                            &assessment.effective_namespace,
+                            config,
+                        )
+                        .await
+                    {
+                        return StreamLookupResult::ImmediateHit(hit);
+                    }
+                }
+                total_embed_ms += self
+                    .maybe_promote_topic_switch_assessment(
+                        raw_query,
+                        scope,
+                        config,
+                        &mut assessment,
+                    )
+                    .await;
+            }
+
+            let effective_query = assessment.content_key_query.as_str();
+            let raw_user_query = assessment.raw_user_query.as_str();
+
+            let (full_hybrid, raw_emb_dense, emb_fail_open, q_emb_ms) =
+                if effective_query == raw_user_query {
+                    let (h, fo, ms) = self.embed_hybrid_timed(effective_query, config).await;
+                    let rd = h.dense.clone();
+                    (h, rd, fo, ms)
+                } else {
+                    let pair = vec![effective_query.to_string(), raw_user_query.to_string()];
+                    let (mut hs, fo, ms) = self.embed_hybrid_batch_fail_open(&pair, config).await;
+                    let raw_h = hs.pop().unwrap_or_else(|| HybridEmbeddingResult {
+                        dense: vec![0.0_f32; self.embedder.dim().max(1)],
+                        sparse: BTreeMap::new(),
+                        sparse_tokens: Vec::new(),
+                        embed_model_id: "fallback".to_string(),
+                        used_remote: false,
+                        used_remote_sparse: false,
+                    });
+                    let eff_h = hs.pop().unwrap_or_else(|| raw_h.clone());
+                    (eff_h, raw_h.dense, fo, ms)
+                };
+            total_embed_ms += q_emb_ms;
+
+            let mut raw_probe_volatile = false;
+            if let Some(probe_scores) = self.probes.score_query(&raw_emb_dense) {
+                let is_pii = config.enable_pii_guard && probe_scores.is_pii;
+                let is_vol = config.bypass_volatile_intents && probe_scores.is_volatile;
+                let compound_dag_candidate = !is_pii
+                    && is_vol
+                    && config.enable_dag_partial_hit
+                    && !scope.expects_json
+                    && CausalDagDecomposer::decompose(raw_user_query).is_compound;
+                if is_pii || (is_vol && !compound_dag_candidate) {
+                    return StreamLookupResult::LatentBypass {
+                        guard_reason: if is_pii {
+                            BypassReason::PiiCredential
+                        } else {
+                            BypassReason::VolatileIntent
+                        },
+                        assessment,
+                        emb_fail_open,
+                        total_embed_ms,
+                        total_rerank_ms: 0.0,
+                        dag_node_count: 1,
+                        any_ce_triggered: false,
+                        reranker_score: None,
+                    };
+                }
+                raw_probe_volatile = is_vol;
+            }
+
+            let full_fp = extract_symbolic_fingerprint_with_sparse(
+                effective_query,
+                full_hybrid.sparse_tokens.clone(),
+            );
+            let full_probe = if raw_probe_volatile {
+                AtomicLookupOutcome {
+                    hit: None,
+                    hit_path: HitRoutePath::FastNoCe,
+                    decision_stage: "BYPASS_LATENT_PROBE",
+                    reranker_triggered: false,
+                    reranker_score: None,
+                    rerank_ms: 0.0,
+                    roi_gate_bypassed: false,
+                    best_fused_risk: 1.0,
+                    active_lambda: config.crc_risk_threshold,
+                    top1_sim: 0.0,
+                    top1_candidate_query: None,
+                    near_miss: None,
+                }
+            } else {
+                self.lookup_atomic_with_shared_fallback(
+                    &assessment,
+                    scope,
+                    effective_query,
+                    &full_hybrid.dense,
+                    &full_hybrid.sparse,
+                    &full_fp,
                     prompt_tokens_est,
+                    false,
+                    config,
+                    true,
+                    false,
+                )
+                .await
+                .0
+            };
+
+            let mut total_rerank_ms = full_probe.rerank_ms;
+            if full_probe.hit.is_some() {
+                return StreamLookupResult::FullAtomicHit {
+                    assessment,
                     full_hybrid,
                     emb_fail_open,
                     full_fp,
                     full_probe,
-                )
-                .await?;
-            return Ok(SharedStreamPlan::Immediate(outcome));
-        }
+                    total_embed_ms,
+                };
+            }
 
-        // Atomic miss -> attach directly to Detached Semantic Singleflight live chunk broadcast!
-        self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
-        let bucket_key = SemanticSingleflight::compute_lsh_bucket_key(
-            &assessment.effective_namespace,
-            &full_hybrid.dense,
-            u64::from(full_fp.polarity_mask),
-            full_fp.numeric_sig,
-        );
-        let sym_hash = fnv1a32(&format!(
-            "{}::{:?}::{:?}",
-            full_fp.numeric_sig, full_fp.math_operators, full_fp.numbers
-        )) as u64;
-        let sig = InFlightSignature {
-            bucket_key,
-            canonical_query: canonical_cache_key(effective_query),
-            embedding: full_hybrid.dense.clone(),
-            symbolic_hash: sym_hash,
+            if config.enable_dag_partial_hit && !scope.expects_json {
+                let dag = CausalDagDecomposer::decompose(raw_user_query);
+                if dag.is_compound && dag.nodes.len() >= 2 {
+                    let (
+                        dag,
+                        decision,
+                        node_volatile,
+                        any_node_volatile,
+                        any_node_pii,
+                        cached_answers,
+                        cached_output_tokens,
+                        _node_embs,
+                        _node_sparses,
+                        _node_fps,
+                        min_hit_score,
+                        any_ce_triggered,
+                        any_roi_bypassed,
+                        dag_emb_ms,
+                        dag_rerank_ms,
+                    ) = self
+                        .probe_compound_dag(
+                            dag,
+                            &assessment,
+                            scope,
+                            config,
+                            full_probe.reranker_triggered,
+                            full_probe.roi_gate_bypassed,
+                        )
+                        .await;
+                    total_embed_ms += dag_emb_ms;
+                    total_rerank_ms += dag_rerank_ms;
+
+                    if any_node_pii {
+                        return StreamLookupResult::LatentBypass {
+                            guard_reason: BypassReason::PiiCredential,
+                            assessment,
+                            emb_fail_open,
+                            total_embed_ms,
+                            total_rerank_ms,
+                            dag_node_count: dag.nodes.len(),
+                            any_ce_triggered,
+                            reranker_score: full_probe.reranker_score,
+                        };
+                    }
+                    let skip_composite_writeback = raw_probe_volatile || any_node_volatile;
+                    return match decision {
+                        VoIDecision::AllCached { hit_nodes, .. } => {
+                            StreamLookupResult::DagAllCached {
+                                assessment,
+                                dag,
+                                hit_nodes,
+                                cached_answers,
+                                cached_output_tokens,
+                                min_hit_score,
+                                full_hybrid,
+                                full_fp,
+                                full_probe,
+                                emb_fail_open,
+                                any_ce_triggered,
+                                any_roi_bypassed,
+                                skip_composite_writeback,
+                                total_embed_ms,
+                                total_rerank_ms,
+                            }
+                        }
+                        VoIDecision::DeltaPartialHit {
+                            hit_nodes,
+                            miss_nodes,
+                            ..
+                        } => StreamLookupResult::DagDeltaPartialHit {
+                            assessment,
+                            dag,
+                            node_volatile,
+                            hit_nodes,
+                            miss_nodes,
+                            cached_answers,
+                            full_hybrid,
+                            full_fp,
+                            full_probe,
+                            emb_fail_open,
+                            any_ce_triggered,
+                            skip_composite_writeback,
+                            total_embed_ms,
+                            total_rerank_ms,
+                        },
+                        VoIDecision::FullBypassWithAtomization { reason, .. } => {
+                            StreamLookupResult::DagFullBypass {
+                                assessment,
+                                dag,
+                                node_volatile,
+                                norm_reason: normalize_dag_fallback_reason(&reason),
+                                full_hybrid,
+                                full_fp,
+                                full_probe,
+                                emb_fail_open,
+                                any_ce_triggered,
+                                skip_composite_writeback,
+                                total_embed_ms,
+                                total_rerank_ms,
+                            }
+                        }
+                    };
+                }
+            }
+
+            StreamLookupResult::AtomicMiss {
+                assessment,
+                full_hybrid,
+                full_fp,
+                full_probe,
+                emb_fail_open,
+                raw_probe_volatile,
+                total_embed_ms,
+                total_rerank_ms,
+            }
         };
-        let sf_thresh = config.l2_similarity_threshold.max(0.86);
-        let q_vec = full_hybrid.dense.clone();
 
-        match self.singleflight.acquire(sig, |leader| {
-            leader.symbolic_hash == sym_hash
-                && cosine_sim_f32(&leader.embedding, &q_vec) >= sf_thresh
-        }) {
-            FlightTicket::Leader(guard, rx) => {
+        let lookup_res =
+            match tokio::time::timeout(Duration::from_millis(budget_ms), lookup_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                    tracing::warn!(
+                        budget_ms = budget_ms,
+                        elapsed_ms = mw_ms,
+                        "cache lookup exceeded budget; failing open to live upstream SSE stream"
+                    );
+                    return Ok(SharedStreamPlan::LiveSingleflight(
+                        self.spawn_direct_live_stream(
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            None,
+                            Vec::new(),
+                            RouteTier::FullOracle,
+                            fallback_tier,
+                            fallback_ns,
+                            BypassReason::None,
+                            "MISS_BUDGET_BYPASS",
+                            true,
+                            false,
+                            fallback_dectx,
+                            true,
+                            false,
+                            None,
+                            1,
+                            0,
+                            1,
+                            None,
+                            1.0,
+                            config.crc_risk_threshold,
+                            prompt_tokens_est,
+                            mw_ms,
+                            0.0,
+                            0.0,
+                            include_usage,
+                        ),
+                    ));
+                }
+            };
+
+        match lookup_res {
+            StreamLookupResult::ImmediateHit(hit) => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                Ok(SharedStreamPlan::Immediate(hit))
+            }
+            StreamLookupResult::LatentBypass {
+                guard_reason,
+                assessment,
+                emb_fail_open,
+                total_embed_ms,
+                total_rerank_ms,
+                dag_node_count,
+                any_ce_triggered,
+                reranker_score,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .bypass_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                *self
+                    .counters
+                    .bypass_reason_counts
+                    .entry(guard_reason)
+                    .or_insert(0) += 1;
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                Ok(SharedStreamPlan::LiveSingleflight(
+                    self.spawn_direct_live_stream(
+                        raw_query.to_string(),
+                        upstream_context.cloned(),
+                        config.clone(),
+                        Arc::clone(reference_qa),
+                        None,
+                        Vec::new(),
+                        RouteTier::FullOracle,
+                        CacheTier::Bypass,
+                        assessment.effective_namespace,
+                        guard_reason,
+                        "BYPASS_LATENT_PROBE",
+                        true,
+                        false,
+                        assessment.was_decontextualized,
+                        emb_fail_open,
+                        any_ce_triggered,
+                        reranker_score,
+                        dag_node_count,
+                        0,
+                        dag_node_count,
+                        None,
+                        1.0,
+                        config.crc_risk_threshold,
+                        prompt_tokens_est,
+                        mw_ms,
+                        round_n(total_embed_ms, 2),
+                        round_n(total_rerank_ms, 2),
+                        include_usage,
+                    ),
+                ))
+            }
+            StreamLookupResult::FullAtomicHit {
+                assessment,
+                full_hybrid,
+                emb_fail_open,
+                full_fp,
+                full_probe,
+                total_embed_ms,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                if assessment.was_decontextualized && assessment.tier == CacheTier::L2GlobalShared {
+                    self.counters
+                        .decontextualized_promotions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let outcome = self
+                    .handle_chat_query_prepared(
+                        t0,
+                        raw_query,
+                        scope,
+                        upstream_context,
+                        config,
+                        reference_qa,
+                        assessment,
+                        prompt_tokens_est,
+                        full_hybrid,
+                        emb_fail_open,
+                        full_fp,
+                        full_probe,
+                        total_embed_ms,
+                        false,
+                    )
+                    .await?;
+                Ok(SharedStreamPlan::Immediate(outcome))
+            }
+            StreamLookupResult::DagAllCached {
+                assessment,
+                dag,
+                hit_nodes,
+                cached_answers,
+                cached_output_tokens,
+                min_hit_score,
+                full_hybrid,
+                full_fp,
+                full_probe,
+                emb_fail_open,
+                any_ce_triggered,
+                any_roi_bypassed,
+                skip_composite_writeback,
+                total_embed_ms,
+                total_rerank_ms,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                if assessment.was_decontextualized && assessment.tier == CacheTier::L2GlobalShared {
+                    self.counters
+                        .decontextualized_promotions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let fused = DualTrackFusionEngine::fuse_with_optional_slm(
+                    &dag,
+                    &cached_answers,
+                    hit_nodes.len(),
+                    0,
+                    Some(self.slm.as_ref()),
+                    &config.local_decoder_base_url,
+                    &config.local_decoder_model,
+                )
+                .await;
+                match assessment.tier {
+                    CacheTier::L1Private => {
+                        self.counters
+                            .l1_private_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheTier::L2GlobalShared => {
+                        self.counters.l2_global_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheTier::Bypass => {}
+                }
+                self.counters
+                    .dag_full_assembly_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .dag_partial_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                let out_est = estimate_tokens(&fused.text).max(cached_output_tokens);
+                let active_model = resolve_active_model(scope, upstream_context, config);
+                if !skip_composite_writeback {
+                    let _ = self
+                        .store_atomic(
+                            &assessment,
+                            assessment.content_key_query.as_str(),
+                            &fused.text,
+                            Some("stop"),
+                            false,
+                            None,
+                            scope.expects_json,
+                            full_hybrid.dense,
+                            full_hybrid.sparse,
+                            &full_fp,
+                            &active_model,
+                            prompt_tokens_est,
+                            out_est,
+                            config,
+                        )
+                        .await;
+                }
+                self.roi_gate
+                    .observe_output_tokens(&assessment.effective_namespace, out_est);
+                self.record_token_totals(prompt_tokens_est, out_est, 0, 0, t0);
+                let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                Ok(SharedStreamPlan::Immediate(SharedGatewayOutcome {
+                    response_text: fused.text,
+                    route: RouteTier::LocalDirect,
+                    cache_tier: assessment.tier,
+                    namespace: assessment.effective_namespace,
+                    guard_reason: BypassReason::None,
+                    writeback_skipped: skip_composite_writeback,
+                    was_partial_hit: true,
+                    was_coalesced: false,
+                    was_decontextualized: assessment.was_decontextualized,
+                    dag_node_count: dag.nodes.len(),
+                    dag_cached_nodes: hit_nodes.len(),
+                    dag_miss_nodes: 0,
+                    similarity_score: round_n(min_hit_score, 4),
+                    risk_score: round_n((1.0 - min_hit_score).max(0.0), 4),
+                    lambda_t: full_probe.active_lambda,
+                    prompt_tokens_est,
+                    output_tokens_est: out_est,
+                    upstream_prompt_tokens: 0,
+                    upstream_output_tokens: 0,
+                    upstream_cached_tokens: 0,
+                    path_b_anchor_tokens: 0,
+                    tokens_saved_est: prompt_tokens_est + out_est,
+                    output_tokens_saved_est: out_est,
+                    latency_ms,
+                    middleware_overhead_ms: latency_ms,
+                    embed_ms: round_n(total_embed_ms, 2),
+                    rerank_ms: round_n(total_rerank_ms, 2),
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
+                    tool_calls: None,
+                    finish_reason: Some("stop".to_string()),
+                    fail_open_triggered: emb_fail_open,
+                    decision_stage: "DAG_FULL_ASSEMBLY",
+                    reranker_triggered: any_ce_triggered,
+                    reranker_score: full_probe.reranker_score,
+                    roi_gate_bypassed: any_roi_bypassed,
+                    dag_decision: Some("DAG_FULL_ASSEMBLY"),
+                }))
+            }
+            StreamLookupResult::DagDeltaPartialHit {
+                assessment,
+                dag,
+                node_volatile,
+                hit_nodes,
+                miss_nodes,
+                cached_answers,
+                full_hybrid,
+                full_fp,
+                full_probe,
+                emb_fail_open,
+                any_ce_triggered,
+                skip_composite_writeback,
+                total_embed_ms,
+                total_rerank_ms,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let active_model = resolve_active_model(scope, upstream_context, config);
+                let atomic_ns = shared_atomic_namespace(scope);
+                let dag_len = dag.nodes.len();
+                let dag_energy = dag.coherence_energy;
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                if scope.has_tools {
+                    let prefix_tool_ctx = if config.enable_tool_partial_delta_hint
+                        && upstream_context
+                            .and_then(|c| c.tool_choice.as_ref())
+                            .and_then(|v| v.as_str())
+                            != Some("required")
+                    {
+                        build_prefix_safe_tool_delta_context(
+                            upstream_context,
+                            &dag,
+                            &cached_answers,
+                            &hit_nodes,
+                        )
+                    } else {
+                        None
+                    };
+                    let used_prefix_hint = prefix_tool_ctx.is_some();
+                    if used_prefix_hint {
+                        self.counters
+                            .dag_partial_delta_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .dag_partial_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
+                        assessment: assessment.clone(),
+                        shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
+                            && atomic_ns != assessment.effective_namespace)
+                            .then_some(atomic_ns.clone()),
+                        effective_query: assessment.content_key_query.clone(),
+                        embedding: full_hybrid.dense.clone(),
+                        sparse_weights: full_hybrid.sparse.clone(),
+                        fp: full_fp.clone(),
+                        expects_json: scope.expects_json,
+                        model_version: active_model.clone(),
+                        near_miss: full_probe.near_miss.clone(),
+                        write_atomic: true,
+                        trajectory_target: None,
+                        atomize_dag: Some(DetachedAtomizeContext {
+                            dag,
+                            node_volatile,
+                            assessment: assessment.clone(),
+                            atomic_ns,
+                            expects_json: scope.expects_json,
+                            model_version: active_model,
+                        }),
+                    });
+                    return Ok(SharedStreamPlan::LiveSingleflight(
+                        self.spawn_direct_live_stream(
+                            raw_query.to_string(),
+                            prefix_tool_ctx.or_else(|| upstream_context.cloned()),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            wb_ctx,
+                            Vec::new(),
+                            if used_prefix_hint {
+                                RouteTier::SurgicalPatch
+                            } else {
+                                RouteTier::FullOracle
+                            },
+                            assessment.tier,
+                            assessment.effective_namespace,
+                            BypassReason::None,
+                            if used_prefix_hint {
+                                "DAG_TOOL_PREFIX_DELTA"
+                            } else {
+                                "FALLBACK_FULL_ORACLE"
+                            },
+                            skip_composite_writeback,
+                            used_prefix_hint,
+                            assessment.was_decontextualized,
+                            emb_fail_open,
+                            any_ce_triggered,
+                            full_probe.reranker_score,
+                            dag_len,
+                            hit_nodes.len(),
+                            miss_nodes.len(),
+                            Some(if used_prefix_hint {
+                                "DAG_TOOL_PREFIX_DELTA"
+                            } else {
+                                "FALLBACK_FULL_ORACLE"
+                            }),
+                            round_n(dag_energy, 4),
+                            full_probe.active_lambda,
+                            prompt_tokens_est,
+                            mw_ms,
+                            round_n(total_embed_ms, 2),
+                            round_n(total_rerank_ms, 2),
+                            include_usage,
+                        ),
+                    ));
+                }
+
+                // Tool-free streaming partial-hit: emit cached static answers as immediate prefill
+                // chunks and stream ONLY the delta prompt live from upstream!
+                let delta_prompt =
+                    DualTrackFusionEngine::build_delta_prompt(&dag, &cached_answers, &miss_nodes);
+                let delta_ctx =
+                    build_delta_upstream_context(upstream_context, &delta_prompt, &active_model);
+                let mut prefill_chunks = Vec::new();
+                for &nid in &hit_nodes {
+                    if let Some(ans) = cached_answers.get(&nid) {
+                        let trimmed = ans.trim();
+                        if !trimmed.is_empty() {
+                            prefill_chunks.push(format!("{trimmed}\n\n"));
+                        }
+                    }
+                }
+                let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
+                    assessment: assessment.clone(),
+                    shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
+                        && atomic_ns != assessment.effective_namespace)
+                        .then_some(atomic_ns.clone()),
+                    effective_query: assessment.content_key_query.clone(),
+                    embedding: full_hybrid.dense.clone(),
+                    sparse_weights: full_hybrid.sparse.clone(),
+                    fp: full_fp.clone(),
+                    expects_json: scope.expects_json,
+                    model_version: active_model.clone(),
+                    near_miss: full_probe.near_miss.clone(),
+                    write_atomic: true,
+                    trajectory_target: None,
+                    atomize_dag: Some(DetachedAtomizeContext {
+                        dag,
+                        node_volatile,
+                        assessment: assessment.clone(),
+                        atomic_ns,
+                        expects_json: scope.expects_json,
+                        model_version: active_model,
+                    }),
+                });
+                self.counters
+                    .dag_partial_delta_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .dag_partial_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(SharedStreamPlan::LiveSingleflight(
+                    self.spawn_direct_live_stream(
+                        delta_prompt,
+                        delta_ctx,
+                        config.clone(),
+                        Arc::clone(reference_qa),
+                        wb_ctx,
+                        prefill_chunks,
+                        RouteTier::SurgicalPatch,
+                        assessment.tier,
+                        assessment.effective_namespace,
+                        BypassReason::None,
+                        "DAG_PARTIAL_DELTA",
+                        skip_composite_writeback,
+                        true,
+                        assessment.was_decontextualized,
+                        emb_fail_open,
+                        any_ce_triggered,
+                        full_probe.reranker_score,
+                        dag_len,
+                        hit_nodes.len(),
+                        miss_nodes.len(),
+                        Some("DAG_PARTIAL_DELTA"),
+                        round_n(dag_energy, 4),
+                        full_probe.active_lambda,
+                        prompt_tokens_est,
+                        mw_ms,
+                        round_n(total_embed_ms, 2),
+                        round_n(total_rerank_ms, 2),
+                        include_usage,
+                    ),
+                ))
+            }
+            StreamLookupResult::DagFullBypass {
+                assessment,
+                dag,
+                node_volatile,
+                norm_reason,
+                full_hybrid,
+                full_fp,
+                full_probe,
+                emb_fail_open,
+                any_ce_triggered,
+                skip_composite_writeback,
+                total_embed_ms,
+                total_rerank_ms,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                *self
+                    .counters
+                    .dag_fallback_counts
+                    .entry(norm_reason.to_string())
+                    .or_insert(0) += 1;
+                let effective_query = assessment.content_key_query.clone();
+                let atomic_ns = shared_atomic_namespace(scope);
+                let active_model = resolve_active_model(scope, upstream_context, config);
+                let dag_len = dag.nodes.len();
+                let dag_energy = dag.coherence_energy;
+                let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
+                    assessment: assessment.clone(),
+                    shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
+                        && atomic_ns != assessment.effective_namespace)
+                        .then_some(atomic_ns.clone()),
+                    effective_query: effective_query.clone(),
+                    embedding: full_hybrid.dense.clone(),
+                    sparse_weights: full_hybrid.sparse.clone(),
+                    fp: full_fp.clone(),
+                    expects_json: scope.expects_json,
+                    model_version: active_model.clone(),
+                    near_miss: full_probe.near_miss.clone(),
+                    write_atomic: true,
+                    trajectory_target: None,
+                    atomize_dag: Some(DetachedAtomizeContext {
+                        dag,
+                        node_volatile,
+                        assessment: assessment.clone(),
+                        atomic_ns,
+                        expects_json: scope.expects_json,
+                        model_version: active_model,
+                    }),
+                });
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                if !config.enable_semantic_singleflight || skip_composite_writeback {
+                    return Ok(SharedStreamPlan::LiveSingleflight(
+                        self.spawn_direct_live_stream(
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            wb_ctx,
+                            Vec::new(),
+                            RouteTier::FullOracle,
+                            assessment.tier,
+                            assessment.effective_namespace,
+                            BypassReason::None,
+                            full_probe.decision_stage,
+                            skip_composite_writeback,
+                            false,
+                            assessment.was_decontextualized,
+                            emb_fail_open,
+                            any_ce_triggered,
+                            full_probe.reranker_score,
+                            dag_len,
+                            0,
+                            dag_len,
+                            Some("FALLBACK_FULL_ORACLE"),
+                            round_n(dag_energy.max(0.5), 4),
+                            full_probe.active_lambda,
+                            prompt_tokens_est,
+                            mw_ms,
+                            round_n(total_embed_ms, 2),
+                            round_n(total_rerank_ms, 2),
+                            include_usage,
+                        ),
+                    ));
+                }
+
+                let bucket_key = SemanticSingleflight::compute_lsh_bucket_key(
+                    &assessment.effective_namespace,
+                    &full_hybrid.dense,
+                    u64::from(full_fp.polarity_mask),
+                    full_fp.numeric_sig,
+                );
+                let sym_hash = fnv1a32(&format!(
+                    "{}::{:?}::{:?}",
+                    full_fp.numeric_sig, full_fp.math_operators, full_fp.numbers
+                )) as u64;
+                let sig = InFlightSignature {
+                    bucket_key,
+                    canonical_query: canonical_cache_key(&effective_query),
+                    embedding: full_hybrid.dense.clone(),
+                    symbolic_hash: sym_hash,
+                };
+                let sf_thresh = config.l2_similarity_threshold.max(0.86);
+                let q_vec = full_hybrid.dense;
+                match self.singleflight.acquire(sig, |leader| {
+                    leader.symbolic_hash == sym_hash
+                        && cosine_sim_f32(&leader.embedding, &q_vec) >= sf_thresh
+                }) {
+                    FlightTicket::Leader(guard, rx) => {
+                        self.spawn_detached_singleflight_leader(
+                            guard,
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            wb_ctx,
+                        );
+                        Ok(SharedStreamPlan::LiveSingleflight(
+                            SharedStreamSubscription {
+                                prefill_chunks: Vec::new(),
+                                rx,
+                                route: RouteTier::FullOracle,
+                                cache_tier: assessment.tier,
+                                namespace: assessment.effective_namespace,
+                                guard_reason: BypassReason::None,
+                                decision_stage: full_probe.decision_stage,
+                                writeback_skipped: false,
+                                was_partial_hit: false,
+                                was_coalesced: false,
+                                was_decontextualized: assessment.was_decontextualized,
+                                fail_open_triggered: emb_fail_open,
+                                reranker_triggered: any_ce_triggered,
+                                reranker_score: full_probe.reranker_score,
+                                dag_node_count: dag_len,
+                                dag_cached_nodes: 0,
+                                dag_miss_nodes: dag_len,
+                                dag_decision: Some("FALLBACK_FULL_ORACLE"),
+                                risk_score: round_n(dag_energy.max(0.5), 4),
+                                lambda_t: full_probe.active_lambda,
+                                prompt_tokens_est,
+                                middleware_overhead_ms: mw_ms,
+                                embed_ms: round_n(total_embed_ms, 2),
+                                rerank_ms: round_n(total_rerank_ms, 2),
+                                include_usage,
+                                singleflight: Arc::clone(&self.singleflight),
+                            },
+                        ))
+                    }
+                    FlightTicket::Follower(prefill_chunks, rx) => Ok(
+                        SharedStreamPlan::LiveSingleflight(SharedStreamSubscription {
+                            prefill_chunks,
+                            rx,
+                            route: RouteTier::LocalDirect,
+                            cache_tier: assessment.tier,
+                            namespace: assessment.effective_namespace,
+                            guard_reason: BypassReason::None,
+                            decision_stage: "HIT_SINGLEFLIGHT",
+                            writeback_skipped: false,
+                            was_partial_hit: false,
+                            was_coalesced: true,
+                            was_decontextualized: assessment.was_decontextualized,
+                            fail_open_triggered: emb_fail_open,
+                            reranker_triggered: any_ce_triggered,
+                            reranker_score: full_probe.reranker_score,
+                            dag_node_count: dag_len,
+                            dag_cached_nodes: dag_len,
+                            dag_miss_nodes: 0,
+                            dag_decision: Some("FALLBACK_FULL_ORACLE"),
+                            risk_score: 0.0,
+                            lambda_t: full_probe.active_lambda,
+                            prompt_tokens_est,
+                            middleware_overhead_ms: mw_ms,
+                            embed_ms: round_n(total_embed_ms, 2),
+                            rerank_ms: round_n(total_rerank_ms, 2),
+                            include_usage,
+                            singleflight: Arc::clone(&self.singleflight),
+                        }),
+                    ),
+                }
+            }
+            StreamLookupResult::AtomicMiss {
+                assessment,
+                full_hybrid,
+                full_fp,
+                full_probe,
+                emb_fail_open,
+                raw_probe_volatile,
+                total_embed_ms,
+                total_rerank_ms,
+            } => {
+                self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                if emb_fail_open {
+                    self.counters
+                        .fail_open_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let effective_query = assessment.content_key_query.clone();
                 let atomic_ns = shared_atomic_namespace(scope);
                 let active_model = resolve_active_model(scope, upstream_context, config);
                 let trajectory_target = scope.multi_turn_context.as_ref().and_then(|_| {
@@ -4113,62 +6132,153 @@ impl SharedKvGateway {
                         upstream_context,
                     )
                 });
-                let wb_ctx = DetachedWritebackContext {
+                let wb_ctx = (!raw_probe_volatile).then(|| DetachedWritebackContext {
                     assessment: assessment.clone(),
                     shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
                         && atomic_ns != assessment.effective_namespace)
                         .then_some(atomic_ns),
-                    effective_query: effective_query.to_string(),
-                    embedding: full_hybrid.dense,
-                    sparse_weights: full_hybrid.sparse,
-                    fp: full_fp,
+                    effective_query: effective_query.clone(),
+                    embedding: full_hybrid.dense.clone(),
+                    sparse_weights: full_hybrid.sparse.clone(),
+                    fp: full_fp.clone(),
                     expects_json: scope.expects_json,
                     model_version: active_model,
-                    near_miss: full_probe.near_miss,
+                    near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
                     trajectory_target,
-                };
-                self.spawn_detached_singleflight_leader(
-                    guard,
-                    raw_query.to_string(),
-                    upstream_context.cloned(),
-                    config.clone(),
-                    Arc::clone(reference_qa),
-                    Some(wb_ctx),
+                    atomize_dag: None,
+                });
+                let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+                if !config.enable_semantic_singleflight || raw_probe_volatile {
+                    return Ok(SharedStreamPlan::LiveSingleflight(
+                        self.spawn_direct_live_stream(
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            wb_ctx,
+                            Vec::new(),
+                            RouteTier::FullOracle,
+                            assessment.tier,
+                            assessment.effective_namespace,
+                            BypassReason::None,
+                            full_probe.decision_stage,
+                            raw_probe_volatile,
+                            false,
+                            assessment.was_decontextualized,
+                            emb_fail_open,
+                            full_probe.reranker_triggered,
+                            full_probe.reranker_score,
+                            1,
+                            0,
+                            1,
+                            None,
+                            round_n(full_probe.best_fused_risk, 4),
+                            full_probe.active_lambda,
+                            prompt_tokens_est,
+                            mw_ms,
+                            round_n(total_embed_ms, 2),
+                            round_n(total_rerank_ms, 2),
+                            include_usage,
+                        ),
+                    ));
+                }
+
+                let bucket_key = SemanticSingleflight::compute_lsh_bucket_key(
+                    &assessment.effective_namespace,
+                    &full_hybrid.dense,
+                    u64::from(full_fp.polarity_mask),
+                    full_fp.numeric_sig,
                 );
-                Ok(SharedStreamPlan::LiveSingleflight(
-                    SharedStreamSubscription {
-                        prefill_chunks: Vec::new(),
-                        rx,
-                        route: RouteTier::FullOracle,
-                        cache_tier: assessment.tier,
-                        namespace: assessment.effective_namespace,
-                        guard_reason: BypassReason::None,
-                        was_coalesced: false,
-                        risk_score: round_n(full_probe.best_fused_risk, 4),
-                        lambda_t: full_probe.active_lambda,
-                        prompt_tokens_est,
-                        include_usage,
-                        singleflight: Arc::clone(&self.singleflight),
-                    },
-                ))
+                let sym_hash = fnv1a32(&format!(
+                    "{}::{:?}::{:?}",
+                    full_fp.numeric_sig, full_fp.math_operators, full_fp.numbers
+                )) as u64;
+                let sig = InFlightSignature {
+                    bucket_key,
+                    canonical_query: canonical_cache_key(&effective_query),
+                    embedding: full_hybrid.dense.clone(),
+                    symbolic_hash: sym_hash,
+                };
+                let sf_thresh = config.l2_similarity_threshold.max(0.86);
+                let q_vec = full_hybrid.dense;
+
+                match self.singleflight.acquire(sig, |leader| {
+                    leader.symbolic_hash == sym_hash
+                        && cosine_sim_f32(&leader.embedding, &q_vec) >= sf_thresh
+                }) {
+                    FlightTicket::Leader(guard, rx) => {
+                        self.spawn_detached_singleflight_leader(
+                            guard,
+                            raw_query.to_string(),
+                            upstream_context.cloned(),
+                            config.clone(),
+                            Arc::clone(reference_qa),
+                            wb_ctx,
+                        );
+                        Ok(SharedStreamPlan::LiveSingleflight(
+                            SharedStreamSubscription {
+                                prefill_chunks: Vec::new(),
+                                rx,
+                                route: RouteTier::FullOracle,
+                                cache_tier: assessment.tier,
+                                namespace: assessment.effective_namespace,
+                                guard_reason: BypassReason::None,
+                                decision_stage: full_probe.decision_stage,
+                                writeback_skipped: false,
+                                was_partial_hit: false,
+                                was_coalesced: false,
+                                was_decontextualized: assessment.was_decontextualized,
+                                fail_open_triggered: emb_fail_open,
+                                reranker_triggered: full_probe.reranker_triggered,
+                                reranker_score: full_probe.reranker_score,
+                                dag_node_count: 1,
+                                dag_cached_nodes: 0,
+                                dag_miss_nodes: 1,
+                                dag_decision: None,
+                                risk_score: round_n(full_probe.best_fused_risk, 4),
+                                lambda_t: full_probe.active_lambda,
+                                prompt_tokens_est,
+                                middleware_overhead_ms: mw_ms,
+                                embed_ms: round_n(total_embed_ms, 2),
+                                rerank_ms: round_n(total_rerank_ms, 2),
+                                include_usage,
+                                singleflight: Arc::clone(&self.singleflight),
+                            },
+                        ))
+                    }
+                    FlightTicket::Follower(prefill_chunks, rx) => Ok(
+                        SharedStreamPlan::LiveSingleflight(SharedStreamSubscription {
+                            prefill_chunks,
+                            rx,
+                            route: RouteTier::LocalDirect,
+                            cache_tier: assessment.tier,
+                            namespace: assessment.effective_namespace,
+                            guard_reason: BypassReason::None,
+                            decision_stage: "HIT_SINGLEFLIGHT",
+                            writeback_skipped: false,
+                            was_partial_hit: false,
+                            was_coalesced: true,
+                            was_decontextualized: assessment.was_decontextualized,
+                            fail_open_triggered: emb_fail_open,
+                            reranker_triggered: full_probe.reranker_triggered,
+                            reranker_score: full_probe.reranker_score,
+                            dag_node_count: 1,
+                            dag_cached_nodes: 1,
+                            dag_miss_nodes: 0,
+                            dag_decision: None,
+                            risk_score: 0.0,
+                            lambda_t: full_probe.active_lambda,
+                            prompt_tokens_est,
+                            middleware_overhead_ms: mw_ms,
+                            embed_ms: round_n(total_embed_ms, 2),
+                            rerank_ms: round_n(total_rerank_ms, 2),
+                            include_usage,
+                            singleflight: Arc::clone(&self.singleflight),
+                        }),
+                    ),
+                }
             }
-            FlightTicket::Follower(prefill_chunks, rx) => Ok(SharedStreamPlan::LiveSingleflight(
-                SharedStreamSubscription {
-                    prefill_chunks,
-                    rx,
-                    route: RouteTier::LocalDirect,
-                    cache_tier: assessment.tier,
-                    namespace: assessment.effective_namespace,
-                    guard_reason: BypassReason::None,
-                    was_coalesced: true,
-                    risk_score: 0.0,
-                    lambda_t: full_probe.active_lambda,
-                    prompt_tokens_est,
-                    include_usage,
-                    singleflight: Arc::clone(&self.singleflight),
-                },
-            )),
         }
     }
 
@@ -4850,6 +6960,8 @@ mod tests {
                 prompt_tokens: Some(16),
                 completion_tokens: Some(24),
                 upstream_cached_tokens: 0,
+                upstream_ttft_ms: 0.0,
+                upstream_total_ms: 0.0,
             }
         }
     }
@@ -5031,5 +7143,105 @@ mod tests {
         assert_eq!(stats.dag_full_assembly_hits, 1);
         assert_eq!(stats.dag_partial_delta_hits, 2);
         assert_eq!(stats.dag_composed_hits, 3);
+    }
+
+    #[tokio::test]
+    async fn streaming_bypass_and_disabled_singleflight_never_fake_stream() {
+        let cfg = EdkvmConfig {
+            enable_semantic_singleflight: false,
+            ..Default::default()
+        };
+        let oracle: Arc<dyn OraclePort> = Arc::new(CompositeOracleAdapter::new(cfg.stalk_dim));
+        let slm: Arc<dyn SlmRendererPort> = Arc::new(ReqwestSlmRenderer::new());
+        let gw = Arc::new(SharedKvGateway::new(&cfg, oracle, slm));
+        let ref_qa = Arc::new(BTreeMap::new());
+
+        // 1. Hard Bypass (high temperature) MUST return LiveSingleflight, never Immediate.
+        let mut bypass_scope = RequestScope::from_metadata(Some("t1"), Some("u1"), None);
+        bypass_scope.temperature = Some(0.9);
+        let plan_bypass = gw
+            .handle_chat_query_stream(
+                "Write a poem about Rust.",
+                &bypass_scope,
+                None,
+                true,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("bypass stream plan");
+        match plan_bypass {
+            SharedStreamPlan::LiveSingleflight(sub) => {
+                assert_eq!(sub.decision_stage, "BYPASS");
+                assert_eq!(sub.cache_tier, CacheTier::Bypass);
+                assert!(sub.middleware_overhead_ms < 50.0);
+                let payload = await_singleflight_completion(sub.rx)
+                    .await
+                    .expect("live bypass completes");
+                assert!(!payload.answer.is_empty());
+            }
+            SharedStreamPlan::Immediate(_) => {
+                panic!("Bypass stream must NEVER degrade into Immediate fake-streaming!");
+            }
+        }
+
+        // 2. Atomic miss with enable_semantic_singleflight=false MUST also return LiveSingleflight!
+        let normal_scope = RequestScope::from_metadata(Some("t1"), Some("u1"), None);
+        let plan_miss = gw
+            .handle_chat_query_stream(
+                "Explain zero-copy networking in Rust.",
+                &normal_scope,
+                None,
+                true,
+                &cfg,
+                &ref_qa,
+            )
+            .await
+            .expect("non-sf miss stream plan");
+        match plan_miss {
+            SharedStreamPlan::LiveSingleflight(sub) => {
+                assert_eq!(sub.route, RouteTier::FullOracle);
+                let payload = await_singleflight_completion(sub.rx)
+                    .await
+                    .expect("live non-sf completes");
+                assert!(!payload.answer.is_empty());
+            }
+            SharedStreamPlan::Immediate(_) => {
+                panic!("Non-singleflight miss must NEVER degrade into Immediate fake-streaming!");
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_safe_tool_delta_context_preserves_prefix_messages_and_tools_identically() {
+        let outer = UpstreamChatContext {
+            model: Some("gemini-4-hydrogen-low".to_string()),
+            messages: vec![
+                serde_json::json!({"role": "system", "content": "System prompt prefix."}),
+                serde_json::json!({"role": "user", "content": "Turn 1"}),
+                serde_json::json!({"role": "assistant", "content": "Turn 1 answer"}),
+                serde_json::json!({"role": "user", "content": "1. Who wrote Dream of the Red Chamber? 2. What is today's date?"}),
+            ],
+            tools: Some(vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "get_date", "parameters": {"type": "object"}}
+            })]),
+            prompt_cache_key: Some("edkvm:sess-42".to_string()),
+            ..Default::default()
+        };
+        let dag = CausalDagDecomposer::decompose(
+            "1. Who wrote Dream of the Red Chamber? 2. What is today's date?",
+        );
+        let mut cached = BTreeMap::new();
+        cached.insert(0_usize, "Cao Xueqin".to_string());
+        let patched = build_prefix_safe_tool_delta_context(Some(&outer), &dag, &cached, &[0])
+            .expect("prefix-safe tool context");
+        assert_eq!(patched.tools, outer.tools);
+        assert_eq!(patched.prompt_cache_key, outer.prompt_cache_key);
+        assert_eq!(patched.messages[0], outer.messages[0]);
+        assert_eq!(patched.messages[1], outer.messages[1]);
+        assert_eq!(patched.messages[2], outer.messages[2]);
+        let last_content = patched.messages[3]["content"].as_str().unwrap();
+        assert!(last_content.contains("Cao Xueqin"));
     }
 }

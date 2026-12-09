@@ -734,6 +734,12 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ error: { message: 'not found' } }));
 });
 
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.on('connection', (socket) => {
+  socket.setNoDelay(true);
+});
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(
     `[ONNX-Stage2] Listening on http://127.0.0.1:${PORT}/rerank ` +

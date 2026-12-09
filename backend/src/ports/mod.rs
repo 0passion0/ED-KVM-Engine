@@ -21,6 +21,8 @@ pub struct OracleResult {
     pub prompt_tokens: Option<usize>,
     pub completion_tokens: Option<usize>,
     pub upstream_cached_tokens: usize,
+    pub upstream_ttft_ms: f64,
+    pub upstream_total_ms: f64,
 }
 
 /// Optional full multi-turn / tool-calling OpenAI context forwarded on Oracle passthrough.
@@ -43,6 +45,9 @@ pub struct UpstreamChatContext {
     pub n: Option<usize>,
     pub stream_options: Option<serde_json::Value>,
     pub user: Option<String>,
+    pub prompt_cache_key: Option<String>,
+    pub parallel_tool_calls: Option<bool>,
+    pub extra_body: BTreeMap<String, serde_json::Value>,
 }
 
 /// Runtime parameters passed to the upstream Oracle port.

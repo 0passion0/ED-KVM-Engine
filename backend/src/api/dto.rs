@@ -90,7 +90,7 @@ impl ChatContentInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageInput {
     pub role: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<ChatContentInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -98,6 +98,12 @@ pub struct ChatMessageInput {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(
+        flatten,
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Incoming `POST /v1/chat/completions` payload supporting OpenAI protocol contracts, Agent tools & tenant scoping.
@@ -137,8 +143,14 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<serde_json::Value>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default, alias = "tenantId")]
     pub tenant_id: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Assistant message returned inside `ChatCompletionResponse`.
@@ -205,6 +217,18 @@ pub struct EdkvmResponseMeta {
     pub roi_gate_bypassed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dag_decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middleware_overhead_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embed_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rerank_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_ttft_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_total_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_cached_tokens: Option<usize>,
 }
 
 /// Non-streaming `POST /v1/chat/completions` JSON response.

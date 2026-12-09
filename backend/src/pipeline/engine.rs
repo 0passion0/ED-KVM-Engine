@@ -766,6 +766,15 @@ impl EdkvmEngine {
         if let Some(v) = partial.stage2_top2_margin {
             self.config.stage2_top2_margin = v;
         }
+        if let Some(v) = partial.cache_lookup_budget_ms {
+            self.config.cache_lookup_budget_ms = v;
+        }
+        if let Some(v) = partial.auto_prompt_cache_key {
+            self.config.auto_prompt_cache_key = v;
+        }
+        if let Some(v) = partial.enable_tool_partial_delta_hint {
+            self.config.enable_tool_partial_delta_hint = v;
+        }
 
         self.config.clamp_invariants();
         self.crc.alpha = self.config.alpha;
@@ -1793,6 +1802,8 @@ impl EdkvmEngine {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         };
 
         let opts = TttUpdateOptions {

@@ -199,6 +199,8 @@ impl OraclePort for HybridOracleAdapter {
             prompt_tokens: None,
             completion_tokens: None,
             upstream_cached_tokens: 0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
         }
     }
 

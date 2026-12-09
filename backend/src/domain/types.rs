@@ -613,6 +613,12 @@ pub struct EdkvmConfig {
     pub stage2_early_exit_entail: f64,
     #[serde(default = "default_stage2_top2_margin")]
     pub stage2_top2_margin: f64,
+    #[serde(default = "default_cache_lookup_budget_ms")]
+    pub cache_lookup_budget_ms: u64,
+    #[serde(default)]
+    pub auto_prompt_cache_key: bool,
+    #[serde(default)]
+    pub enable_tool_partial_delta_hint: bool,
 }
 
 fn default_embedding_model() -> String {
@@ -741,6 +747,10 @@ fn default_stage2_early_exit_entail() -> f64 {
 
 fn default_stage2_top2_margin() -> f64 {
     0.04
+}
+
+fn default_cache_lookup_budget_ms() -> u64 {
+    2_000
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -900,6 +910,10 @@ impl Default for EdkvmConfig {
                 .unwrap_or_else(default_stage2_early_exit_entail),
             stage2_top2_margin: env_parse("EDKVM_STAGE2_TOP2_MARGIN")
                 .unwrap_or_else(default_stage2_top2_margin),
+            cache_lookup_budget_ms: env_parse("EDKVM_CACHE_LOOKUP_BUDGET_MS")
+                .unwrap_or_else(default_cache_lookup_budget_ms),
+            auto_prompt_cache_key: env_bool("EDKVM_AUTO_PROMPT_CACHE_KEY", false),
+            enable_tool_partial_delta_hint: env_bool("EDKVM_ENABLE_TOOL_PARTIAL_DELTA_HINT", false),
         };
         cfg.clamp_invariants();
         cfg
@@ -944,6 +958,9 @@ impl EdkvmConfig {
         cfg.reranker_timeout_ms = env_parse("EDKVM_RERANKER_TIMEOUT_MS").unwrap_or(500);
         cfg.crc_risk_threshold = env_parse("EDKVM_CRC_RISK_THRESHOLD").unwrap_or(0.22);
         cfg.crc_fast_risk_threshold = env_parse("EDKVM_CRC_FAST_RISK_THRESHOLD").unwrap_or(0.12);
+        cfg.cache_lookup_budget_ms = env_parse("EDKVM_CACHE_LOOKUP_BUDGET_MS").unwrap_or(220);
+        cfg.auto_prompt_cache_key = env_bool("EDKVM_AUTO_PROMPT_CACHE_KEY", false);
+        cfg.enable_tool_partial_delta_hint = env_bool("EDKVM_ENABLE_TOOL_PARTIAL_DELTA_HINT", true);
         cfg.sqlite_path = env_nonempty("EDKVM_SQLITE_PATH").unwrap_or_else(|| {
             format!(
                 "{}/edkvm_audit.db",
@@ -1006,6 +1023,7 @@ impl EdkvmConfig {
         self.stage2_early_exit_contra = self.stage2_early_exit_contra.clamp(0.10, 0.95);
         self.stage2_early_exit_entail = self.stage2_early_exit_entail.clamp(0.01, 0.85);
         self.stage2_top2_margin = self.stage2_top2_margin.clamp(0.0, 0.25);
+        self.cache_lookup_budget_ms = self.cache_lookup_budget_ms.clamp(20, 30_000);
     }
 }
 
@@ -1084,6 +1102,9 @@ pub struct PartialEdkvmConfig {
     pub stage2_early_exit_contra: Option<f64>,
     pub stage2_early_exit_entail: Option<f64>,
     pub stage2_top2_margin: Option<f64>,
+    pub cache_lookup_budget_ms: Option<u64>,
+    pub auto_prompt_cache_key: Option<bool>,
+    pub enable_tool_partial_delta_hint: Option<bool>,
 }
 
 /// Adversarial benchmark dimension label.

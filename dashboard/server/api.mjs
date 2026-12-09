@@ -58,7 +58,13 @@ CREATE TABLE IF NOT EXISTS api_request_logs (
     finish_reason           TEXT,
     error_message           TEXT,
     estimated_cost_usd      REAL NOT NULL,
-    estimated_savings_usd   REAL NOT NULL
+    estimated_savings_usd   REAL NOT NULL,
+    upstream_cached_tokens  INTEGER NOT NULL DEFAULT 0,
+    middleware_overhead_ms  REAL NOT NULL DEFAULT 0.0,
+    embed_ms                REAL NOT NULL DEFAULT 0.0,
+    rerank_ms               REAL NOT NULL DEFAULT 0.0,
+    upstream_ttft_ms        REAL NOT NULL DEFAULT 0.0,
+    upstream_total_ms       REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_api_logs_created_at ON api_request_logs(created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_api_logs_account ON api_request_logs(account, created_at_ms DESC);
@@ -117,6 +123,9 @@ const CONFIG_KEYS = [
   'EDKVM_STAGE2_EARLY_EXIT_CONTRA',
   'EDKVM_STAGE2_EARLY_EXIT_ENTAIL',
   'EDKVM_STAGE2_TOP2_MARGIN',
+  'EDKVM_CACHE_LOOKUP_BUDGET_MS',
+  'EDKVM_AUTO_PROMPT_CACHE_KEY',
+  'EDKVM_ENABLE_TOOL_PARTIAL_DELTA_HINT',
 ];
 
 function stripQuotes(raw) {
@@ -336,6 +345,19 @@ function readDbMeta(dbPath, db) {
   return { path: dbPath, exists, sizeBytes, tableExists, rowCount, journalMode };
 }
 
+function getLogTableColumns(db) {
+  const cols = new Set();
+  if (!db) return cols;
+  try {
+    for (const row of db.prepare('PRAGMA table_info(api_request_logs)').all()) {
+      if (row?.name) cols.add(String(row.name));
+    }
+  } catch {
+    // ignore
+  }
+  return cols;
+}
+
 function queryOverview(dbPath, windowName) {
   const db = openReadOnlyDb(dbPath);
   const meta = readDbMeta(dbPath, db);
@@ -393,6 +415,8 @@ function queryOverview(dbPath, windowName) {
 
   try {
     const sinceMs = computeSinceMs(windowName);
+    const cols = getLogTableColumns(db);
+    const colOrZero = (name) => (cols.has(name) ? name : '0');
     const agg = db
       .prepare(
         `SELECT
@@ -412,6 +436,7 @@ function queryOverview(dbPath, windowName) {
           COALESCE(SUM(prompt_tokens), 0) AS promptTokens,
           COALESCE(SUM(completion_tokens), 0) AS completionTokens,
           COALESCE(SUM(cached_tokens), 0) AS cachedTokens,
+          COALESCE(SUM(${colOrZero('upstream_cached_tokens')}), 0) AS upstreamCachedTokens,
           COALESCE(SUM(output_tokens_saved), 0) AS outputTokensSaved,
           COALESCE(SUM(upstream_prompt_tokens), 0) AS upstreamPromptTokens,
           COALESCE(SUM(upstream_output_tokens), 0) AS upstreamOutputTokens,
@@ -419,6 +444,11 @@ function queryOverview(dbPath, windowName) {
           COALESCE(SUM(total_tokens), 0) AS totalTokens,
           COALESCE(AVG(latency_ms), 0) AS avgLatencyMs,
           COALESCE(AVG(ttft_ms), 0) AS avgTtftMs,
+          COALESCE(AVG(${colOrZero('middleware_overhead_ms')}), 0) AS avgMiddlewareMs,
+          COALESCE(AVG(${colOrZero('embed_ms')}), 0) AS avgEmbedMs,
+          COALESCE(AVG(${colOrZero('rerank_ms')}), 0) AS avgRerankMs,
+          COALESCE(AVG(${colOrZero('upstream_ttft_ms')}), 0) AS avgUpstreamTtftMs,
+          COALESCE(AVG(${colOrZero('upstream_total_ms')}), 0) AS avgUpstreamTotalMs,
           COALESCE(AVG(similarity_score), 0) AS avgSimilarity,
           COALESCE(AVG(CASE WHEN reranker_score IS NOT NULL THEN reranker_score END), 0) AS avgRerankerScore,
           COALESCE(AVG(risk_score), 0) AS avgRiskScore,
@@ -657,6 +687,7 @@ function queryOverview(dbPath, windowName) {
         promptTokens,
         completionTokens,
         cachedTokens,
+        upstreamCachedTokens: Number(agg?.upstreamCachedTokens || 0),
         outputTokensSaved,
         upstreamPromptTokens: Number(agg?.upstreamPromptTokens || 0),
         upstreamOutputTokens: Number(agg?.upstreamOutputTokens || 0),
@@ -667,6 +698,11 @@ function queryOverview(dbPath, windowName) {
         p95LatencyMs: percentile(latencies, 0.95),
         avgTtftMs: Number(agg?.avgTtftMs || 0),
         p95TtftMs: percentile(ttfts, 0.95),
+        avgMiddlewareMs: Number(agg?.avgMiddlewareMs || 0),
+        avgEmbedMs: Number(agg?.avgEmbedMs || 0),
+        avgRerankMs: Number(agg?.avgRerankMs || 0),
+        avgUpstreamTtftMs: Number(agg?.avgUpstreamTtftMs || 0),
+        avgUpstreamTotalMs: Number(agg?.avgUpstreamTotalMs || 0),
         avgSimilarity: Number(agg?.avgSimilarity || 0),
         avgRerankerScore: Number(agg?.avgRerankerScore || 0),
         avgRiskScore: Number(agg?.avgRiskScore || 0),
@@ -732,6 +768,9 @@ function queryLogs(dbPath, params) {
     const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM api_request_logs WHERE ${whereSql}`).get(...args);
     const total = Number(countRow?.cnt || 0);
 
+    const cols = getLogTableColumns(db);
+    const colAlias = (name, alias) => (cols.has(name) ? `${name} AS ${alias}` : `0 AS ${alias}`);
+
     const rows = db
       .prepare(
         `SELECT
@@ -752,6 +791,7 @@ function queryLogs(dbPath, params) {
           prompt_tokens AS promptTokens,
           completion_tokens AS completionTokens,
           cached_tokens AS cachedTokens,
+          ${colAlias('upstream_cached_tokens', 'upstreamCachedTokens')},
           output_tokens_saved AS outputTokensSaved,
           upstream_prompt_tokens AS upstreamPromptTokens,
           upstream_output_tokens AS upstreamOutputTokens,
@@ -759,6 +799,11 @@ function queryLogs(dbPath, params) {
           total_tokens AS totalTokens,
           latency_ms AS latencyMs,
           ttft_ms AS ttftMs,
+          ${colAlias('middleware_overhead_ms', 'middlewareOverheadMs')},
+          ${colAlias('embed_ms', 'embedMs')},
+          ${colAlias('rerank_ms', 'rerankMs')},
+          ${colAlias('upstream_ttft_ms', 'upstreamTtftMs')},
+          ${colAlias('upstream_total_ms', 'upstreamTotalMs')},
           route,
           cache_tier AS cacheTier,
           decision_stage AS decisionStage,

@@ -168,6 +168,8 @@ impl OraclePort for HardeningProbeOracle {
                     prompt_tokens: None,
                     completion_tokens: None,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
                 });
             }
             let has_tool_role = ctx
@@ -188,6 +190,8 @@ impl OraclePort for HardeningProbeOracle {
                     prompt_tokens: None,
                     completion_tokens: None,
                     upstream_cached_tokens: 0,
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
                 });
             }
         }
@@ -206,6 +210,8 @@ impl OraclePort for HardeningProbeOracle {
                 prompt_tokens: None,
                 completion_tokens: None,
                 upstream_cached_tokens: 0,
+                    upstream_ttft_ms: 0.0,
+                    upstream_total_ms: 0.0,
             });
         }
 
@@ -228,6 +234,8 @@ impl OraclePort for HardeningProbeOracle {
                 prompt_tokens: None,
                 completion_tokens: None,
                 upstream_cached_tokens: 0,
+                upstream_ttft_ms: 0.0,
+                upstream_total_ms: 0.0,
             });
         }
 
@@ -250,6 +258,8 @@ impl OraclePort for HardeningProbeOracle {
                 prompt_tokens: None,
                 completion_tokens: None,
                 upstream_cached_tokens: 0,
+                upstream_ttft_ms: 0.0,
+                upstream_total_ms: 0.0,
             });
         }
 

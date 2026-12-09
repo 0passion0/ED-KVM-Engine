@@ -28,6 +28,8 @@ pub struct SingleflightPayload {
     pub tool_calls: Option<Vec<serde_json::Value>>,
     pub writeback_admitted: bool,
     pub upstream_cached_tokens: usize,
+    pub upstream_ttft_ms: f64,
+    pub upstream_total_ms: f64,
 }
 
 /// Real-time streaming or terminal event emitted by a detached Singleflight Leader task.
@@ -337,6 +339,8 @@ mod tests {
                                 tool_calls: None,
                                 writeback_admitted: true,
                                 upstream_cached_tokens: 0,
+                                upstream_ttft_ms: 0.0,
+                                upstream_total_ms: 0.0,
                             });
                         });
                         await_singleflight_completion(rx)
@@ -421,6 +425,8 @@ mod tests {
                 tool_calls: None,
                 writeback_admitted: true,
                 upstream_cached_tokens: 0,
+                upstream_ttft_ms: 0.0,
+                upstream_total_ms: 0.0,
             });
         });
 
