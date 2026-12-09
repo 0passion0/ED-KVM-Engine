@@ -418,6 +418,12 @@ pub struct InvalidateRequest {
     pub model_version: Option<String>,
     #[serde(default)]
     pub reset_all: bool,
+    /// Optional target namespace for surgical eviction without bumping the global epoch.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional target key (normalized query or trajectory key) inside `namespace` for single-entry eviction.
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// Response payload for `POST /v1/admin/invalidate`.
@@ -428,6 +434,11 @@ pub struct InvalidateResponse {
     pub knowledge_epoch: u64,
     pub active_model_version: String,
     pub reset_all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_key: Option<String>,
+    pub removed_entries: usize,
 }
 
 /// Request payload for `POST /v1/edkvm/dag-preview`.

@@ -521,6 +521,7 @@ pub enum L2WriteRejectionReason {
     RefusalOrErrorTemplate,
     InvalidJsonFormat,
     ToolCallResponse,
+    ToolPolicyBlocked,
     ContainsPii,
 }
 
@@ -533,6 +534,7 @@ impl L2WriteRejectionReason {
             Self::RefusalOrErrorTemplate => "refusal_or_error_template",
             Self::InvalidJsonFormat => "invalid_json_format",
             Self::ToolCallResponse => "tool_call_response",
+            Self::ToolPolicyBlocked => "tool_policy_blocked",
             Self::ContainsPii => "contains_pii",
         }
     }
@@ -549,6 +551,50 @@ pub enum WriteAdmissionVerdict {
 pub struct WriteAdmissionGuard;
 
 impl WriteAdmissionGuard {
+    /// Enforce operator-configured protocol tool-name allowlist/denylist (`cache_tool_allowlist` /
+    /// `cache_tool_denylist`) over emitted OpenAI `tool_calls`. Returns `false` if any emitted
+    /// function name is explicitly denied or falls outside a non-empty allowlist.
+    pub fn is_tool_calls_permitted(tool_calls: &[serde_json::Value], config: &EdkvmConfig) -> bool {
+        if tool_calls.is_empty() {
+            return true;
+        }
+        let has_allow = !config.cache_tool_allowlist.is_empty();
+        let has_deny = !config.cache_tool_denylist.is_empty();
+        if !has_allow && !has_deny {
+            return true;
+        }
+        for tc in tool_calls {
+            let fn_name = tc
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if fn_name.is_empty() {
+                if has_allow {
+                    return false;
+                }
+                continue;
+            }
+            if has_deny
+                && config
+                    .cache_tool_denylist
+                    .iter()
+                    .any(|d| d.trim().eq_ignore_ascii_case(fn_name))
+            {
+                return false;
+            }
+            if has_allow
+                && !config
+                    .cache_tool_allowlist
+                    .iter()
+                    .any(|a| a.trim().eq_ignore_ascii_case(fn_name))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Evaluate protocol/structural admission without latent refusal probe (defaults `is_refusal = false`).
     pub fn evaluate(
         response_text: &str,

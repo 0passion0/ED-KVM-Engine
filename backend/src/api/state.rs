@@ -57,6 +57,11 @@ impl AppState {
             Arc::clone(&oracle),
             slm.clone(),
         ));
+        if auto_load_checkpoint {
+            if let Err(err) = shared_gateway.load_snapshot_sync(&config) {
+                warn!(error = %err, "failed to load shared cache snapshot");
+            }
+        }
         let _cluster_sync =
             shared_gateway.spawn_cluster_sync_loop(std::time::Duration::from_secs(1));
 

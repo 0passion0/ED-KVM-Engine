@@ -619,6 +619,20 @@ pub struct EdkvmConfig {
     pub auto_prompt_cache_key: bool,
     #[serde(default)]
     pub enable_tool_partial_delta_hint: bool,
+    #[serde(default)]
+    pub cache_tool_allowlist: Vec<String>,
+    #[serde(default)]
+    pub cache_tool_denylist: Vec<String>,
+    #[serde(default = "default_wal_compact_ops")]
+    pub wal_compact_ops: usize,
+    #[serde(default)]
+    pub shadow_audit_sample_rate: f64,
+    #[serde(default = "default_true")]
+    pub shadow_auto_heal_enabled: bool,
+    #[serde(default = "default_shadow_heal_divergence_threshold")]
+    pub shadow_heal_divergence_threshold: f64,
+    #[serde(default = "default_true")]
+    pub shadow_heal_in_place_refresh: bool,
 }
 
 fn default_embedding_model() -> String {
@@ -753,11 +767,30 @@ fn default_cache_lookup_budget_ms() -> u64 {
     2_000
 }
 
+fn default_wal_compact_ops() -> usize {
+    2_000
+}
+
+fn default_shadow_heal_divergence_threshold() -> f64 {
+    0.35
+}
+
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn env_csv_list(key: &str) -> Vec<String> {
+    env_nonempty(key)
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str) -> Option<T> {
@@ -914,6 +947,15 @@ impl Default for EdkvmConfig {
                 .unwrap_or_else(default_cache_lookup_budget_ms),
             auto_prompt_cache_key: env_bool("EDKVM_AUTO_PROMPT_CACHE_KEY", false),
             enable_tool_partial_delta_hint: env_bool("EDKVM_ENABLE_TOOL_PARTIAL_DELTA_HINT", false),
+            cache_tool_allowlist: env_csv_list("EDKVM_CACHE_TOOL_ALLOWLIST"),
+            cache_tool_denylist: env_csv_list("EDKVM_CACHE_TOOL_DENYLIST"),
+            wal_compact_ops: env_parse("EDKVM_WAL_COMPACT_OPS")
+                .unwrap_or_else(default_wal_compact_ops),
+            shadow_audit_sample_rate: env_parse("EDKVM_SHADOW_AUDIT_SAMPLE_RATE").unwrap_or(0.0),
+            shadow_auto_heal_enabled: env_bool("EDKVM_SHADOW_AUTO_HEAL_ENABLED", true),
+            shadow_heal_divergence_threshold: env_parse("EDKVM_SHADOW_HEAL_DIVERGENCE_THRESHOLD")
+                .unwrap_or_else(default_shadow_heal_divergence_threshold),
+            shadow_heal_in_place_refresh: env_bool("EDKVM_SHADOW_HEAL_IN_PLACE_REFRESH", true),
         };
         cfg.clamp_invariants();
         cfg
@@ -959,8 +1001,17 @@ impl EdkvmConfig {
         cfg.crc_risk_threshold = env_parse("EDKVM_CRC_RISK_THRESHOLD").unwrap_or(0.22);
         cfg.crc_fast_risk_threshold = env_parse("EDKVM_CRC_FAST_RISK_THRESHOLD").unwrap_or(0.12);
         cfg.cache_lookup_budget_ms = env_parse("EDKVM_CACHE_LOOKUP_BUDGET_MS").unwrap_or(220);
-        cfg.auto_prompt_cache_key = env_bool("EDKVM_AUTO_PROMPT_CACHE_KEY", false);
+        cfg.auto_prompt_cache_key = env_bool("EDKVM_AUTO_PROMPT_CACHE_KEY", true);
+        cfg.cache_tool_calls = env_bool("EDKVM_CACHE_TOOL_CALLS", true);
+        cfg.singleflight_keepalive_on_zero_receivers =
+            env_bool("EDKVM_SINGLEFLIGHT_KEEPALIVE", true);
         cfg.enable_tool_partial_delta_hint = env_bool("EDKVM_ENABLE_TOOL_PARTIAL_DELTA_HINT", true);
+        cfg.wal_compact_ops = env_parse("EDKVM_WAL_COMPACT_OPS").unwrap_or(1_500);
+        cfg.shadow_audit_sample_rate = env_parse("EDKVM_SHADOW_AUDIT_SAMPLE_RATE").unwrap_or(0.02);
+        cfg.shadow_auto_heal_enabled = env_bool("EDKVM_SHADOW_AUTO_HEAL_ENABLED", true);
+        cfg.shadow_heal_divergence_threshold = env_parse("EDKVM_SHADOW_HEAL_DIVERGENCE_THRESHOLD")
+            .unwrap_or_else(default_shadow_heal_divergence_threshold);
+        cfg.shadow_heal_in_place_refresh = env_bool("EDKVM_SHADOW_HEAL_IN_PLACE_REFRESH", true);
         cfg.sqlite_path = env_nonempty("EDKVM_SQLITE_PATH").unwrap_or_else(|| {
             format!(
                 "{}/edkvm_audit.db",
@@ -1024,6 +1075,10 @@ impl EdkvmConfig {
         self.stage2_early_exit_entail = self.stage2_early_exit_entail.clamp(0.01, 0.85);
         self.stage2_top2_margin = self.stage2_top2_margin.clamp(0.0, 0.25);
         self.cache_lookup_budget_ms = self.cache_lookup_budget_ms.clamp(20, 30_000);
+        self.wal_compact_ops = self.wal_compact_ops.clamp(16, 100_000);
+        self.shadow_audit_sample_rate = self.shadow_audit_sample_rate.clamp(0.0, 1.0);
+        self.shadow_heal_divergence_threshold =
+            self.shadow_heal_divergence_threshold.clamp(0.05, 0.95);
     }
 }
 
@@ -1105,6 +1160,13 @@ pub struct PartialEdkvmConfig {
     pub cache_lookup_budget_ms: Option<u64>,
     pub auto_prompt_cache_key: Option<bool>,
     pub enable_tool_partial_delta_hint: Option<bool>,
+    pub cache_tool_allowlist: Option<Vec<String>>,
+    pub cache_tool_denylist: Option<Vec<String>>,
+    pub wal_compact_ops: Option<usize>,
+    pub shadow_audit_sample_rate: Option<f64>,
+    pub shadow_auto_heal_enabled: Option<bool>,
+    pub shadow_heal_divergence_threshold: Option<f64>,
+    pub shadow_heal_in_place_refresh: Option<bool>,
 }
 
 /// Adversarial benchmark dimension label.

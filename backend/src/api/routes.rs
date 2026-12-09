@@ -707,14 +707,20 @@ fn build_live_singleflight_sse_response(
         rerank_ms: f64,
         singleflight: std::sync::Arc<crate::pipeline::SemanticSingleflight>,
         prefill_prefix: String,
+        sent_role: bool,
         audit_base: ChatAuditBase,
     }
 
     let mut pending_tail = VecDeque::new();
     let has_prefill = !sub.prefill_chunks.is_empty();
     let mut prefill_prefix = String::new();
+    let mut sent_role = false;
     for piece in sub.prefill_chunks {
         prefill_prefix.push_str(&piece);
+        let role = (!sent_role).then(|| {
+            sent_role = true;
+            "assistant".to_string()
+        });
         let chunk = ChatCompletionChunk {
             id: completion_id.clone(),
             object: "chat.completion.chunk",
@@ -723,6 +729,7 @@ fn build_live_singleflight_sse_response(
             choices: vec![ChatChunkChoice {
                 index: 0,
                 delta: ChatChunkDelta {
+                    role,
                     content: Some(piece),
                     ..Default::default()
                 },
@@ -771,6 +778,7 @@ fn build_live_singleflight_sse_response(
         rerank_ms: sub.rerank_ms,
         singleflight: sub.singleflight,
         prefill_prefix,
+        sent_role,
         audit_base,
     };
 
@@ -788,6 +796,10 @@ fn build_live_singleflight_sse_response(
                         st.first_chunk_ms =
                             Some(st.audit_base.started_at.elapsed().as_secs_f64() * 1000.0);
                     }
+                    let role = (!st.sent_role).then(|| {
+                        st.sent_role = true;
+                        "assistant".to_string()
+                    });
                     let chunk = ChatCompletionChunk {
                         id: st.completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -796,6 +808,7 @@ fn build_live_singleflight_sse_response(
                         choices: vec![ChatChunkChoice {
                             index: 0,
                             delta: ChatChunkDelta {
+                                role,
                                 content: Some(piece),
                                 ..Default::default()
                             },
@@ -821,6 +834,10 @@ fn build_live_singleflight_sse_response(
                         }
                     });
                     if let Some(tcs) = payload.tool_calls.as_ref().filter(|v| !v.is_empty()) {
+                        let role = (!st.sent_role).then(|| {
+                            st.sent_role = true;
+                            "assistant".to_string()
+                        });
                         let tc_chunk = ChatCompletionChunk {
                             id: st.completion_id.clone(),
                             object: "chat.completion.chunk",
@@ -829,11 +846,7 @@ fn build_live_singleflight_sse_response(
                             choices: vec![ChatChunkChoice {
                                 index: 0,
                                 delta: ChatChunkDelta {
-                                    role: payload
-                                        .answer
-                                        .trim()
-                                        .is_empty()
-                                        .then(|| "assistant".to_string()),
+                                    role,
                                     content: None,
                                     tool_calls: Some(format_tool_calls_sse_deltas(tcs)),
                                 },
@@ -965,6 +978,15 @@ fn build_live_singleflight_sse_response(
                             response_body: stream_response_body,
                         });
                     }
+                    let stop_delta = if !st.sent_role {
+                        st.sent_role = true;
+                        ChatChunkDelta {
+                            role: Some("assistant".to_string()),
+                            ..Default::default()
+                        }
+                    } else {
+                        ChatChunkDelta::default()
+                    };
                     let stop_chunk = ChatCompletionChunk {
                         id: st.completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -972,7 +994,7 @@ fn build_live_singleflight_sse_response(
                         model: st.model_id.clone(),
                         choices: vec![ChatChunkChoice {
                             index: 0,
-                            delta: ChatChunkDelta::default(),
+                            delta: stop_delta,
                             finish_reason: Some(finish_reason),
                         }],
                         usage: None,
@@ -1152,10 +1174,6 @@ async fn chat_completions(
         .join("\n");
 
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    let has_tool_messages = req
-        .messages
-        .iter()
-        .any(|m| m.role == "tool" || m.tool_call_id.is_some() || m.tool_calls.is_some());
     let has_multimodal = req
         .messages
         .iter()
@@ -1168,6 +1186,10 @@ async fn chat_completions(
         .unwrap_or(false);
 
     let last_user_idx = req.messages.iter().rposition(|m| m.role == "user");
+    let tail_start_idx = last_user_idx.map_or(0, |idx| idx + 1);
+    let has_tool_messages = req.messages[tail_start_idx..]
+        .iter()
+        .any(|m| m.role == "tool" || m.tool_call_id.is_some() || m.tool_calls.is_some());
     let query_text = match last_user_idx {
         Some(idx) => req.messages[idx]
             .content
@@ -1193,12 +1215,38 @@ async fn chat_completions(
             Some(*idx) != last_user_idx && m.role != "system" && m.role != "developer"
         })
         .filter_map(|(_, m)| {
-            let txt = m.content.as_ref()?.to_plain_text();
+            let txt = m
+                .content
+                .as_ref()
+                .map(|c| c.to_plain_text())
+                .unwrap_or_default();
             let trimmed = txt.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(format!("{}:{}", m.role, trimmed))
+            let tc_summary = m
+                .tool_calls
+                .as_ref()
+                .filter(|tcs| !tcs.is_empty())
+                .map(|tcs| {
+                    let parts: Vec<String> = tcs
+                        .iter()
+                        .map(|tc| {
+                            let name = tc
+                                .pointer("/function/name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("fn");
+                            let args = tc
+                                .pointer("/function/arguments")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            format!("{name}({args})")
+                        })
+                        .collect();
+                    format!("tool_calls[{}]", parts.join(","))
+                });
+            match (trimmed.is_empty(), tc_summary) {
+                (false, Some(tc)) => Some(format!("{}:{trimmed} {tc}", m.role)),
+                (false, None) => Some(format!("{}:{trimmed}", m.role)),
+                (true, Some(tc)) => Some(format!("{}:{tc}", m.role)),
+                (true, None) => None,
             }
         })
         .collect();
@@ -1895,6 +1943,49 @@ async fn admin_invalidate(
     if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
         return resp;
     }
+    let target_ns = req
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let target_key = req
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let (Some(ns), Some(key)) = (&target_ns, &target_key) {
+        let removed = state.shared_gateway.invalidate_key(ns, key).await;
+        let stats = state.shared_gateway.admin_stats();
+        return Json(InvalidateResponse {
+            ok: true,
+            knowledge_epoch: stats.lifecycle.knowledge_epoch,
+            active_model_version: stats.lifecycle.active_model_version,
+            reset_all: false,
+            invalidated_namespace: Some(ns.clone()),
+            invalidated_key: Some(key.clone()),
+            removed_entries: usize::from(removed),
+        })
+        .into_response();
+    }
+
+    if let Some(ns) = &target_ns {
+        let removed = state.shared_gateway.invalidate_namespace(ns).await;
+        let stats = state.shared_gateway.admin_stats();
+        return Json(InvalidateResponse {
+            ok: true,
+            knowledge_epoch: stats.lifecycle.knowledge_epoch,
+            active_model_version: stats.lifecycle.active_model_version,
+            reset_all: false,
+            invalidated_namespace: Some(ns.clone()),
+            invalidated_key: None,
+            removed_entries: removed,
+        })
+        .into_response();
+    }
+
     if req.reset_all {
         state.shared_gateway.reset().await;
     }
@@ -1908,6 +1999,9 @@ async fn admin_invalidate(
         knowledge_epoch: epoch,
         active_model_version: stats.lifecycle.active_model_version,
         reset_all: req.reset_all,
+        invalidated_namespace: None,
+        invalidated_key: None,
+        removed_entries: 0,
     })
     .into_response()
 }
@@ -2230,37 +2324,50 @@ async fn handle_persist(
     State(state): State<AppState>,
     Json(req): Json<PersistRequest>,
 ) -> EdkvmResult<Json<PersistResponse>> {
-    let mut engine = state.engine.write().await;
     match req.action {
         PersistAction::Save => {
-            let saved = engine.save_checkpoint()?;
+            let (saved, cfg, metrics) = {
+                let mut engine = state.engine.write().await;
+                let saved = engine.save_checkpoint()?;
+                (saved, engine.config.clone(), engine.metrics())
+            };
+            state.shared_gateway.save_snapshot(&cfg).await?;
             Ok(Json(PersistResponse {
                 ok: true,
                 action: PersistAction::Save,
                 saved_path: Some(saved.saved_path),
                 saved_at: Some(saved.saved_at),
-                metrics: engine.metrics(),
+                metrics,
             }))
         }
         PersistAction::Load => {
-            let loaded = engine.load_checkpoint()?;
+            let (loaded, cfg, metrics) = {
+                let mut engine = state.engine.write().await;
+                let loaded = engine.load_checkpoint()?;
+                (loaded, engine.config.clone(), engine.metrics())
+            };
+            let restored = state.shared_gateway.load_snapshot(&cfg).await?;
             Ok(Json(PersistResponse {
-                ok: loaded,
+                ok: loaded || restored > 0,
                 action: PersistAction::Load,
                 saved_path: None,
                 saved_at: None,
-                metrics: engine.metrics(),
+                metrics,
             }))
         }
         PersistAction::Reset => {
-            engine.reset();
+            let metrics = {
+                let mut engine = state.engine.write().await;
+                engine.reset();
+                engine.metrics()
+            };
             state.shared_gateway.reset().await;
             Ok(Json(PersistResponse {
                 ok: true,
                 action: PersistAction::Reset,
                 saved_path: None,
                 saved_at: None,
-                metrics: engine.metrics(),
+                metrics,
             }))
         }
     }

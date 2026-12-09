@@ -13,7 +13,7 @@
 //!     Epoch Lease (`INCR` / `MGET` heartbeat)** so network partitions, Pod restarts, or Stream
 //!     trimming can NEVER leave a node serving invalidated cache entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::core::fhrr::Mulberry32;
 use crate::core::wtinylfu::{LifecycleStats, WTinyLfuPolicy};
 use crate::domain::current_epoch_ms;
 use crate::pipeline::epistemic::{temporal_decay_weight, CacheTier, TemporalHalfLife};
@@ -114,6 +115,24 @@ pub trait StorageBackend: Send + Sync {
         min_raw_cosine: f64,
     ) -> Vec<StorageSearchHit>;
 
+    /// Hybrid Dense + Sparse Inverted Index Top-K candidate search with Reciprocal Rank Fusion (RRF).
+    ///
+    /// Unions sparse inverted-index candidates into the dense LSH candidate pool before exact scoring
+    /// so rare technical identifiers, error codes, and exact symbols are never dropped by LSH buckets
+    /// or overshadowed by generic high-cosine phrasing, while strictly preserving `min_raw_cosine`.
+    async fn search_candidates_hybrid(
+        &self,
+        namespace: &str,
+        query_embedding: &[f32],
+        _query_sparse_weights: &BTreeMap<String, f32>,
+        _query_sparse_tokens: &[crate::pipeline::subword_math::SparseToken],
+        top_k: usize,
+        min_raw_cosine: f64,
+    ) -> Vec<StorageSearchHit> {
+        self.search_candidates(namespace, query_embedding, top_k, min_raw_cosine)
+            .await
+    }
+
     /// Store or refresh a cache entry under W-TinyLFU capacity governance.
     async fn put(&self, record: CacheEntryRecord) -> bool;
 
@@ -129,22 +148,142 @@ pub trait StorageBackend: Send + Sync {
 
     /// Return current W-TinyLFU capacity & epoch governance telemetry.
     fn lifecycle_stats(&self) -> LifecycleStats;
+
+    /// Export all valid cached records synchronously (in-memory hot tier snapshot).
+    fn snapshot_records_sync(&self) -> Vec<CacheEntryRecord> {
+        Vec::new()
+    }
+
+    /// Restore cached records synchronously into storage (respecting capacity and embed scope).
+    fn restore_records_sync(&self, _records: Vec<CacheEntryRecord>) -> usize {
+        0
+    }
+
+    /// Synchronously advance local epoch to match a persisted/remote epoch.
+    fn sync_remote_epoch_sync(&self, _remote_epoch: u64, _model_version: Option<String>) -> bool {
+        false
+    }
+
+    /// Synchronously clear stored entries.
+    fn clear_sync(&self) {}
+
+    /// Export valid cached records asynchronously.
+    async fn snapshot_records(&self) -> Vec<CacheEntryRecord> {
+        self.snapshot_records_sync()
+    }
+
+    /// Restore cached records asynchronously.
+    async fn restore_records(&self, records: Vec<CacheEntryRecord>) -> usize {
+        self.restore_records_sync(records)
+    }
+
+    /// Synchronously evict all cached records belonging to a specific namespace.
+    fn invalidate_namespace_sync(&self, _namespace: &str) -> usize {
+        0
+    }
+
+    /// Synchronously evict a single cached entry identified by `(namespace, key)`.
+    fn invalidate_key_sync(&self, _namespace: &str, _key: &str) -> bool {
+        false
+    }
+
+    /// Surgically evict all cached records belonging to a specific namespace.
+    async fn invalidate_namespace(&self, namespace: &str) -> usize {
+        self.invalidate_namespace_sync(namespace)
+    }
+
+    /// Surgically evict a single cached entry identified by `(namespace, key)`.
+    async fn invalidate_key(&self, namespace: &str, key: &str) -> bool {
+        self.invalidate_key_sync(namespace, key)
+    }
+
+    /// Atomically refresh a cached entry's payload in-place (preserving embedding, LSH slot,
+    /// and sparse index terms) for zero-extra-cost online self-healing.
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_entry_sync(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _new_answer: String,
+        _new_tool_calls: Option<Vec<serde_json::Value>>,
+        _new_finish_reason: Option<String>,
+        _new_output_tokens: usize,
+        _new_created_at_ms: u64,
+    ) -> Option<CacheEntryRecord> {
+        None
+    }
+
+    /// Async in-place refresh of a cached entry's payload (used by online shadow auto-heal).
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_entry(
+        &self,
+        namespace: &str,
+        key: &str,
+        new_answer: String,
+        new_tool_calls: Option<Vec<serde_json::Value>>,
+        new_finish_reason: Option<String>,
+        new_output_tokens: usize,
+        new_created_at_ms: u64,
+    ) -> Option<CacheEntryRecord> {
+        self.refresh_entry_sync(
+            namespace,
+            key,
+            new_answer,
+            new_tool_calls,
+            new_finish_reason,
+            new_output_tokens,
+            new_created_at_ms,
+        )
+    }
+
+    /// Number of namespaces currently accelerated by the Dense SimHash LSH index.
+    fn indexed_lsh_namespaces(&self) -> usize {
+        0
+    }
+
+    /// Number of namespaces currently indexed in the Sparse Inverted Index.
+    fn indexed_sparse_namespaces(&self) -> usize {
+        0
+    }
+
+    /// Number of Top-K candidates rescued from LSH bucket misses by the Sparse Inverted Index.
+    fn hybrid_sparse_rescues(&self) -> u64 {
+        0
+    }
+
+    /// Number of times Hybrid RRF promoted a sparse-matched candidate into rank #0 ahead of dense-only.
+    fn hybrid_rrf_promotions(&self) -> u64 {
+        0
+    }
 }
 
 /// Compact L1 dense vector representation supporting FP16 (`EDKVM_HNSW_STORAGE_FP16=true`)
 /// to cut 1024-dim `bge-m3` RAM footprint in half with negligible cosine drift (`< 1e-3`).
+/// Vectors are L2-normalized at insertion time so online similarity collapses to a pure
+/// unrolled dot product with zero per-candidate square roots.
 #[derive(Debug, Clone)]
 pub enum StoredVector {
     F32(Vec<f32>),
     F16(Vec<f16>),
 }
 
+#[inline]
+fn normalize_f32_unit(vec: &[f32]) -> Vec<f32> {
+    let norm_sq: f64 = vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if norm_sq <= 1e-12 {
+        return vec.to_vec();
+    }
+    let inv = (1.0 / norm_sq.sqrt()) as f32;
+    vec.iter().map(|&v| v * inv).collect()
+}
+
 impl StoredVector {
     pub fn from_f32(vec: &[f32], use_fp16: bool) -> Self {
+        let unit = normalize_f32_unit(vec);
         if use_fp16 {
-            Self::F16(vec.iter().map(|&v| f16::from_f32(v)).collect())
+            Self::F16(unit.iter().map(|&v| f16::from_f32(v)).collect())
         } else {
-            Self::F32(vec.to_vec())
+            Self::F32(unit)
         }
     }
 
@@ -189,30 +328,237 @@ pub fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
+/// Fast 8-way unrolled dot product between a pre-normalized query vector and a pre-normalized
+/// `StoredVector` (F32 or F16). Eliminates two norm accumulators and `sqrt()` per candidate,
+/// and aligns cleanly with 256-bit AVX2 / 128-bit NEON SIMD lanes on 128-d / 1024-d embeddings.
 #[inline]
-pub fn cosine_sim_stored(query: &[f32], stored: &StoredVector) -> f64 {
+pub fn dot_unit_stored(unit_query: &[f32], stored: &StoredVector) -> f64 {
     match stored {
-        StoredVector::F32(v) => cosine_sim_f32(query, v),
-        StoredVector::F16(v) => {
-            if query.is_empty() || query.len() != v.len() {
+        StoredVector::F32(v) => {
+            if unit_query.is_empty() || unit_query.len() != v.len() {
                 return 0.0;
             }
-            let mut dot = 0.0_f64;
-            let mut na = 0.0_f64;
-            let mut nb = 0.0_f64;
-            for (&x, &yh) in query.iter().zip(v.iter()) {
-                let xf = x as f64;
-                let yf = yh.to_f32() as f64;
-                dot += xf * yf;
-                na += xf * xf;
-                nb += yf * yf;
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            let mut s3 = 0.0_f32;
+            let mut s4 = 0.0_f32;
+            let mut s5 = 0.0_f32;
+            let mut s6 = 0.0_f32;
+            let mut s7 = 0.0_f32;
+            let (chunks_q, rem_q) = unit_query.as_chunks::<8>();
+            let (chunks_v, rem_v) = v.as_chunks::<8>();
+            for (qc, vc) in chunks_q.iter().zip(chunks_v.iter()) {
+                s0 += qc[0] * vc[0];
+                s1 += qc[1] * vc[1];
+                s2 += qc[2] * vc[2];
+                s3 += qc[3] * vc[3];
+                s4 += qc[4] * vc[4];
+                s5 += qc[5] * vc[5];
+                s6 += qc[6] * vc[6];
+                s7 += qc[7] * vc[7];
             }
-            if na <= 1e-12 || nb <= 1e-12 {
-                0.0
-            } else {
-                (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
+            let mut sum = f64::from((s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7));
+            for (&x, &y) in rem_q.iter().zip(rem_v.iter()) {
+                sum += f64::from(x) * f64::from(y);
+            }
+            sum.clamp(-1.0, 1.0)
+        }
+        StoredVector::F16(v) => {
+            if unit_query.is_empty() || unit_query.len() != v.len() {
+                return 0.0;
+            }
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            let mut s3 = 0.0_f32;
+            let mut s4 = 0.0_f32;
+            let mut s5 = 0.0_f32;
+            let mut s6 = 0.0_f32;
+            let mut s7 = 0.0_f32;
+            let (chunks_q, rem_q) = unit_query.as_chunks::<8>();
+            let (chunks_v, rem_v) = v.as_chunks::<8>();
+            for (qc, vc) in chunks_q.iter().zip(chunks_v.iter()) {
+                s0 += qc[0] * vc[0].to_f32();
+                s1 += qc[1] * vc[1].to_f32();
+                s2 += qc[2] * vc[2].to_f32();
+                s3 += qc[3] * vc[3].to_f32();
+                s4 += qc[4] * vc[4].to_f32();
+                s5 += qc[5] * vc[5].to_f32();
+                s6 += qc[6] * vc[6].to_f32();
+                s7 += qc[7] * vc[7].to_f32();
+            }
+            let mut sum = f64::from((s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7));
+            for (&x, &yh) in rem_q.iter().zip(rem_v.iter()) {
+                sum += f64::from(x) * f64::from(yh.to_f32());
+            }
+            sum.clamp(-1.0, 1.0)
+        }
+    }
+}
+
+#[inline]
+pub fn cosine_sim_stored(query: &[f32], stored: &StoredVector) -> f64 {
+    let norm_sq: f64 = query.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if norm_sq <= 1e-12 {
+        return 0.0;
+    }
+    let unit_q = normalize_f32_unit(query);
+    dot_unit_stored(&unit_q, stored)
+}
+
+const DENSE_LSH_TABLES: usize = 8;
+const DENSE_LSH_BITS: usize = 8;
+const DENSE_LSH_TAPS_PER_BIT: usize = 24;
+const DENSE_LSH_ACTIVATION_THRESHOLD: usize = 256;
+const DENSE_LSH_MIN_CANDIDATES: usize = 32;
+
+/// Per-namespace deterministic Multi-Table Sparse Rademacher SimHash LSH index for
+/// sub-linear dense candidate retrieval once a namespace grows beyond 256 records.
+#[derive(Debug, Clone)]
+struct DenseLshNamespaceIndex {
+    dim: usize,
+    hyperplanes: Vec<Vec<Vec<(usize, f32)>>>,
+    tables: Vec<Vec<Vec<String>>>,
+}
+
+impl DenseLshNamespaceIndex {
+    fn new(dim: usize) -> Self {
+        let safe_dim = dim.max(1);
+        let taps = DENSE_LSH_TAPS_PER_BIT.min(safe_dim);
+        let mut rng = Mulberry32::new(0xD3A5_E154 ^ (safe_dim as u32));
+        let mut hyperplanes = Vec::with_capacity(DENSE_LSH_TABLES);
+        for _ in 0..DENSE_LSH_TABLES {
+            let mut bits = Vec::with_capacity(DENSE_LSH_BITS);
+            for _ in 0..DENSE_LSH_BITS {
+                let mut plane = Vec::with_capacity(taps);
+                for _ in 0..taps {
+                    let idx = ((rng.next_f64() * safe_dim as f64) as usize).min(safe_dim - 1);
+                    let sign = if rng.next_f64() >= 0.5 {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    plane.push((idx, sign));
+                }
+                bits.push(plane);
+            }
+            hyperplanes.push(bits);
+        }
+        let tables = (0..DENSE_LSH_TABLES)
+            .map(|_| {
+                (0..(1usize << DENSE_LSH_BITS))
+                    .map(|_| Vec::new())
+                    .collect()
+            })
+            .collect();
+        Self {
+            dim: safe_dim,
+            hyperplanes,
+            tables,
+        }
+    }
+
+    #[inline]
+    fn hashes_for_vec(&self, vec: &[f32]) -> [usize; DENSE_LSH_TABLES] {
+        let mut out = [0usize; DENSE_LSH_TABLES];
+        if vec.len() != self.dim {
+            return out;
+        }
+        for (t, table_planes) in self.hyperplanes.iter().enumerate() {
+            let mut code = 0usize;
+            for (b, taps) in table_planes.iter().enumerate() {
+                let mut acc = 0.0_f32;
+                for &(idx, sign) in taps {
+                    acc += vec[idx] * sign;
+                }
+                if acc >= 0.0 {
+                    code |= 1usize << b;
+                }
+            }
+            out[t] = code;
+        }
+        out
+    }
+
+    #[inline]
+    fn hashes_for_stored(&self, stored: &StoredVector) -> [usize; DENSE_LSH_TABLES] {
+        let mut out = [0usize; DENSE_LSH_TABLES];
+        if stored.len() != self.dim {
+            return out;
+        }
+        match stored {
+            StoredVector::F32(v) => self.hashes_for_vec(v),
+            StoredVector::F16(v) => {
+                for (t, table_planes) in self.hyperplanes.iter().enumerate() {
+                    let mut code = 0usize;
+                    for (b, taps) in table_planes.iter().enumerate() {
+                        let mut acc = 0.0_f32;
+                        for &(idx, sign) in taps {
+                            acc += v[idx].to_f32() * sign;
+                        }
+                        if acc >= 0.0 {
+                            code |= 1usize << b;
+                        }
+                    }
+                    out[t] = code;
+                }
+                out
             }
         }
+    }
+
+    fn insert(&mut self, ckey: &str, stored: &StoredVector) {
+        if stored.len() != self.dim {
+            return;
+        }
+        let codes = self.hashes_for_stored(stored);
+        for (t, code) in codes.into_iter().enumerate() {
+            let bucket = &mut self.tables[t][code];
+            if !bucket.iter().any(|k| k == ckey) {
+                bucket.push(ckey.to_string());
+            }
+        }
+    }
+
+    fn remove(&mut self, ckey: &str, stored: &StoredVector) {
+        if stored.len() != self.dim {
+            return;
+        }
+        let codes = self.hashes_for_stored(stored);
+        for (t, code) in codes.into_iter().enumerate() {
+            self.tables[t][code].retain(|k| k != ckey);
+        }
+    }
+
+    fn query_candidates(&self, unit_query: &[f32]) -> Vec<String> {
+        if unit_query.len() != self.dim {
+            return Vec::new();
+        }
+        let codes = self.hashes_for_vec(unit_query);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+        // Probe exact SimHash buckets across all 8 tables + 1-bit Hamming neighbors if sparse.
+        for (t, code) in codes.iter().copied().enumerate() {
+            for k in &self.tables[t][code] {
+                if seen.insert(k.as_str()) {
+                    out.push(k.clone());
+                }
+            }
+        }
+        if out.len() < DENSE_LSH_MIN_CANDIDATES {
+            for (t, code) in codes.iter().copied().enumerate() {
+                for bit in 0..DENSE_LSH_BITS {
+                    let neighbor = code ^ (1usize << bit);
+                    for k in &self.tables[t][neighbor] {
+                        if seen.insert(k.as_str()) {
+                            out.push(k.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -247,12 +593,148 @@ impl StoredCacheRecord {
     }
 }
 
+const MAX_SPARSE_TERMS_PER_DOC: usize = 24;
+const MAX_SPARSE_QUERY_TERMS: usize = 16;
+const MAX_SPARSE_CANDIDATES: usize = 32;
+const RRF_K: f64 = 20.0;
+const RRF_DENSE_WEIGHT: f64 = 0.65;
+const RRF_SPARSE_WEIGHT: f64 = 0.35;
+
+fn extract_indexable_sparse_terms(
+    sparse_weights: &BTreeMap<String, f32>,
+    sparse_tokens: &[crate::pipeline::subword_math::SparseToken],
+    max_terms: usize,
+) -> Vec<(String, f32)> {
+    let mut terms: Vec<(String, f32)> = if !sparse_weights.is_empty() {
+        sparse_weights
+            .iter()
+            .filter_map(|(tok, &w)| {
+                let clean = tok.trim();
+                (!clean.is_empty() && w.is_finite() && w > 0.0).then(|| (clean.to_string(), w))
+            })
+            .collect()
+    } else {
+        sparse_tokens
+            .iter()
+            .filter(|st| st.weight.is_finite() && st.weight > 0.0)
+            .map(|st| (format!("#{}", st.id), st.weight))
+            .collect()
+    };
+    if terms.is_empty() {
+        return terms;
+    }
+    terms.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    terms.truncate(max_terms);
+    let norm = terms
+        .iter()
+        .map(|(_, w)| (*w as f64) * (*w as f64))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 1e-9 {
+        let inv = (1.0 / norm) as f32;
+        for (_, w) in &mut terms {
+            *w *= inv;
+        }
+    }
+    terms
+}
+
+/// Zero-lexicon per-namespace Sparse Inverted Index over statistical subword/BGE-M3 sparse weights.
+#[derive(Debug, Default)]
+struct SparseInvertedIndex {
+    postings: std::collections::HashMap<String, Vec<(String, f32)>>,
+    doc_terms: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl SparseInvertedIndex {
+    fn insert(&mut self, ckey: &str, terms: &[(String, f32)]) {
+        self.remove(ckey);
+        if terms.is_empty() {
+            return;
+        }
+        let mut owned_terms = Vec::with_capacity(terms.len());
+        for (tok, weight) in terms {
+            self.postings
+                .entry(tok.clone())
+                .or_default()
+                .push((ckey.to_string(), *weight));
+            owned_terms.push(tok.clone());
+        }
+        self.doc_terms.insert(ckey.to_string(), owned_terms);
+    }
+
+    fn remove(&mut self, ckey: &str) {
+        if let Some(terms) = self.doc_terms.remove(ckey) {
+            for tok in terms {
+                if let Some(list) = self.postings.get_mut(&tok) {
+                    list.retain(|(k, _)| k != ckey);
+                    if list.is_empty() {
+                        self.postings.remove(&tok);
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.doc_terms.is_empty()
+    }
+
+    fn query_scores(
+        &self,
+        query_terms: &[(String, f32)],
+        max_candidates: usize,
+    ) -> Vec<(String, f64)> {
+        if query_terms.is_empty() || self.doc_terms.is_empty() {
+            return Vec::new();
+        }
+        let n_docs = self.doc_terms.len() as f64;
+        let mut acc: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();
+        for (tok, q_w) in query_terms.iter().take(MAX_SPARSE_QUERY_TERMS) {
+            let Some(list) = self.postings.get(tok) else {
+                continue;
+            };
+            let df = list.len() as f64;
+            // Pure statistical IDF weighting: rare identifiers get strong weight while ubiquitous
+            // boilerplate tokens are smoothly attenuated without any hardcoded stopwords.
+            let idf = if n_docs >= 4.0 {
+                ((n_docs + 1.0) / (df + 0.5)).ln().max(0.15)
+            } else {
+                1.0
+            };
+            let q_scaled = f64::from(*q_w) * idf;
+            for (ckey, d_w) in list {
+                *acc.entry(ckey.as_str()).or_insert(0.0) += q_scaled * f64::from(*d_w);
+            }
+        }
+        let mut scored: Vec<(String, f64)> = acc
+            .into_iter()
+            .filter(|(_, s)| *s > 1e-6)
+            .map(|(k, s)| (k.to_string(), s))
+            .collect();
+        if scored.len() > max_candidates {
+            scored.select_nth_unstable_by(max_candidates, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(max_candidates);
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+    }
+}
+
 /// High-speed in-memory L1/L2 storage backend with W-TinyLFU admission/eviction,
-/// FP16 vector compression, strict `embed_model_id` / `vector_dim` isolation,
-/// exponential temporal half-life decay, and O(1) knowledge-epoch invalidation.
+/// FP16 unit-vector compression, per-namespace Dense SimHash LSH acceleration,
+/// Sparse Inverted Index + RRF hybrid recall, deferred top-k materialization,
+/// strict `embed_model_id` / `vector_dim` isolation, exponential temporal half-life decay,
+/// and O(1) knowledge-epoch invalidation.
 pub struct InMemoryL2StorageBackend {
     records: DashMap<String, StoredCacheRecord>,
     namespace_keys: DashMap<String, Vec<String>>,
+    lsh_indexes: DashMap<String, DenseLshNamespaceIndex>,
+    sparse_indexes: DashMap<String, SparseInvertedIndex>,
+    hybrid_sparse_rescues: AtomicU64,
+    hybrid_rrf_promotions: AtomicU64,
     policy: RwLock<WTinyLfuPolicy>,
     active_embed_model_id: RwLock<String>,
     active_vector_dim: AtomicU64,
@@ -265,6 +747,10 @@ impl InMemoryL2StorageBackend {
         Self {
             records: DashMap::new(),
             namespace_keys: DashMap::new(),
+            lsh_indexes: DashMap::new(),
+            sparse_indexes: DashMap::new(),
+            hybrid_sparse_rescues: AtomicU64::new(0),
+            hybrid_rrf_promotions: AtomicU64::new(0),
             policy: RwLock::new(WTinyLfuPolicy::new(capacity, model_version)),
             active_embed_model_id: RwLock::new(String::new()),
             active_vector_dim: AtomicU64::new(0),
@@ -283,6 +769,10 @@ impl InMemoryL2StorageBackend {
         Self {
             records: DashMap::new(),
             namespace_keys: DashMap::new(),
+            lsh_indexes: DashMap::new(),
+            sparse_indexes: DashMap::new(),
+            hybrid_sparse_rescues: AtomicU64::new(0),
+            hybrid_rrf_promotions: AtomicU64::new(0),
             policy: RwLock::new(WTinyLfuPolicy::new(capacity, model_version)),
             active_embed_model_id: RwLock::new(embed_model_id.into()),
             active_vector_dim: AtomicU64::new(vector_dim as u64),
@@ -320,9 +810,72 @@ impl InMemoryL2StorageBackend {
             .unwrap_or_default()
     }
 
+    fn index_record_into_lsh(&self, ns: &str, ckey: &str, stored: &StoredCacheRecord) {
+        let dim = stored.vector.len();
+        if dim == 0 {
+            return;
+        }
+        if let Some(mut idx) = self.lsh_indexes.get_mut(ns) {
+            if idx.dim == dim {
+                idx.insert(ckey, &stored.vector);
+            }
+            return;
+        }
+        let ns_len = self.namespace_keys.get(ns).map(|v| v.len()).unwrap_or(0);
+        if ns_len >= DENSE_LSH_ACTIVATION_THRESHOLD {
+            let mut idx = DenseLshNamespaceIndex::new(dim);
+            if let Some(keys) = self.namespace_keys.get(ns) {
+                for k in keys.iter() {
+                    if let Some(r) = self.records.get(k) {
+                        if r.vector.len() == dim {
+                            idx.insert(k, &r.vector);
+                        }
+                    }
+                }
+            }
+            idx.insert(ckey, &stored.vector);
+            self.lsh_indexes.insert(ns.to_string(), idx);
+        }
+    }
+
+    fn remove_record_from_lsh(&self, ns: &str, ckey: &str, stored: &StoredCacheRecord) {
+        if let Some(mut idx) = self.lsh_indexes.get_mut(ns) {
+            idx.remove(ckey, &stored.vector);
+        }
+    }
+
+    fn index_record_into_sparse(&self, ns: &str, ckey: &str, stored: &StoredCacheRecord) {
+        let terms = extract_indexable_sparse_terms(
+            &stored.meta.sparse_weights,
+            &stored.meta.sparse_tokens,
+            MAX_SPARSE_TERMS_PER_DOC,
+        );
+        if terms.is_empty() {
+            return;
+        }
+        self.sparse_indexes
+            .entry(ns.to_string())
+            .or_default()
+            .insert(ckey, &terms);
+    }
+
+    fn remove_record_from_sparse(&self, ns: &str, ckey: &str) {
+        let should_remove_ns = if let Some(mut idx) = self.sparse_indexes.get_mut(ns) {
+            idx.remove(ckey);
+            idx.is_empty()
+        } else {
+            false
+        };
+        if should_remove_ns {
+            self.sparse_indexes.remove(ns);
+        }
+    }
+
     fn evict_keys(&self, evicted: &[String]) {
         for ckey in evicted {
             if let Some((_, rec)) = self.records.remove(ckey) {
+                self.remove_record_from_lsh(&rec.meta.namespace, ckey, &rec);
+                self.remove_record_from_sparse(&rec.meta.namespace, ckey);
                 if let Some(mut list) = self.namespace_keys.get_mut(&rec.meta.namespace) {
                     list.retain(|k| k != ckey);
                 }
@@ -337,6 +890,13 @@ impl InMemoryL2StorageBackend {
             entry
                 .value_mut()
                 .retain(|ckey| self.records.contains_key(ckey));
+        }
+        self.lsh_indexes.clear();
+        self.sparse_indexes.clear();
+        for entry in self.records.iter() {
+            let ckey = entry.key();
+            let stored = entry.value();
+            self.index_record_into_sparse(&stored.meta.namespace, ckey, stored);
         }
     }
 }
@@ -400,10 +960,20 @@ impl StorageBackend for InMemoryL2StorageBackend {
         top_k: usize,
         min_raw_cosine: f64,
     ) -> Vec<StorageSearchHit> {
-        let keys = match self.namespace_keys.get(namespace) {
-            Some(list) => list.clone(),
-            None => return Vec::new(),
-        };
+        let query_dim = query_embedding.len();
+        if query_dim == 0 {
+            return Vec::new();
+        }
+        let unit_query = normalize_f32_unit(query_embedding);
+        let lsh_candidates: Option<Vec<String>> = self.lsh_indexes.get(namespace).and_then(|idx| {
+            if idx.dim == query_dim {
+                let cands = idx.query_candidates(&unit_query);
+                (cands.len() >= DENSE_LSH_MIN_CANDIDATES).then_some(cands)
+            } else {
+                None
+            }
+        });
+
         let now_ms = current_epoch_ms();
         let (cur_epoch, cur_model) = self
             .policy
@@ -411,57 +981,308 @@ impl StorageBackend for InMemoryL2StorageBackend {
             .map(|p| (p.knowledge_epoch(), p.active_model_version().to_string()))
             .unwrap_or((1, String::new()));
         let active_embed = self.active_embed_model_id();
-        let query_dim = query_embedding.len();
 
-        let mut hits = Vec::new();
-        for ckey in keys {
-            let Some(rec_ref) = self.records.get(&ckey) else {
-                continue;
+        // Score lightweight tuples first and defer full `materialize()` exclusively to final Top-K!
+        // On non-LSH scans, borrow `namespace_keys` directly so keys failing cosine/decay are NEVER cloned.
+        let mut scored: Vec<(String, f64, f64, f64)> = Vec::new();
+        let mut score_key = |ckey: &str| {
+            let Some(rec_ref) = self.records.get(ckey) else {
+                return;
             };
             let stored = rec_ref.value();
             let rec = &stored.meta;
             if rec.knowledge_epoch != cur_epoch {
-                continue;
+                return;
             }
             if !cur_model.is_empty()
                 && !rec.model_version.is_empty()
                 && rec.model_version != cur_model
             {
-                continue;
+                return;
             }
             if !active_embed.is_empty()
                 && !rec.embed_model_id.is_empty()
                 && rec.embed_model_id != active_embed
             {
-                continue;
+                return;
             }
             if stored.vector.len() != query_dim {
-                continue;
+                return;
             }
-            let raw_cos = cosine_sim_stored(query_embedding, &stored.vector);
+            let raw_cos = dot_unit_stored(&unit_query, &stored.vector);
             if raw_cos < min_raw_cosine {
-                continue;
+                return;
             }
             let age_secs = now_ms.saturating_sub(rec.created_at_ms) as f64 / 1000.0;
             let decay = temporal_decay_weight(age_secs, rec.half_life_secs);
             if decay < 0.25 {
-                continue;
+                return;
             }
             let eff = raw_cos * (0.35 + 0.65 * decay);
-            hits.push(StorageSearchHit {
-                record: stored.materialize(),
-                raw_cosine: raw_cos,
-                decay_weight: decay,
-                effective_score: eff,
-            });
+            scored.push((ckey.to_string(), raw_cos, decay, eff));
+        };
+
+        if let Some(cands) = lsh_candidates {
+            for ckey in &cands {
+                score_key(ckey);
+            }
+        } else {
+            let Some(ns_keys) = self.namespace_keys.get(namespace) else {
+                return Vec::new();
+            };
+            for ckey in ns_keys.value() {
+                score_key(ckey);
+            }
         }
 
-        hits.sort_by(|a, b| {
-            b.effective_score
-                .partial_cmp(&a.effective_score)
+        let k = top_k.max(1);
+        if scored.len() > k {
+            scored.select_nth_unstable_by(k, |a, b| {
+                b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(k);
+        }
+        scored.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut hits = Vec::with_capacity(scored.len());
+        for (ckey, raw_cos, decay, eff) in scored {
+            if let Some(rec_ref) = self.records.get(&ckey) {
+                hits.push(StorageSearchHit {
+                    record: rec_ref.value().materialize(),
+                    raw_cosine: raw_cos,
+                    decay_weight: decay,
+                    effective_score: eff,
+                });
+            }
+        }
+
+        if let Some(best) = hits.first() {
+            let ckey = Self::composite_key(&best.record.namespace, &best.record.key);
+            if let Ok(mut p) = self.policy.write() {
+                p.record_access(&ckey);
+            }
+        }
+        hits
+    }
+
+    async fn search_candidates_hybrid(
+        &self,
+        namespace: &str,
+        query_embedding: &[f32],
+        query_sparse_weights: &BTreeMap<String, f32>,
+        query_sparse_tokens: &[crate::pipeline::subword_math::SparseToken],
+        top_k: usize,
+        min_raw_cosine: f64,
+    ) -> Vec<StorageSearchHit> {
+        let query_dim = query_embedding.len();
+        if query_dim == 0 {
+            return Vec::new();
+        }
+        let query_terms = extract_indexable_sparse_terms(
+            query_sparse_weights,
+            query_sparse_tokens,
+            MAX_SPARSE_QUERY_TERMS,
+        );
+        let sparse_ranked: Vec<(String, f64)> = if query_terms.is_empty() {
+            Vec::new()
+        } else {
+            self.sparse_indexes
+                .get(namespace)
+                .map(|idx| idx.query_scores(&query_terms, MAX_SPARSE_CANDIDATES))
+                .unwrap_or_default()
+        };
+        if sparse_ranked.is_empty() {
+            return self
+                .search_candidates(namespace, query_embedding, top_k, min_raw_cosine)
+                .await;
+        }
+
+        let unit_query = normalize_f32_unit(query_embedding);
+        let lsh_candidates: Option<Vec<String>> = self.lsh_indexes.get(namespace).and_then(|idx| {
+            if idx.dim == query_dim {
+                let cands = idx.query_candidates(&unit_query);
+                (cands.len() >= DENSE_LSH_MIN_CANDIDATES).then_some(cands)
+            } else {
+                None
+            }
+        });
+
+        let mut sparse_score_map: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::with_capacity(sparse_ranked.len());
+        let mut lsh_rescued_set: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let lsh_merged_keys: Option<Vec<String>> = if let Some(mut cands) = lsh_candidates {
+            let dense_set: std::collections::HashSet<&str> =
+                cands.iter().map(String::as_str).collect();
+            let mut to_append = Vec::new();
+            for (ckey, sp_score) in &sparse_ranked {
+                if !dense_set.contains(ckey.as_str()) {
+                    to_append.push(ckey.clone());
+                    lsh_rescued_set.insert(ckey.clone());
+                }
+                sparse_score_map.insert(ckey.clone(), *sp_score);
+            }
+            cands.extend(to_append);
+            Some(cands)
+        } else {
+            for (ckey, sp_score) in sparse_ranked {
+                sparse_score_map.insert(ckey, sp_score);
+            }
+            None
+        };
+
+        let now_ms = current_epoch_ms();
+        let (cur_epoch, cur_model) = self
+            .policy
+            .read()
+            .map(|p| (p.knowledge_epoch(), p.active_model_version().to_string()))
+            .unwrap_or((1, String::new()));
+        let active_embed = self.active_embed_model_id();
+
+        struct HybridScored {
+            ckey: String,
+            raw_cos: f64,
+            decay: f64,
+            dense_eff: f64,
+            sparse_score: f64,
+            rrf_score: f64,
+            rescued_from_lsh: bool,
+        }
+
+        let mut pool: Vec<HybridScored> = Vec::new();
+        let mut score_hybrid_key = |ckey: &str| {
+            let Some(rec_ref) = self.records.get(ckey) else {
+                return;
+            };
+            let stored = rec_ref.value();
+            let rec = &stored.meta;
+            if rec.knowledge_epoch != cur_epoch {
+                return;
+            }
+            if !cur_model.is_empty()
+                && !rec.model_version.is_empty()
+                && rec.model_version != cur_model
+            {
+                return;
+            }
+            if !active_embed.is_empty()
+                && !rec.embed_model_id.is_empty()
+                && rec.embed_model_id != active_embed
+            {
+                return;
+            }
+            if stored.vector.len() != query_dim {
+                return;
+            }
+            let raw_cos = dot_unit_stored(&unit_query, &stored.vector);
+            if raw_cos < min_raw_cosine {
+                return;
+            }
+            let age_secs = now_ms.saturating_sub(rec.created_at_ms) as f64 / 1000.0;
+            let decay = temporal_decay_weight(age_secs, rec.half_life_secs);
+            if decay < 0.25 {
+                return;
+            }
+            let dense_eff = raw_cos * (0.35 + 0.65 * decay);
+            let sparse_score = sparse_score_map.get(ckey).copied().unwrap_or(0.0);
+            let rescued_from_lsh = lsh_rescued_set.contains(ckey);
+            pool.push(HybridScored {
+                ckey: ckey.to_string(),
+                raw_cos,
+                decay,
+                dense_eff,
+                sparse_score,
+                rrf_score: 0.0,
+                rescued_from_lsh,
+            });
+        };
+
+        if let Some(cands) = lsh_merged_keys {
+            for ckey in &cands {
+                score_hybrid_key(ckey);
+            }
+        } else {
+            let Some(ns_keys) = self.namespace_keys.get(namespace) else {
+                return Vec::new();
+            };
+            for ckey in ns_keys.value() {
+                score_hybrid_key(ckey);
+            }
+        }
+
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        // Compute Dense Rank (0 = highest dense effective score).
+        let mut dense_order: Vec<usize> = (0..pool.len()).collect();
+        dense_order.sort_by(|&a, &b| {
+            pool[b]
+                .dense_eff
+                .partial_cmp(&pool[a].dense_eff)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        hits.truncate(top_k.max(1));
+        let pure_dense_top0 = dense_order[0];
+        for (rank, &idx) in dense_order.iter().enumerate() {
+            pool[idx].rrf_score += RRF_DENSE_WEIGHT / (RRF_K + rank as f64);
+        }
+
+        // Compute Sparse Rank strictly over candidates with positive sparse overlap.
+        let mut sparse_order: Vec<usize> = (0..pool.len())
+            .filter(|&i| pool[i].sparse_score > 1e-6)
+            .collect();
+        sparse_order.sort_by(|&a, &b| {
+            pool[b]
+                .sparse_score
+                .partial_cmp(&pool[a].sparse_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (rank, &idx) in sparse_order.iter().enumerate() {
+            pool[idx].rrf_score += RRF_SPARSE_WEIGHT / (RRF_K + rank as f64);
+        }
+
+        let k = top_k.max(1);
+        let mut final_order: Vec<usize> = (0..pool.len()).collect();
+        if final_order.len() > k {
+            final_order.select_nth_unstable_by(k, |&a, &b| {
+                pool[b]
+                    .rrf_score
+                    .partial_cmp(&pool[a].rrf_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            final_order.truncate(k);
+        }
+        final_order.sort_by(|&a, &b| {
+            pool[b]
+                .rrf_score
+                .partial_cmp(&pool[a].rrf_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        if final_order[0] != pure_dense_top0 && pool[final_order[0]].sparse_score > 1e-6 {
+            self.hybrid_rrf_promotions.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut hits = Vec::with_capacity(final_order.len());
+        let mut rescued_count = 0_u64;
+        for idx in final_order {
+            let item = &pool[idx];
+            if item.rescued_from_lsh {
+                rescued_count += 1;
+            }
+            if let Some(rec_ref) = self.records.get(&item.ckey) {
+                hits.push(StorageSearchHit {
+                    record: rec_ref.value().materialize(),
+                    raw_cosine: item.raw_cos,
+                    decay_weight: item.decay,
+                    effective_score: item.dense_eff,
+                });
+            }
+        }
+        if rescued_count > 0 {
+            self.hybrid_sparse_rescues
+                .fetch_add(rescued_count, Ordering::Relaxed);
+        }
 
         if let Some(best) = hits.first() {
             let ckey = Self::composite_key(&best.record.namespace, &best.record.key);
@@ -510,13 +1331,20 @@ impl StorageBackend for InMemoryL2StorageBackend {
 
         let ns = record.namespace.clone();
         let use_fp16 = self.fp16_storage.load(Ordering::Relaxed);
-        let is_new = !self.records.contains_key(&ckey);
-        self.records.insert(
-            ckey.clone(),
-            StoredCacheRecord::from_record(record, use_fp16),
-        );
-        if is_new {
-            self.namespace_keys.entry(ns).or_default().push(ckey);
+        let stored = StoredCacheRecord::from_record(record, use_fp16);
+        let prev = self.records.insert(ckey.clone(), stored);
+        if let Some(old) = &prev {
+            self.remove_record_from_lsh(&ns, &ckey, old);
+            self.remove_record_from_sparse(&ns, &ckey);
+        } else {
+            self.namespace_keys
+                .entry(ns.clone())
+                .or_default()
+                .push(ckey.clone());
+        }
+        if let Some(rec_ref) = self.records.get(&ckey) {
+            self.index_record_into_lsh(&ns, &ckey, rec_ref.value());
+            self.index_record_into_sparse(&ns, &ckey, rec_ref.value());
         }
         true
     }
@@ -531,6 +1359,121 @@ impl StorageBackend for InMemoryL2StorageBackend {
     }
 
     async fn sync_remote_epoch(&self, remote_epoch: u64, model_version: Option<String>) -> bool {
+        self.sync_remote_epoch_sync(remote_epoch, model_version)
+    }
+
+    async fn clear(&self) {
+        self.clear_sync();
+    }
+
+    fn lifecycle_stats(&self) -> LifecycleStats {
+        self.policy.read().map(|p| p.stats()).unwrap_or_default()
+    }
+
+    fn snapshot_records_sync(&self) -> Vec<CacheEntryRecord> {
+        let now_ms = current_epoch_ms();
+        let (cur_epoch, cur_model) = self
+            .policy
+            .read()
+            .map(|p| (p.knowledge_epoch(), p.active_model_version().to_string()))
+            .unwrap_or((1, String::new()));
+        let active_embed = self.active_embed_model_id();
+        let active_dim = self.active_vector_dim.load(Ordering::Relaxed) as usize;
+        let mut out = Vec::new();
+        for entry in self.records.iter() {
+            let stored = entry.value();
+            let rec = &stored.meta;
+            if rec.knowledge_epoch != cur_epoch {
+                continue;
+            }
+            if !cur_model.is_empty()
+                && !rec.model_version.is_empty()
+                && rec.model_version != cur_model
+            {
+                continue;
+            }
+            if !active_embed.is_empty()
+                && !rec.embed_model_id.is_empty()
+                && rec.embed_model_id != active_embed
+            {
+                continue;
+            }
+            if active_dim > 0 && rec.vector_dim > 0 && rec.vector_dim != active_dim {
+                continue;
+            }
+            let age_secs = now_ms.saturating_sub(rec.created_at_ms) as f64 / 1000.0;
+            if temporal_decay_weight(age_secs, rec.half_life_secs) < 0.25 {
+                continue;
+            }
+            out.push(stored.materialize());
+        }
+        out
+    }
+
+    fn restore_records_sync(&self, records: Vec<CacheEntryRecord>) -> usize {
+        let now_ms = current_epoch_ms();
+        let active_embed = self.active_embed_model_id();
+        let active_dim = self.active_vector_dim.load(Ordering::Relaxed) as usize;
+        let use_fp16 = self.fp16_storage.load(Ordering::Relaxed);
+        let mut restored = 0_usize;
+
+        for mut record in records {
+            if record.embed_model_id.is_empty() {
+                record.embed_model_id = active_embed.clone();
+            }
+            if record.vector_dim == 0 {
+                record.vector_dim = record.embedding.len();
+            }
+            if active_dim > 0 && record.vector_dim > 0 && record.vector_dim != active_dim {
+                continue;
+            }
+            if !active_embed.is_empty()
+                && !record.embed_model_id.is_empty()
+                && record.embed_model_id != active_embed
+            {
+                continue;
+            }
+            let age_secs = now_ms.saturating_sub(record.created_at_ms) as f64 / 1000.0;
+            if temporal_decay_weight(age_secs, record.half_life_secs) < 0.25 {
+                continue;
+            }
+            let ckey = Self::composite_key(&record.namespace, &record.key);
+            let outcome = match self.policy.write() {
+                Ok(mut p) => {
+                    record.knowledge_epoch = p.knowledge_epoch();
+                    if record.model_version.is_empty() {
+                        record.model_version = p.active_model_version().to_string();
+                    }
+                    p.admit(&ckey, &record.model_version)
+                }
+                Err(_) => continue,
+            };
+            self.evict_keys(&outcome.evicted_keys);
+            if !outcome.admitted {
+                continue;
+            }
+            let ns = record.namespace.clone();
+            let stored = StoredCacheRecord::from_record(record, use_fp16);
+            let prev = self.records.insert(ckey.clone(), stored);
+            if let Some(old) = &prev {
+                self.remove_record_from_lsh(&ns, &ckey, old);
+                self.remove_record_from_sparse(&ns, &ckey);
+            } else {
+                self.namespace_keys
+                    .entry(ns.clone())
+                    .or_default()
+                    .push(ckey.clone());
+            }
+            if let Some(rec_ref) = self.records.get(&ckey) {
+                self.index_record_into_lsh(&ns, &ckey, rec_ref.value());
+                self.index_record_into_sparse(&ns, &ckey, rec_ref.value());
+            }
+            restored += 1;
+        }
+        restored
+    }
+
+    fn sync_remote_epoch_sync(&self, remote_epoch: u64, model_version: Option<String>) -> bool {
         let resynced = match self.policy.write() {
             Ok(mut p) => p.sync_to_epoch(remote_epoch, model_version),
             Err(_) => false,
@@ -541,16 +1484,85 @@ impl StorageBackend for InMemoryL2StorageBackend {
         resynced
     }
 
-    async fn clear(&self) {
+    fn clear_sync(&self) {
         self.records.clear();
         self.namespace_keys.clear();
+        self.lsh_indexes.clear();
+        self.sparse_indexes.clear();
+        self.hybrid_sparse_rescues.store(0, Ordering::Relaxed);
+        self.hybrid_rrf_promotions.store(0, Ordering::Relaxed);
         if let Ok(mut p) = self.policy.write() {
             p.clear();
         }
     }
 
-    fn lifecycle_stats(&self) -> LifecycleStats {
-        self.policy.read().map(|p| p.stats()).unwrap_or_default()
+    fn invalidate_namespace_sync(&self, namespace: &str) -> usize {
+        self.lsh_indexes.remove(namespace);
+        self.sparse_indexes.remove(namespace);
+        let Some((_, keys)) = self.namespace_keys.remove(namespace) else {
+            return 0;
+        };
+        let mut removed = 0_usize;
+        for ckey in keys {
+            if self.records.remove(&ckey).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn invalidate_key_sync(&self, namespace: &str, key: &str) -> bool {
+        let ckey = Self::composite_key(namespace, key);
+        if let Some((_, rec)) = self.records.remove(&ckey) {
+            self.remove_record_from_lsh(namespace, &ckey, &rec);
+            self.remove_record_from_sparse(namespace, &ckey);
+            if let Some(mut list) = self.namespace_keys.get_mut(namespace) {
+                list.retain(|k| k != &ckey);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_entry_sync(
+        &self,
+        namespace: &str,
+        key: &str,
+        new_answer: String,
+        new_tool_calls: Option<Vec<serde_json::Value>>,
+        new_finish_reason: Option<String>,
+        new_output_tokens: usize,
+        new_created_at_ms: u64,
+    ) -> Option<CacheEntryRecord> {
+        let ckey = Self::composite_key(namespace, key);
+        let mut entry = self.records.get_mut(&ckey)?;
+        entry.meta.answer = new_answer;
+        entry.meta.tool_calls = new_tool_calls;
+        if let Some(fr) = new_finish_reason {
+            entry.meta.finish_reason = Some(fr);
+        }
+        if new_output_tokens > 0 {
+            entry.meta.output_tokens = new_output_tokens;
+        }
+        entry.meta.created_at_ms = new_created_at_ms;
+        Some(entry.materialize())
+    }
+
+    fn indexed_lsh_namespaces(&self) -> usize {
+        self.lsh_indexes.len()
+    }
+
+    fn indexed_sparse_namespaces(&self) -> usize {
+        self.sparse_indexes.len()
+    }
+
+    fn hybrid_sparse_rescues(&self) -> u64 {
+        self.hybrid_sparse_rescues.load(Ordering::Relaxed)
+    }
+
+    fn hybrid_rrf_promotions(&self) -> u64 {
+        self.hybrid_rrf_promotions.load(Ordering::Relaxed)
     }
 }
 
@@ -575,11 +1587,15 @@ CREATE TABLE IF NOT EXISTS edkvm_l2_cache (
     prompt_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     symbolic_json TEXT NOT NULL,
+    tool_calls_json JSONB NOT NULL DEFAULT 'null'::jsonb,
+    finish_reason TEXT NOT NULL DEFAULT '',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE edkvm_l2_cache ADD COLUMN IF NOT EXISTS embed_model_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE edkvm_l2_cache ADD COLUMN IF NOT EXISTS vector_dim INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE edkvm_l2_cache ADD COLUMN IF NOT EXISTS sparse_weights_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE edkvm_l2_cache ADD COLUMN IF NOT EXISTS tool_calls_json JSONB NOT NULL DEFAULT 'null'::jsonb;
+ALTER TABLE edkvm_l2_cache ADD COLUMN IF NOT EXISTS finish_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_edkvm_l2_ns_epoch_embed
     ON edkvm_l2_cache (namespace, knowledge_epoch, embed_model_id, vector_dim);
 CREATE TABLE IF NOT EXISTS edkvm_epoch_meta (
@@ -689,7 +1705,8 @@ impl StorageBackend for PostgresPgVectorBackend {
             .query_opt(
                 "SELECT namespace, tier, normalized_query, answer, embedding_json, embed_model_id, \
                  vector_dim, sparse_weights_json, half_life, half_life_secs, created_at_ms, \
-                 knowledge_epoch, model_version, prompt_tokens, output_tokens, symbolic_json \
+                 knowledge_epoch, model_version, prompt_tokens, output_tokens, symbolic_json, \
+                 tool_calls_json, finish_reason \
                  FROM edkvm_l2_cache \
                  WHERE composite_key = $1 AND knowledge_epoch = $2 \
                  AND ($3 = '' OR embed_model_id = '' OR embed_model_id = $3)",
@@ -705,6 +1722,18 @@ impl StorageBackend for PostgresPgVectorBackend {
         let sparse_val: serde_json::Value = row.get(7);
         let sparse_weights: BTreeMap<String, f32> =
             serde_json::from_value(sparse_val).unwrap_or_default();
+        let tc_val: serde_json::Value = row.get(16);
+        let tool_calls: Option<Vec<serde_json::Value>> =
+            serde_json::from_value::<Option<Vec<serde_json::Value>>>(tc_val)
+                .ok()
+                .flatten()
+                .filter(|v| !v.is_empty());
+        let fr_str: String = row.get(17);
+        let finish_reason = if fr_str.trim().is_empty() {
+            None
+        } else {
+            Some(fr_str)
+        };
         let rec = CacheEntryRecord {
             key: key.to_string(),
             namespace: row.get(0),
@@ -737,8 +1766,8 @@ impl StorageBackend for PostgresPgVectorBackend {
             prompt_tokens: row.get::<_, i32>(13).max(0) as usize,
             output_tokens: row.get::<_, i32>(14).max(0) as usize,
             symbolic_json: row.get(15),
-            tool_calls: None,
-            finish_reason: None,
+            tool_calls,
+            finish_reason,
         };
         self.hot_l1.put(rec.clone()).await;
         Some(rec)
@@ -770,7 +1799,7 @@ impl StorageBackend for PostgresPgVectorBackend {
                 "SELECT composite_key, namespace, tier, normalized_query, answer, embedding_json, \
                  embed_model_id, vector_dim, sparse_weights_json, half_life, half_life_secs, \
                  created_at_ms, knowledge_epoch, model_version, prompt_tokens, output_tokens, \
-                 symbolic_json \
+                 symbolic_json, tool_calls_json, finish_reason \
                  FROM edkvm_l2_cache \
                  WHERE namespace = $1 AND knowledge_epoch = $2 \
                  AND ($3 = '' OR embed_model_id = '' OR embed_model_id = $3) \
@@ -812,6 +1841,18 @@ impl StorageBackend for PostgresPgVectorBackend {
             if decay < 0.25 {
                 continue;
             }
+            let tc_val: serde_json::Value = row.get(17);
+            let tool_calls: Option<Vec<serde_json::Value>> =
+                serde_json::from_value::<Option<Vec<serde_json::Value>>>(tc_val)
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.is_empty());
+            let fr_str: String = row.get(18);
+            let finish_reason = if fr_str.trim().is_empty() {
+                None
+            } else {
+                Some(fr_str)
+            };
             let rec = CacheEntryRecord {
                 key,
                 namespace: row.get(1),
@@ -835,8 +1876,8 @@ impl StorageBackend for PostgresPgVectorBackend {
                 prompt_tokens: row.get::<_, i32>(14).max(0) as usize,
                 output_tokens: row.get::<_, i32>(15).max(0) as usize,
                 symbolic_json: row.get(16),
-                tool_calls: None,
-                finish_reason: None,
+                tool_calls,
+                finish_reason,
             };
             hits.push(StorageSearchHit {
                 record: rec,
@@ -863,6 +1904,9 @@ impl StorageBackend for PostgresPgVectorBackend {
             let emb_json = serde_json::to_value(&record.embedding).unwrap_or(serde_json::json!([]));
             let sparse_json =
                 serde_json::to_value(&record.sparse_weights).unwrap_or(serde_json::json!({}));
+            let tool_calls_json =
+                serde_json::to_value(&record.tool_calls).unwrap_or(serde_json::Value::Null);
+            let finish_reason = record.finish_reason.clone().unwrap_or_default();
             let vdim = if record.vector_dim == 0 {
                 record.embedding.len() as i32
             } else {
@@ -878,8 +1922,8 @@ impl StorageBackend for PostgresPgVectorBackend {
                      (composite_key, namespace, tier, normalized_query, answer, embedding_json, \
                       embed_model_id, vector_dim, sparse_weights_json, half_life, half_life_secs, \
                       created_at_ms, knowledge_epoch, model_version, prompt_tokens, output_tokens, \
-                      symbolic_json) \
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) \
+                      symbolic_json, tool_calls_json, finish_reason) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
                      ON CONFLICT (composite_key) DO UPDATE SET \
                        answer = EXCLUDED.answer, \
                        embedding_json = EXCLUDED.embedding_json, \
@@ -890,6 +1934,8 @@ impl StorageBackend for PostgresPgVectorBackend {
                        knowledge_epoch = EXCLUDED.knowledge_epoch, \
                        model_version = EXCLUDED.model_version, \
                        symbolic_json = EXCLUDED.symbolic_json, \
+                       tool_calls_json = EXCLUDED.tool_calls_json, \
+                       finish_reason = EXCLUDED.finish_reason, \
                        updated_at = NOW()",
                     &[
                         &ckey,
@@ -909,6 +1955,8 @@ impl StorageBackend for PostgresPgVectorBackend {
                         &ptok,
                         &otok,
                         &record.symbolic_json,
+                        &tool_calls_json,
+                        &finish_reason,
                     ],
                 )
                 .await;
@@ -960,6 +2008,178 @@ impl StorageBackend for PostgresPgVectorBackend {
 
     fn lifecycle_stats(&self) -> LifecycleStats {
         self.hot_l1.lifecycle_stats()
+    }
+
+    fn snapshot_records_sync(&self) -> Vec<CacheEntryRecord> {
+        self.hot_l1.snapshot_records_sync()
+    }
+
+    fn restore_records_sync(&self, records: Vec<CacheEntryRecord>) -> usize {
+        self.hot_l1.restore_records_sync(records)
+    }
+
+    fn sync_remote_epoch_sync(&self, remote_epoch: u64, model_version: Option<String>) -> bool {
+        self.hot_l1
+            .sync_remote_epoch_sync(remote_epoch, model_version)
+    }
+
+    fn clear_sync(&self) {
+        self.hot_l1.clear_sync();
+    }
+
+    async fn restore_records(&self, records: Vec<CacheEntryRecord>) -> usize {
+        let mut count = 0_usize;
+        for rec in records {
+            if self.put(rec).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn invalidate_namespace_sync(&self, namespace: &str) -> usize {
+        self.hot_l1.invalidate_namespace_sync(namespace)
+    }
+
+    fn invalidate_key_sync(&self, namespace: &str, key: &str) -> bool {
+        self.hot_l1.invalidate_key_sync(namespace, key)
+    }
+
+    async fn invalidate_namespace(&self, namespace: &str) -> usize {
+        let local_removed = self.hot_l1.invalidate_namespace(namespace).await;
+        if let Some(client) = self.get_or_connect().await {
+            let _ = client
+                .execute(
+                    "DELETE FROM edkvm_l2_cache WHERE namespace = $1",
+                    &[&namespace],
+                )
+                .await;
+        }
+        local_removed
+    }
+
+    async fn invalidate_key(&self, namespace: &str, key: &str) -> bool {
+        let local_removed = self.hot_l1.invalidate_key(namespace, key).await;
+        if let Some(client) = self.get_or_connect().await {
+            let ckey = InMemoryL2StorageBackend::composite_key(namespace, key);
+            let _ = client
+                .execute(
+                    "DELETE FROM edkvm_l2_cache WHERE composite_key = $1",
+                    &[&ckey],
+                )
+                .await;
+        }
+        local_removed
+    }
+
+    async fn search_candidates_hybrid(
+        &self,
+        namespace: &str,
+        query_embedding: &[f32],
+        query_sparse_weights: &BTreeMap<String, f32>,
+        query_sparse_tokens: &[crate::pipeline::subword_math::SparseToken],
+        top_k: usize,
+        min_raw_cosine: f64,
+    ) -> Vec<StorageSearchHit> {
+        let l1_hits = self
+            .hot_l1
+            .search_candidates_hybrid(
+                namespace,
+                query_embedding,
+                query_sparse_weights,
+                query_sparse_tokens,
+                top_k,
+                min_raw_cosine,
+            )
+            .await;
+        if !l1_hits.is_empty() {
+            return l1_hits;
+        }
+        self.search_candidates(namespace, query_embedding, top_k, min_raw_cosine)
+            .await
+    }
+
+    fn refresh_entry_sync(
+        &self,
+        namespace: &str,
+        key: &str,
+        new_answer: String,
+        new_tool_calls: Option<Vec<serde_json::Value>>,
+        new_finish_reason: Option<String>,
+        new_output_tokens: usize,
+        new_created_at_ms: u64,
+    ) -> Option<CacheEntryRecord> {
+        self.hot_l1.refresh_entry_sync(
+            namespace,
+            key,
+            new_answer,
+            new_tool_calls,
+            new_finish_reason,
+            new_output_tokens,
+            new_created_at_ms,
+        )
+    }
+
+    async fn refresh_entry(
+        &self,
+        namespace: &str,
+        key: &str,
+        new_answer: String,
+        new_tool_calls: Option<Vec<serde_json::Value>>,
+        new_finish_reason: Option<String>,
+        new_output_tokens: usize,
+        new_created_at_ms: u64,
+    ) -> Option<CacheEntryRecord> {
+        let updated = self.hot_l1.refresh_entry_sync(
+            namespace,
+            key,
+            new_answer,
+            new_tool_calls,
+            new_finish_reason,
+            new_output_tokens,
+            new_created_at_ms,
+        )?;
+        if let Some(client) = self.get_or_connect().await {
+            let ckey = InMemoryL2StorageBackend::composite_key(namespace, key);
+            let tool_calls_json =
+                serde_json::to_value(&updated.tool_calls).unwrap_or(serde_json::Value::Null);
+            let finish_reason = updated.finish_reason.clone().unwrap_or_default();
+            let created = updated.created_at_ms as i64;
+            let otok = updated.output_tokens as i32;
+            let _ = client
+                .execute(
+                    "UPDATE edkvm_l2_cache \
+                     SET answer = $2, tool_calls_json = $3, finish_reason = $4, \
+                         output_tokens = $5, created_at_ms = $6 \
+                     WHERE composite_key = $1",
+                    &[
+                        &ckey,
+                        &updated.answer,
+                        &tool_calls_json,
+                        &finish_reason,
+                        &otok,
+                        &created,
+                    ],
+                )
+                .await;
+        }
+        Some(updated)
+    }
+
+    fn indexed_lsh_namespaces(&self) -> usize {
+        self.hot_l1.indexed_lsh_namespaces()
+    }
+
+    fn indexed_sparse_namespaces(&self) -> usize {
+        self.hot_l1.indexed_sparse_namespaces()
+    }
+
+    fn hybrid_sparse_rescues(&self) -> u64 {
+        self.hot_l1.hybrid_sparse_rescues()
+    }
+
+    fn hybrid_rrf_promotions(&self) -> u64 {
+        self.hot_l1.hybrid_rrf_promotions()
     }
 }
 

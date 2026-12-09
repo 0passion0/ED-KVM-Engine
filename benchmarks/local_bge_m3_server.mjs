@@ -15,6 +15,7 @@
  */
 
 import http from 'node:http';
+import os from 'node:os';
 import { env, AutoTokenizer, AutoModel } from '@huggingface/transformers';
 
 const PORT = Number(process.env.EMBED_PORT ?? 18090);
@@ -22,18 +23,26 @@ const MODEL_ID = process.env.EMBED_MODEL_ID ?? 'Xenova/bge-m3';
 const MAX_LENGTH = Math.max(64, Math.min(512, Number(process.env.EMBED_MAX_LENGTH ?? 512)));
 const MAX_CHUNKS = Math.max(1, Math.min(4, Number(process.env.EMBED_MAX_CHUNKS ?? 3)));
 const CACHE_DIR = process.env.EMBED_CACHE_DIR ?? './benchmarks/.hf_cache';
+const DEFAULT_INTRA_THREADS = Math.min(
+  4,
+  Math.max(2, Math.floor((os.cpus()?.length || 4) / 2))
+);
+const ORT_INTRA_THREADS = Math.max(
+  1,
+  Math.min(8, Number(process.env.ORT_INTRA_THREADS ?? DEFAULT_INTRA_THREADS))
+);
 
 env.cacheDir = CACHE_DIR;
 
 console.log(
-  `[BGE-M3-Server] Loading real multilingual model: ${MODEL_ID} (dtype=q8, max_length=${MAX_LENGTH}) ...`
+  `[BGE-M3-Server] Loading real multilingual model: ${MODEL_ID} (dtype=q8, max_length=${MAX_LENGTH}, intraThreads=${ORT_INTRA_THREADS}) ...`
 );
 const t0 = Date.now();
 const tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
 const model = await AutoModel.from_pretrained(MODEL_ID, {
   dtype: 'q8',
   session_options: {
-    intraOpNumThreads: Number(process.env.ORT_INTRA_THREADS ?? 2),
+    intraOpNumThreads: ORT_INTRA_THREADS,
     interOpNumThreads: 1,
     graphOptimizationLevel: 'all',
   },
@@ -53,13 +62,28 @@ const SPECIAL_TOKENS = new Set([
 ]);
 const PURE_PUNCT_OR_SPACE = /^[\p{P}\p{S}\s▁]+$/u;
 const memo = new Map();
+const tokenSkipCache = new Map();
+let memoHits = 0;
+
+function isSkippableTokenId(id) {
+  const cached = tokenSkipCache.get(id);
+  if (cached !== undefined) return cached;
+  const piece =
+    tokenizer.model?.vocab?.[id] ??
+    tokenizer.decode([id], { skip_special_tokens: false });
+  const skip = !piece || SPECIAL_TOKENS.has(piece) || PURE_PUNCT_OR_SPACE.test(piece);
+  if (tokenSkipCache.size < 65536) {
+    tokenSkipCache.set(id, skip);
+  }
+  return skip;
+}
 
 function l2Normalize(vec) {
   let sumSq = 0.0;
   for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
-  const norm = Math.sqrt(sumSq) || 1.0;
+  const invNorm = 1.0 / (Math.sqrt(sumSq) || 1.0);
   const out = new Array(vec.length);
-  for (let i = 0; i < vec.length; i++) out[i] = vec[i] / norm;
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i] * invNorm;
   return out;
 }
 
@@ -103,6 +127,7 @@ const ortSemaphore = new AsyncSemaphore(ORT_MAX_CONCURRENCY);
 function memoGet(key) {
   const val = memo.get(key);
   if (val !== undefined) {
+    memoHits += 1;
     // True LRU promotion
     memo.delete(key);
     memo.set(key, val);
@@ -133,7 +158,7 @@ function extractItemFromBatchHidden(
   const idOffset = batchIdx * seqLen;
 
   // 1. Dense CLS vector (token 0)
-  const clsRaw = new Float64Array(hiddenDim);
+  const clsRaw = new Float32Array(hiddenDim);
   for (let d = 0; d < hiddenDim; d++) {
     clsRaw[d] = data[rowOffset + d];
   }
@@ -141,8 +166,8 @@ function extractItemFromBatchHidden(
 
   // 2. Native contextual subword salience from hidden states (respecting attentionMask)
   const validIndices = [];
-  const tokenNorms = new Float64Array(seqLen);
-  const meanVec = new Float64Array(hiddenDim);
+  const tokenNorms = new Float32Array(seqLen);
+  const meanVec = new Float32Array(hiddenDim);
 
   for (let t = 1; t < seqLen; t++) {
     if (attentionMask && Number(attentionMask[idOffset + t]) === 0) {
@@ -150,10 +175,7 @@ function extractItemFromBatchHidden(
     }
     const id = Number(inputIds[idOffset + t]);
     if (!Number.isFinite(id)) break;
-    const piece =
-      tokenizer.model?.vocab?.[id] ??
-      tokenizer.decode([id], { skip_special_tokens: false });
-    if (!piece || SPECIAL_TOKENS.has(piece) || PURE_PUNCT_OR_SPACE.test(piece)) {
+    if (isSkippableTokenId(id)) {
       continue;
     }
     const base = rowOffset + t * hiddenDim;
@@ -169,15 +191,17 @@ function extractItemFromBatchHidden(
 
   let meanNorm = 1e-6;
   if (validIndices.length > 0) {
+    const invLen = 1.0 / validIndices.length;
     let msq = 0.0;
     for (let d = 0; d < hiddenDim; d++) {
-      meanVec[d] /= validIndices.length;
-      msq += meanVec[d] * meanVec[d];
+      const mv = meanVec[d] * invLen;
+      meanVec[d] = mv;
+      msq += mv * mv;
     }
     meanNorm = Math.sqrt(msq) || 1e-6;
   }
 
-  const rawWeights = new Float64Array(validIndices.length);
+  const rawWeights = new Float32Array(validIndices.length);
   let maxRaw = 1e-6;
   for (let idx = 0; idx < validIndices.length; idx++) {
     const { t } = validIndices[idx];
@@ -193,15 +217,16 @@ function extractItemFromBatchHidden(
     if (raw > maxRaw) maxRaw = raw;
   }
 
-  const sparseTokens = [];
+  const invMaxRaw = 1.0 / maxRaw;
+  const sparseTokens = new Array(validIndices.length);
   let pos = startPos;
   for (let idx = 0; idx < validIndices.length; idx++) {
-    const normW = Math.max(0.05, Math.min(1.0, rawWeights[idx] / maxRaw));
-    sparseTokens.push({
+    const normW = Math.max(0.05, Math.min(1.0, rawWeights[idx] * invMaxRaw));
+    sparseTokens[idx] = {
       id: validIndices[idx].id,
       pos,
-      weight: Number(normW.toFixed(4)),
-    });
+      weight: Math.round(normW * 10000) / 10000,
+    };
     pos += 1;
   }
 
@@ -301,24 +326,33 @@ async function embedHybridOne(text) {
   if (cached) return cached;
 
   const chunks = splitLongTextChunks(key || ' ');
+  // Batch all chunks of a long prompt into ONE single ONNX forward pass instead of N sequential passes.
+  const chunkResults =
+    chunks.length === 1
+      ? [await runSingleChunk(chunks[0], 0)]
+      : await runBatchSingleChunks(chunks);
+
   let pooled = null;
   let hiddenDim = 1024;
   const sparseTokens = [];
   let pos = 0;
 
-  for (const ch of chunks) {
-    const res = await runSingleChunk(ch, pos);
+  for (const res of chunkResults) {
     hiddenDim = res.dim;
-    pos = res.nextPos;
     if (!pooled) {
-      pooled = new Float64Array(res.embedding);
+      pooled = new Float32Array(res.embedding);
     } else {
       for (let d = 0; d < hiddenDim; d++) {
         pooled[d] += res.embedding[d];
       }
     }
     for (const st of res.sparseTokens) {
-      sparseTokens.push(st);
+      sparseTokens.push({
+        id: st.id,
+        pos,
+        weight: st.weight,
+      });
+      pos += 1;
     }
   }
 
@@ -393,8 +427,11 @@ const server = http.createServer(async (req, res) => {
         hybrid: true,
         sparse_tokens: true,
         batched: true,
+        intra_threads: ORT_INTRA_THREADS,
         max_length: MAX_LENGTH,
         memo_size: memo.size,
+        memo_hits: memoHits,
+        token_skip_cache_size: tokenSkipCache.size,
       })
     );
     return;

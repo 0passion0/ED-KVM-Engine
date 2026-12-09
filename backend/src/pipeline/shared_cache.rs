@@ -20,6 +20,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
+use crate::adapters::checkpoint::AtomicJsonCheckpointStore;
 use crate::adapters::embedder::{CompositeDenseEmbedder, HybridEmbeddingResult};
 use crate::adapters::oracle::{estimate_chat_context_tokens, estimate_tokens};
 use crate::adapters::storage::{
@@ -32,7 +33,8 @@ use crate::core::crc::{
 use crate::core::fhrr::fnv1a32;
 use crate::core::wtinylfu::LifecycleStats;
 use crate::domain::{
-    current_epoch_ms, round_n, BypassReason, CrcStatus, EdkvmConfig, EdkvmResult, RouteTier,
+    current_epoch_ms, round_n, BypassReason, CrcStatus, EdkvmConfig, EdkvmError, EdkvmResult,
+    RouteTier,
 };
 pub use crate::pipeline::dag::{
     atomize_full_response, CausalDagDecomposer, CausalQueryDag, DependencyEdgeKind, VoIConfig,
@@ -63,9 +65,347 @@ use crate::pipeline::subword_math::{
     extract_diff_window_pair, fallback_sparse_tokens, sparse_tokens_from_map,
 };
 use crate::ports::{
-    DenseEmbedderPort, EmbedderRuntimeConfig, OraclePort, OracleRuntimeConfig, SlmRendererPort,
-    UpstreamChatContext,
+    CheckpointStore, DenseEmbedderPort, EmbedderRuntimeConfig, OraclePort, OracleRuntimeConfig,
+    SlmRendererPort, UpstreamChatContext,
 };
+
+const SHARED_CACHE_SNAPSHOT_FILE: &str = "shared_cache_snapshot.json";
+const SHARED_CACHE_WAL_FILE: &str = "shared_cache.wal.jsonl";
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_f16_vec_b64(vec: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(vec.len() * 2);
+    for &v in vec {
+        let bits = half::f16::from_f32(v).to_le_bytes();
+        bytes.extend_from_slice(&bits);
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(B64_TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_f16_vec_b64(encoded: &str) -> Option<Vec<f32>> {
+    let raw = encoded.as_bytes();
+    if !raw.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((raw.len() / 4) * 3);
+    for chunk in raw.as_chunks::<4>().0 {
+        let v0 = decode_b64_val(chunk[0])?;
+        let v1 = decode_b64_val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { decode_b64_val(chunk[2])? };
+        let v3 = if pad3 { 0 } else { decode_b64_val(chunk[3])? };
+        let n = ((v0 as u32) << 18) | ((v1 as u32) << 12) | ((v2 as u32) << 6) | (v3 as u32);
+        bytes.push(((n >> 16) & 0xFF) as u8);
+        if !pad2 {
+            bytes.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            bytes.push((n & 0xFF) as u8);
+        }
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push(half::f16::from_le_bytes([pair[0], pair[1]]).to_f32());
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompactSnapshotRecord {
+    key: String,
+    namespace: String,
+    tier: CacheTier,
+    normalized_query: String,
+    answer: String,
+    embedding_f16_b64: String,
+    #[serde(default)]
+    embed_model_id: String,
+    #[serde(default)]
+    vector_dim: usize,
+    #[serde(default)]
+    sparse_weights: BTreeMap<String, f32>,
+    #[serde(default)]
+    sparse_tokens: Vec<crate::pipeline::subword_math::SparseToken>,
+    half_life: crate::pipeline::epistemic::TemporalHalfLife,
+    half_life_secs: f64,
+    created_at_ms: u64,
+    knowledge_epoch: u64,
+    model_version: String,
+    prompt_tokens: usize,
+    output_tokens: usize,
+    symbolic_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finish_reason: Option<String>,
+}
+
+impl From<CacheEntryRecord> for CompactSnapshotRecord {
+    fn from(r: CacheEntryRecord) -> Self {
+        let dim = if r.vector_dim > 0 {
+            r.vector_dim
+        } else {
+            r.embedding.len()
+        };
+        Self {
+            key: r.key,
+            namespace: r.namespace,
+            tier: r.tier,
+            normalized_query: r.normalized_query,
+            answer: r.answer,
+            embedding_f16_b64: encode_f16_vec_b64(&r.embedding),
+            embed_model_id: r.embed_model_id,
+            vector_dim: dim,
+            sparse_weights: r.sparse_weights,
+            sparse_tokens: r.sparse_tokens,
+            half_life: r.half_life,
+            half_life_secs: r.half_life_secs,
+            created_at_ms: r.created_at_ms,
+            knowledge_epoch: r.knowledge_epoch,
+            model_version: r.model_version,
+            prompt_tokens: r.prompt_tokens,
+            output_tokens: r.output_tokens,
+            symbolic_json: r.symbolic_json,
+            tool_calls: r.tool_calls,
+            finish_reason: r.finish_reason,
+        }
+    }
+}
+
+impl CompactSnapshotRecord {
+    fn into_cache_entry_record(self) -> Option<CacheEntryRecord> {
+        let embedding = decode_f16_vec_b64(&self.embedding_f16_b64)?;
+        let vector_dim = if self.vector_dim > 0 {
+            self.vector_dim
+        } else {
+            embedding.len()
+        };
+        Some(CacheEntryRecord {
+            key: self.key,
+            namespace: self.namespace,
+            tier: self.tier,
+            normalized_query: self.normalized_query,
+            answer: self.answer,
+            embedding,
+            embed_model_id: self.embed_model_id,
+            vector_dim,
+            sparse_weights: self.sparse_weights,
+            sparse_tokens: self.sparse_tokens,
+            half_life: self.half_life,
+            half_life_secs: self.half_life_secs,
+            created_at_ms: self.created_at_ms,
+            knowledge_epoch: self.knowledge_epoch,
+            model_version: self.model_version,
+            prompt_tokens: self.prompt_tokens,
+            output_tokens: self.output_tokens,
+            symbolic_json: self.symbolic_json,
+            tool_calls: self.tool_calls,
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedCacheSnapshotPayload {
+    version: u32,
+    saved_at: u64,
+    embed_model_id: String,
+    vector_dim: usize,
+    knowledge_epoch: u64,
+    model_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    records: Vec<CacheEntryRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    compact_records: Vec<CompactSnapshotRecord>,
+}
+
+impl SharedCacheSnapshotPayload {
+    fn into_records(self) -> Vec<CacheEntryRecord> {
+        if !self.compact_records.is_empty() {
+            self.compact_records
+                .into_iter()
+                .filter_map(CompactSnapshotRecord::into_cache_entry_record)
+                .collect()
+        } else {
+            self.records
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum SharedCacheWalOp {
+    Put {
+        saved_at: u64,
+        record: Box<CacheEntryRecord>,
+    },
+    InvalidateEpoch {
+        saved_at: u64,
+        new_epoch: u64,
+        model_version: Option<String>,
+    },
+    InvalidateNamespace {
+        saved_at: u64,
+        namespace: String,
+    },
+    InvalidateKey {
+        saved_at: u64,
+        namespace: String,
+        key: String,
+    },
+    Reset {
+        saved_at: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct WalPersistenceConfig {
+    enable_wal: bool,
+    data_dir: String,
+    embed_model_id: String,
+    vector_dim: usize,
+    compact_ops: usize,
+}
+
+enum WalCommand {
+    Append {
+        data_dir: String,
+        line: serde_json::Value,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+fn tool_calls_pii_payload(tool_calls: &[serde_json::Value]) -> String {
+    let mut buf = String::new();
+    for tc in tool_calls {
+        if let Some(func) = tc.get("function") {
+            if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                buf.push_str(name);
+                buf.push(' ');
+            }
+            if let Some(args) = func.get("arguments") {
+                if let Some(s) = args.as_str() {
+                    buf.push_str(s);
+                } else if let Ok(s) = serde_json::to_string(args) {
+                    buf.push_str(&s);
+                }
+                buf.push('\n');
+            }
+        }
+    }
+    buf
+}
+
+fn append_wal_batch(batch: &[(String, serde_json::Value)]) {
+    use std::io::Write;
+    let mut grouped: BTreeMap<&str, Vec<&serde_json::Value>> = BTreeMap::new();
+    for (dir, val) in batch {
+        grouped.entry(dir.as_str()).or_default().push(val);
+    }
+    for (dir, lines) in grouped {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        let dir_path = std::path::Path::new(dir);
+        if std::fs::create_dir_all(dir_path).is_err() {
+            continue;
+        }
+        let wal_path = dir_path.join(SHARED_CACHE_WAL_FILE);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)
+        else {
+            continue;
+        };
+        let mut writer = std::io::BufWriter::new(file);
+        for val in lines {
+            if let Ok(line) = serde_json::to_string(val) {
+                let _ = writeln!(writer, "{line}");
+            }
+        }
+        let _ = writer.flush();
+    }
+}
+
+async fn write_compact_snapshot_to_disk(
+    storage: &Arc<dyn StorageBackend>,
+    data_dir: &str,
+    embed_model_id: &str,
+    vector_dim: usize,
+    truncate_wal: bool,
+) -> EdkvmResult<String> {
+    let records = storage.snapshot_records().await;
+    let lifecycle = storage.lifecycle_stats();
+    let saved_at = current_epoch_ms();
+    let compact_records: Vec<CompactSnapshotRecord> = records
+        .into_iter()
+        .map(CompactSnapshotRecord::from)
+        .collect();
+    let payload = SharedCacheSnapshotPayload {
+        version: 2,
+        saved_at,
+        embed_model_id: embed_model_id.to_string(),
+        vector_dim,
+        knowledge_epoch: lifecycle.knowledge_epoch,
+        model_version: lifecycle.active_model_version,
+        records: Vec::new(),
+        compact_records,
+    };
+    let value = serde_json::to_value(payload).map_err(|err| {
+        EdkvmError::PersistenceFailure(format!("failed to encode shared cache snapshot: {err}"))
+    })?;
+    let dir_owned = data_dir.to_string();
+    tokio::task::spawn_blocking(move || {
+        let store = AtomicJsonCheckpointStore;
+        let path = store.save_json(&dir_owned, SHARED_CACHE_SNAPSHOT_FILE, &value)?;
+        if truncate_wal {
+            let _ = store.truncate_wal(&dir_owned, SHARED_CACHE_WAL_FILE);
+        }
+        Ok(path)
+    })
+    .await
+    .map_err(|err| {
+        EdkvmError::PersistenceFailure(format!("shared cache snapshot task panicked: {err}"))
+    })?
+}
 
 /// Detailed miss-stage attribution counters for anti-overfitting analysis & production observability.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +458,8 @@ pub struct SharedGatewayOutcome {
     pub reranker_score: Option<f64>,
     pub roi_gate_bypassed: bool,
     pub dag_decision: Option<&'static str>,
+    pub hit_storage_namespace: Option<String>,
+    pub hit_key: Option<String>,
 }
 
 fn shared_atomic_namespace(scope: &RequestScope) -> String {
@@ -233,6 +575,19 @@ pub struct AdminStatsSnapshot {
     pub conditional_crc: ConditionalCrcStatus,
     pub rolling_shadow_quality: f64,
     pub shadow_audit_count: u64,
+    pub online_shadow_audits_sampled: u64,
+    pub shadow_auto_heals_refreshed: u64,
+    pub shadow_auto_heals_evicted: u64,
+    pub wal_compactions: u64,
+    pub wal_ops_pending: u64,
+    pub indexed_lsh_namespaces: usize,
+    pub indexed_sparse_namespaces: usize,
+    pub hybrid_sparse_rescues: u64,
+    pub hybrid_rrf_promotions: u64,
+    pub zero_embed_exact_hits: u64,
+    pub embedder: crate::adapters::embedder::EmbedderStats,
+    pub tool_policy_blocked: u64,
+    pub tool_hit_counts: BTreeMap<String, u64>,
     pub rate_limiter_rejected: u64,
     pub embedding_breaker: CircuitBreakerSnapshot,
     pub storage_breaker: CircuitBreakerSnapshot,
@@ -544,6 +899,12 @@ struct SharedTelemetryCounters {
     total_latency_us: AtomicU64,
     shadow_audit_count: AtomicU64,
     shadow_quality_sum_bp: AtomicU64, // basis points (0..10000 per audit)
+    online_shadow_audits_sampled: AtomicU64,
+    shadow_auto_heals_refreshed: AtomicU64,
+    shadow_auto_heals_evicted: AtomicU64,
+    zero_embed_exact_hits: AtomicU64,
+    tool_policy_blocked: AtomicU64,
+    tool_hit_counts: DashMap<String, u64>,
     bypass_reason_counts: DashMap<BypassReason, u64>,
     l2_write_rejected_counts: DashMap<L2WriteRejectionReason, u64>,
 }
@@ -577,6 +938,12 @@ impl Default for SharedTelemetryCounters {
             total_latency_us: AtomicU64::new(0),
             shadow_audit_count: AtomicU64::new(0),
             shadow_quality_sum_bp: AtomicU64::new(0),
+            online_shadow_audits_sampled: AtomicU64::new(0),
+            shadow_auto_heals_refreshed: AtomicU64::new(0),
+            shadow_auto_heals_evicted: AtomicU64::new(0),
+            zero_embed_exact_hits: AtomicU64::new(0),
+            tool_policy_blocked: AtomicU64::new(0),
+            tool_hit_counts: DashMap::new(),
             bypass_reason_counts: DashMap::new(),
             l2_write_rejected_counts: DashMap::new(),
         }
@@ -612,6 +979,17 @@ pub struct SharedKvGateway {
     probes: Arc<LatentProbes>,
     /// Phase 6 empirical shadow-audit drift half-life tracker (zero temporal lexicons).
     drift_tracker: OnlineDriftHalfLifeTracker,
+    /// Snapshot & WAL persistence settings (shared with async batched WAL worker).
+    persistence_cfg: Arc<RwLock<WalPersistenceConfig>>,
+    /// Dedicated background WAL batch writer + auto-compactor channel (lazily spawned on Tokio).
+    wal_worker: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<WalCommand>>>,
+    wal_ops_pending: Arc<AtomicU64>,
+    wal_ops_since_compaction: Arc<AtomicU64>,
+    wal_compactions: Arc<AtomicU64>,
+    compaction_in_flight: Arc<AtomicBool>,
+    /// Bounded concurrency limiter & stride sequence for online shadow audit sampling on cache hits.
+    shadow_audit_permits: Arc<tokio::sync::Semaphore>,
+    shadow_audit_seq: AtomicU64,
 }
 
 impl SharedKvGateway {
@@ -674,6 +1052,20 @@ impl SharedKvGateway {
             eval_oracle_delay_ms: AtomicU64::new(0),
             probes: Arc::new(LatentProbes::load_default(&config.latent_probes_path)),
             drift_tracker: OnlineDriftHalfLifeTracker::new(),
+            persistence_cfg: Arc::new(RwLock::new(WalPersistenceConfig {
+                enable_wal: config.enable_wal,
+                data_dir: config.data_dir.clone(),
+                embed_model_id: config.effective_embed_model_id(),
+                vector_dim: config.embed_vector_dim,
+                compact_ops: config.wal_compact_ops,
+            })),
+            wal_worker: std::sync::Mutex::new(None),
+            wal_ops_pending: Arc::new(AtomicU64::new(0)),
+            wal_ops_since_compaction: Arc::new(AtomicU64::new(0)),
+            wal_compactions: Arc::new(AtomicU64::new(0)),
+            compaction_in_flight: Arc::new(AtomicBool::new(false)),
+            shadow_audit_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            shadow_audit_seq: AtomicU64::new(0),
         }
     }
 
@@ -765,6 +1157,567 @@ impl SharedKvGateway {
         if let Ok(mut rc) = self.last_reranker_cfg.write() {
             *rc = reranker_config_from(config);
         }
+        if let Ok(mut pc) = self.persistence_cfg.write() {
+            pc.enable_wal = config.enable_wal;
+            pc.data_dir = config.data_dir.clone();
+            pc.embed_model_id = config.effective_embed_model_id();
+            pc.vector_dim = config.embed_vector_dim;
+            pc.compact_ops = config.wal_compact_ops;
+        }
+    }
+
+    fn wal_target(&self) -> Option<String> {
+        let guard = self.persistence_cfg.read().ok()?;
+        (guard.enable_wal && !guard.data_dir.trim().is_empty()).then(|| guard.data_dir.clone())
+    }
+
+    fn ensure_wal_sender(&self) -> Option<tokio::sync::mpsc::UnboundedSender<WalCommand>> {
+        let mut slot = self.wal_worker.lock().ok()?;
+        if let Some(ref tx) = *slot {
+            if !tx.is_closed() {
+                return Some(tx.clone());
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WalCommand>();
+        let storage = Arc::clone(&self.storage);
+        let persistence_cfg = Arc::clone(&self.persistence_cfg);
+        let wal_ops_pending = Arc::clone(&self.wal_ops_pending);
+        let wal_ops_since_compaction = Arc::clone(&self.wal_ops_since_compaction);
+        let wal_compactions = Arc::clone(&self.wal_compactions);
+        let compaction_in_flight = Arc::clone(&self.compaction_in_flight);
+
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch: Vec<(String, serde_json::Value)> = Vec::new();
+                let mut acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+                let mut flushers: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+                match first {
+                    WalCommand::Append {
+                        data_dir,
+                        line,
+                        ack,
+                    } => {
+                        batch.push((data_dir, line));
+                        acks.push(ack);
+                    }
+                    WalCommand::Flush(done) => flushers.push(done),
+                }
+                while batch.len() < 128 {
+                    match rx.try_recv() {
+                        Ok(WalCommand::Append {
+                            data_dir,
+                            line,
+                            ack,
+                        }) => {
+                            batch.push((data_dir, line));
+                            acks.push(ack);
+                        }
+                        Ok(WalCommand::Flush(done)) => flushers.push(done),
+                        Err(_) => break,
+                    }
+                }
+                if !batch.is_empty() {
+                    let count = batch.len() as u64;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        append_wal_batch(&batch);
+                    })
+                    .await;
+                    let _ =
+                        wal_ops_pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(count))
+                        });
+                    for ack in acks {
+                        let _ = ack.send(());
+                    }
+                    let ops_now =
+                        wal_ops_since_compaction.fetch_add(count, Ordering::Relaxed) + count;
+                    let cfg_opt = persistence_cfg.read().ok().map(|g| g.clone());
+                    if let Some(cfg) = cfg_opt {
+                        let threshold = cfg.compact_ops.max(16) as u64;
+                        if cfg.enable_wal
+                            && !cfg.data_dir.trim().is_empty()
+                            && ops_now >= threshold
+                            && compaction_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            let res = write_compact_snapshot_to_disk(
+                                &storage,
+                                &cfg.data_dir,
+                                &cfg.embed_model_id,
+                                cfg.vector_dim,
+                                true,
+                            )
+                            .await;
+                            if res.is_ok() {
+                                wal_ops_since_compaction.store(0, Ordering::Relaxed);
+                                wal_compactions.fetch_add(1, Ordering::Relaxed);
+                            }
+                            compaction_in_flight.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                for done in flushers {
+                    let _ = done.send(());
+                }
+            }
+        });
+
+        *slot = Some(tx.clone());
+        Some(tx)
+    }
+
+    /// Wait until all queued async WAL appends and any triggered auto-compaction have committed.
+    pub async fn flush_wal(&self) {
+        let tx_opt = self
+            .wal_worker
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|tx| !tx.is_closed());
+        if let Some(tx) = tx_opt {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if tx.send(WalCommand::Flush(done_tx)).is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+    }
+
+    async fn append_wal_record_if_enabled(&self, op: SharedCacheWalOp) {
+        let Some(data_dir) = self.wal_target() else {
+            return;
+        };
+        let Ok(val) = serde_json::to_value(&op) else {
+            return;
+        };
+        if let Some(tx) = self.ensure_wal_sender() {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            self.wal_ops_pending.fetch_add(1, Ordering::Relaxed);
+            if tx
+                .send(WalCommand::Append {
+                    data_dir: data_dir.clone(),
+                    line: val.clone(),
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                let _ = ack_rx.await;
+                return;
+            }
+            let _ = self
+                .wal_ops_pending
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let store = AtomicJsonCheckpointStore;
+            let _ = store.append_wal_line(&data_dir, SHARED_CACHE_WAL_FILE, &val);
+        })
+        .await;
+    }
+
+    /// Persist all L1/L2 cached records (answers, FP16 embeddings, sparse tokens, tool_calls, trajectories)
+    /// atomically to `shared_cache_snapshot.json` (compact v2 format) and truncate `shared_cache.wal.jsonl`.
+    pub async fn save_snapshot(&self, config: &EdkvmConfig) -> EdkvmResult<String> {
+        let data_dir = config.data_dir.trim().to_string();
+        if data_dir.is_empty() {
+            return Err(EdkvmError::InvalidInput(
+                "data_dir must be non-empty to save shared cache snapshot".into(),
+            ));
+        }
+        self.flush_wal().await;
+        let path = write_compact_snapshot_to_disk(
+            &self.storage,
+            &data_dir,
+            &config.effective_embed_model_id(),
+            config.embed_vector_dim,
+            config.enable_wal,
+        )
+        .await?;
+        self.wal_ops_since_compaction.store(0, Ordering::Relaxed);
+        Ok(path)
+    }
+
+    /// Synchronously restore `shared_cache_snapshot.json` (v1 or compact v2) and replay incremental WAL entries on boot.
+    pub fn load_snapshot_sync(&self, config: &EdkvmConfig) -> EdkvmResult<usize> {
+        let data_dir = config.data_dir.trim();
+        if data_dir.is_empty() {
+            return Ok(0);
+        }
+        let store = AtomicJsonCheckpointStore;
+        let active_embed_id = config.effective_embed_model_id();
+        let active_dim = config.embed_vector_dim;
+        let mut base_saved_at = 0_u64;
+        let mut restored = 0_usize;
+
+        if let Some(raw) = store.load_json(data_dir, SHARED_CACHE_SNAPSHOT_FILE)? {
+            if let Ok(payload) = serde_json::from_value::<SharedCacheSnapshotPayload>(raw) {
+                let embed_compatible = (payload.embed_model_id.is_empty()
+                    || payload.embed_model_id == active_embed_id)
+                    && (payload.vector_dim == 0
+                        || active_dim == 0
+                        || payload.vector_dim == active_dim);
+                if (payload.version == 1 || payload.version == 2) && embed_compatible {
+                    base_saved_at = payload.saved_at;
+                    let mv = (!payload.model_version.trim().is_empty())
+                        .then(|| payload.model_version.clone());
+                    if payload.knowledge_epoch > self.storage.lifecycle_stats().knowledge_epoch {
+                        let _ = self
+                            .storage
+                            .sync_remote_epoch_sync(payload.knowledge_epoch, mv);
+                    }
+                    restored += self.storage.restore_records_sync(payload.into_records());
+                }
+            }
+        }
+
+        let (wal_lines, _) = store.read_wal_lines(data_dir, SHARED_CACHE_WAL_FILE)?;
+        let mut wal_replayed = 0_u64;
+        for line in wal_lines {
+            let Ok(op) = serde_json::from_value::<SharedCacheWalOp>(line) else {
+                continue;
+            };
+            match op {
+                SharedCacheWalOp::Put { saved_at, record } => {
+                    if saved_at >= base_saved_at {
+                        restored += self.storage.restore_records_sync(vec![*record]);
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateEpoch {
+                    saved_at,
+                    new_epoch,
+                    model_version,
+                } => {
+                    if saved_at >= base_saved_at {
+                        let _ = self
+                            .storage
+                            .sync_remote_epoch_sync(new_epoch, model_version);
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateNamespace {
+                    saved_at,
+                    namespace,
+                } => {
+                    if saved_at >= base_saved_at {
+                        let removed = self.storage.invalidate_namespace_sync(&namespace);
+                        restored = restored.saturating_sub(removed);
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateKey {
+                    saved_at,
+                    namespace,
+                    key,
+                } => {
+                    if saved_at >= base_saved_at {
+                        if self.storage.invalidate_key_sync(&namespace, &key) {
+                            restored = restored.saturating_sub(1);
+                        }
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::Reset { saved_at } => {
+                    if saved_at >= base_saved_at {
+                        self.storage.clear_sync();
+                        restored = 0;
+                        wal_replayed += 1;
+                    }
+                }
+            }
+        }
+        self.wal_ops_since_compaction
+            .store(wal_replayed, Ordering::Relaxed);
+        Ok(restored)
+    }
+
+    /// Asynchronously reload `shared_cache_snapshot.json` (v1 or compact v2) and incremental WAL entries.
+    pub async fn load_snapshot(&self, config: &EdkvmConfig) -> EdkvmResult<usize> {
+        let cfg = config.clone();
+        let data_dir = cfg.data_dir.trim().to_string();
+        if data_dir.is_empty() {
+            return Ok(0);
+        }
+        self.flush_wal().await;
+        let active_embed_id = cfg.effective_embed_model_id();
+        let active_dim = cfg.embed_vector_dim;
+
+        let (snap_opt, wal_lines) = tokio::task::spawn_blocking(move || {
+            let store = AtomicJsonCheckpointStore;
+            let snap = store.load_json(&data_dir, SHARED_CACHE_SNAPSHOT_FILE)?;
+            let (wal, _) = store.read_wal_lines(&data_dir, SHARED_CACHE_WAL_FILE)?;
+            Ok::<_, EdkvmError>((snap, wal))
+        })
+        .await
+        .map_err(|err| {
+            EdkvmError::PersistenceFailure(format!("shared cache load task panicked: {err}"))
+        })??;
+
+        let mut base_saved_at = 0_u64;
+        let mut restored = 0_usize;
+
+        if let Some(raw) = snap_opt {
+            if let Ok(payload) = serde_json::from_value::<SharedCacheSnapshotPayload>(raw) {
+                let embed_compatible = (payload.embed_model_id.is_empty()
+                    || payload.embed_model_id == active_embed_id)
+                    && (payload.vector_dim == 0
+                        || active_dim == 0
+                        || payload.vector_dim == active_dim);
+                if (payload.version == 1 || payload.version == 2) && embed_compatible {
+                    base_saved_at = payload.saved_at;
+                    let mv = (!payload.model_version.trim().is_empty())
+                        .then(|| payload.model_version.clone());
+                    if payload.knowledge_epoch > self.storage.lifecycle_stats().knowledge_epoch {
+                        let _ = self
+                            .storage
+                            .sync_remote_epoch(payload.knowledge_epoch, mv)
+                            .await;
+                    }
+                    restored += self.storage.restore_records(payload.into_records()).await;
+                }
+            }
+        }
+
+        let mut wal_replayed = 0_u64;
+        for line in wal_lines {
+            let Ok(op) = serde_json::from_value::<SharedCacheWalOp>(line) else {
+                continue;
+            };
+            match op {
+                SharedCacheWalOp::Put { saved_at, record } => {
+                    if saved_at >= base_saved_at {
+                        restored += self.storage.restore_records(vec![*record]).await;
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateEpoch {
+                    saved_at,
+                    new_epoch,
+                    model_version,
+                } => {
+                    if saved_at >= base_saved_at {
+                        let _ = self
+                            .storage
+                            .sync_remote_epoch(new_epoch, model_version)
+                            .await;
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateNamespace {
+                    saved_at,
+                    namespace,
+                } => {
+                    if saved_at >= base_saved_at {
+                        let removed = self.storage.invalidate_namespace(&namespace).await;
+                        restored = restored.saturating_sub(removed);
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::InvalidateKey {
+                    saved_at,
+                    namespace,
+                    key,
+                } => {
+                    if saved_at >= base_saved_at {
+                        if self.storage.invalidate_key(&namespace, &key).await {
+                            restored = restored.saturating_sub(1);
+                        }
+                        wal_replayed += 1;
+                    }
+                }
+                SharedCacheWalOp::Reset { saved_at } => {
+                    if saved_at >= base_saved_at {
+                        self.storage.clear().await;
+                        restored = 0;
+                        wal_replayed += 1;
+                    }
+                }
+            }
+        }
+        self.wal_ops_since_compaction
+            .store(wal_replayed, Ordering::Relaxed);
+        Ok(restored)
+    }
+
+    fn paired_mirror_namespace(namespace: &str) -> Option<String> {
+        if let Some(rest) = namespace.strip_prefix("l2_global::shared") {
+            Some(format!("global::l2_shared{rest}"))
+        } else {
+            namespace
+                .strip_prefix("global::l2_shared")
+                .map(|rest| format!("l2_global::shared{rest}"))
+        }
+    }
+
+    /// Surgical O(K) namespace eviction without bumping the global knowledge epoch.
+    pub async fn invalidate_namespace(&self, namespace: &str) -> usize {
+        let ns = namespace.trim();
+        if ns.is_empty() {
+            return 0;
+        }
+        let mut removed = self.storage.invalidate_namespace(ns).await;
+        self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateNamespace {
+            saved_at: current_epoch_ms(),
+            namespace: ns.to_string(),
+        })
+        .await;
+        if let Some(mirror_ns) = Self::paired_mirror_namespace(ns) {
+            removed += self.storage.invalidate_namespace(&mirror_ns).await;
+            self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateNamespace {
+                saved_at: current_epoch_ms(),
+                namespace: mirror_ns,
+            })
+            .await;
+        }
+        self.flush_wal().await;
+        self.redis_bus
+            .publish(&ClusterSyncEvent::InvalidateEpoch {
+                new_epoch: self.storage.lifecycle_stats().knowledge_epoch,
+                model_version: None,
+                namespace: Some(ns.to_string()),
+            })
+            .await;
+        removed
+    }
+
+    /// Surgical O(1) single-key eviction within `namespace` (canonicalizes raw query keys unless `traj::`).
+    pub async fn invalidate_key(&self, namespace: &str, raw_key: &str) -> bool {
+        let ns = namespace.trim();
+        let trimmed = raw_key.trim();
+        if ns.is_empty() || trimmed.is_empty() {
+            return false;
+        }
+        let mirror_opt = Self::paired_mirror_namespace(ns);
+        let resolved_key = if trimmed.starts_with("traj::") {
+            trimmed.to_string()
+        } else {
+            let exact_removed = self.storage.invalidate_key(ns, trimmed).await;
+            let mirror_exact = if let Some(ref mns) = mirror_opt {
+                self.storage.invalidate_key(mns, trimmed).await
+            } else {
+                false
+            };
+            if exact_removed || mirror_exact {
+                self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateKey {
+                    saved_at: current_epoch_ms(),
+                    namespace: ns.to_string(),
+                    key: trimmed.to_string(),
+                })
+                .await;
+                if let Some(mns) = mirror_opt {
+                    self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateKey {
+                        saved_at: current_epoch_ms(),
+                        namespace: mns,
+                        key: trimmed.to_string(),
+                    })
+                    .await;
+                }
+                self.flush_wal().await;
+                return true;
+            }
+            canonical_cache_key(trimmed)
+        };
+        if resolved_key.is_empty() {
+            return false;
+        }
+        let removed_primary = self.storage.invalidate_key(ns, &resolved_key).await;
+        self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateKey {
+            saved_at: current_epoch_ms(),
+            namespace: ns.to_string(),
+            key: resolved_key.clone(),
+        })
+        .await;
+        let removed_mirror = if let Some(mns) = mirror_opt {
+            let r = self.storage.invalidate_key(&mns, &resolved_key).await;
+            self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateKey {
+                saved_at: current_epoch_ms(),
+                namespace: mns,
+                key: resolved_key,
+            })
+            .await;
+            r
+        } else {
+            false
+        };
+        self.flush_wal().await;
+        removed_primary || removed_mirror
+    }
+
+    /// Atomically refresh a cached entry in-place across its primary namespace and any paired
+    /// L2/atomic mirror namespace, persist the updated record to WAL, and notify cluster peers.
+    #[allow(clippy::too_many_arguments)]
+    async fn refresh_cached_entry_with_mirror(
+        &self,
+        namespace: &str,
+        key: &str,
+        new_answer: String,
+        new_tool_calls: Option<Vec<serde_json::Value>>,
+        new_finish_reason: Option<String>,
+        new_output_tokens: usize,
+    ) -> bool {
+        let now_ms = current_epoch_ms();
+        let mut refreshed_any = false;
+        let mirror_opt = Self::paired_mirror_namespace(namespace);
+        if let Some(updated) = self
+            .storage
+            .refresh_entry(
+                namespace,
+                key,
+                new_answer.clone(),
+                new_tool_calls.clone(),
+                new_finish_reason.clone(),
+                new_output_tokens,
+                now_ms,
+            )
+            .await
+        {
+            refreshed_any = true;
+            if updated.tier == CacheTier::L2GlobalShared {
+                self.redis_bus
+                    .publish(&ClusterSyncEvent::Upsert {
+                        key: updated.key.clone(),
+                        namespace: updated.namespace.clone(),
+                        knowledge_epoch: updated.knowledge_epoch,
+                    })
+                    .await;
+            }
+            self.append_wal_record_if_enabled(SharedCacheWalOp::Put {
+                saved_at: now_ms,
+                record: Box::new(updated),
+            })
+            .await;
+        }
+        if let Some(mirror_ns) = mirror_opt {
+            if let Some(updated_mirror) = self
+                .storage
+                .refresh_entry(
+                    &mirror_ns,
+                    key,
+                    new_answer,
+                    new_tool_calls,
+                    new_finish_reason,
+                    new_output_tokens,
+                    now_ms,
+                )
+                .await
+            {
+                refreshed_any = true;
+                self.append_wal_record_if_enabled(SharedCacheWalOp::Put {
+                    saved_at: now_ms,
+                    record: Box::new(updated_mirror),
+                })
+                .await;
+            }
+        }
+        if refreshed_any {
+            self.flush_wal().await;
+        }
+        refreshed_any
     }
 
     /// One-click O(1) knowledge-epoch invalidation backed by Redis atomic Epoch Lease + Redis Streams.
@@ -787,6 +1740,14 @@ impl SharedKvGateway {
             local_epoch
         };
 
+        self.append_wal_record_if_enabled(SharedCacheWalOp::InvalidateEpoch {
+            saved_at: current_epoch_ms(),
+            new_epoch: effective_epoch,
+            model_version: new_model_version.clone(),
+        })
+        .await;
+        self.flush_wal().await;
+
         self.redis_bus
             .publish(&ClusterSyncEvent::InvalidateEpoch {
                 new_epoch: effective_epoch,
@@ -801,6 +1762,8 @@ impl SharedKvGateway {
     pub async fn reset(&self) {
         self.storage.clear().await;
         self.singleflight.reset_stats();
+        self.embedder.reset_stats();
+        self.embedder.clear_cache();
         self.reranker.reset_stats();
         self.roi_gate.reset();
         self.redis_bus.reset_stats();
@@ -870,6 +1833,22 @@ impl SharedKvGateway {
         self.counters
             .shadow_quality_sum_bp
             .store(0, Ordering::Relaxed);
+        self.counters
+            .online_shadow_audits_sampled
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .shadow_auto_heals_refreshed
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .shadow_auto_heals_evicted
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .zero_embed_exact_hits
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .tool_policy_blocked
+            .store(0, Ordering::Relaxed);
+        self.counters.tool_hit_counts.clear();
         self.counters.bypass_reason_counts.clear();
         self.counters.l2_write_rejected_counts.clear();
     }
@@ -1036,7 +2015,14 @@ impl SharedKvGateway {
 
         let candidates = self
             .storage
-            .search_candidates(namespace, embedding, 8, search_floor)
+            .search_candidates_hybrid(
+                namespace,
+                embedding,
+                query_sparse,
+                &fp.sparse_tokens,
+                8,
+                search_floor,
+            )
             .await;
         self.storage_breaker.record_success();
 
@@ -1079,7 +2065,6 @@ impl SharedKvGateway {
 
         let mut survivors: Vec<EvaluatedCandidate> = Vec::new();
         let mut first_veto = HardVetoReason::None;
-        let _ = query_sparse;
 
         for cand in candidates {
             let mut cand_fp: SymbolicFingerprint = serde_json::from_str(&cand.record.symbolic_json)
@@ -1488,9 +2473,15 @@ impl SharedKvGateway {
         let chosen = &survivors[chosen_idx];
 
         let tool_call_equiv_ok = if chosen.record.tool_calls.is_some() {
-            chosen.raw_cosine >= 0.94
-                && best_risk <= 0.10
-                && chosen.soft_risk.uncovered_mass_a <= 0.15
+            if ce_ran_on_chosen {
+                chosen.raw_cosine >= 0.90
+                    && best_risk <= 0.12
+                    && chosen.soft_risk.uncovered_mass_a <= 0.30
+            } else {
+                chosen.raw_cosine >= 0.94
+                    && best_risk <= 0.10
+                    && chosen.soft_risk.uncovered_mass_a <= 0.15
+            }
         } else {
             true
         };
@@ -1797,9 +2788,20 @@ impl SharedKvGateway {
                 return false;
             }
         }
-        if config.enable_pii_guard {
-            if let Some(tcs) = tool_calls.filter(|s| !s.is_empty()) {
-                let serialized_tools = serde_json::to_string(tcs).unwrap_or_default();
+        if let Some(tcs) = tool_calls.filter(|s| !s.is_empty()) {
+            if !WriteAdmissionGuard::is_tool_calls_permitted(tcs, config) {
+                self.counters
+                    .tool_policy_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                *self
+                    .counters
+                    .l2_write_rejected_counts
+                    .entry(L2WriteRejectionReason::ToolPolicyBlocked)
+                    .or_insert(0) += 1;
+                return false;
+            }
+            if config.enable_pii_guard {
+                let serialized_tools = tool_calls_pii_payload(tcs);
                 if SecurityGuard::inspect_response(&serialized_tools, config) != BypassReason::None
                 {
                     *self
@@ -1844,7 +2846,17 @@ impl SharedKvGateway {
         };
         let epoch = rec.knowledge_epoch;
         let ns = rec.namespace.clone();
+        let wal_rec = self.wal_target().is_some().then(|| rec.clone());
         let admitted = self.storage.put(rec).await;
+        if admitted {
+            if let Some(record) = wal_rec {
+                self.append_wal_record_if_enabled(SharedCacheWalOp::Put {
+                    saved_at: current_epoch_ms(),
+                    record: Box::new(record),
+                })
+                .await;
+            }
+        }
         if admitted && tier == CacheTier::L2GlobalShared {
             self.redis_bus
                 .publish(&ClusterSyncEvent::Upsert {
@@ -2185,6 +3197,140 @@ impl SharedKvGateway {
             reranker_score: None,
             roi_gate_bypassed: false,
             dag_decision: None,
+            hit_storage_namespace: Some(rec.namespace),
+            hit_key: Some(rec.key),
+        })
+    }
+
+    /// Stage-0 Zero-Embed O(1) exact cache pre-check executed BEFORE calling remote ONNX embedding.
+    ///
+    /// Safety invariant:
+    ///   - Only fires when `assessment.tier != CacheTier::Bypass` and `effective_query == raw_user_query`.
+    ///   - Every entry stored in `self.storage` already passed `SecurityGuard`, `LatentProbes`, and
+    ///     `WriteAdmissionGuard` on admission.
+    ///   - `self.storage.get_exact` enforces `embed_model_id`, `vector_dim`, `knowledge_epoch`,
+    ///     `model_version`, and `temporal_decay_weight >= 0.25`.
+    ///   - Eliminates 25-80ms remote ONNX embedding latency on exact repeats (`embed_ms = 0.0`).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_zero_embed_exact_hit(
+        self: &Arc<Self>,
+        assessment: &EpistemicAssessment,
+        scope: &RequestScope,
+        effective_query: &str,
+        raw_user_query: &str,
+        prompt_tokens_est: usize,
+        t0: Instant,
+        prior_embed_ms: f64,
+        config: &EdkvmConfig,
+        reference_qa: &Arc<BTreeMap<String, String>>,
+    ) -> Option<SharedGatewayOutcome> {
+        if assessment.tier == CacheTier::Bypass || effective_query != raw_user_query {
+            return None;
+        }
+        if !self.storage_breaker.allow_call() {
+            return None;
+        }
+        let key = canonical_cache_key(effective_query);
+        let primary_ns = &assessment.effective_namespace;
+        let atomic_ns = shared_atomic_namespace(scope);
+        let allow_shared =
+            Self::can_probe_shared_atomic(assessment, false, effective_query, config)
+                && atomic_ns != *primary_ns;
+
+        let hit_rec = if allow_shared {
+            let (p_exact, s_exact) = tokio::join!(
+                self.storage.get_exact(primary_ns, &key),
+                self.storage.get_exact(&atomic_ns, &key)
+            );
+            p_exact.or(s_exact)?
+        } else {
+            self.storage.get_exact(primary_ns, &key).await?
+        };
+        self.storage_breaker.record_success();
+
+        match assessment.tier {
+            CacheTier::L1Private => {
+                self.counters
+                    .l1_private_hits
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            CacheTier::L2GlobalShared => {
+                self.counters.l2_global_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            CacheTier::Bypass => {}
+        }
+        self.counters
+            .zero_embed_exact_hits
+            .fetch_add(1, Ordering::Relaxed);
+
+        let out_est = hit_rec
+            .output_tokens
+            .max(estimate_tokens(&hit_rec.answer).max(4));
+        self.roi_gate
+            .observe_output_tokens(&assessment.effective_namespace, out_est);
+        self.maybe_spawn_hit_shadow_audit(
+            &assessment.effective_namespace,
+            HitRoutePath::FastNoCe,
+            0.0,
+            effective_query,
+            &hit_rec.answer,
+            config,
+            reference_qa,
+        );
+        self.record_token_totals(prompt_tokens_est, out_est, 0, 0, t0);
+        let latency_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
+        let replayed_tool_calls = hit_rec
+            .tool_calls
+            .as_deref()
+            .map(|tcs| rebind_fresh_tool_call_ids(tcs, current_epoch_ms()));
+        let replayed_finish = hit_rec.finish_reason.clone().or_else(|| {
+            if replayed_tool_calls.is_some() {
+                Some("tool_calls".to_string())
+            } else {
+                Some("stop".to_string())
+            }
+        });
+
+        Some(SharedGatewayOutcome {
+            response_text: hit_rec.answer,
+            route: RouteTier::LocalDirect,
+            cache_tier: assessment.tier,
+            namespace: assessment.effective_namespace.clone(),
+            guard_reason: BypassReason::None,
+            writeback_skipped: false,
+            was_partial_hit: false,
+            was_coalesced: false,
+            was_decontextualized: assessment.was_decontextualized,
+            dag_node_count: 1,
+            dag_cached_nodes: 1,
+            dag_miss_nodes: 0,
+            similarity_score: 1.0,
+            risk_score: 0.0,
+            lambda_t: config.crc_fast_risk_threshold,
+            prompt_tokens_est,
+            output_tokens_est: out_est,
+            upstream_prompt_tokens: 0,
+            upstream_output_tokens: 0,
+            upstream_cached_tokens: 0,
+            path_b_anchor_tokens: 0,
+            tokens_saved_est: prompt_tokens_est + out_est,
+            output_tokens_saved_est: out_est,
+            latency_ms,
+            middleware_overhead_ms: latency_ms,
+            embed_ms: round_n(prior_embed_ms, 2),
+            rerank_ms: 0.0,
+            upstream_ttft_ms: 0.0,
+            upstream_total_ms: 0.0,
+            tool_calls: replayed_tool_calls,
+            finish_reason: replayed_finish,
+            fail_open_triggered: false,
+            decision_stage: "HIT_EXACT_ZERO_EMBED",
+            reranker_triggered: false,
+            reranker_score: None,
+            roi_gate_bypassed: false,
+            dag_decision: None,
+            hit_storage_namespace: Some(hit_rec.namespace),
+            hit_key: Some(hit_rec.key),
         })
     }
 
@@ -2227,9 +3373,20 @@ impl SharedKvGateway {
                 return false;
             }
         }
-        if config.enable_pii_guard {
-            if let Some(tcs) = tool_calls.filter(|s| !s.is_empty()) {
-                let serialized_tools = serde_json::to_string(tcs).unwrap_or_default();
+        if let Some(tcs) = tool_calls.filter(|s| !s.is_empty()) {
+            if !WriteAdmissionGuard::is_tool_calls_permitted(tcs, config) {
+                self.counters
+                    .tool_policy_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                *self
+                    .counters
+                    .l2_write_rejected_counts
+                    .entry(L2WriteRejectionReason::ToolPolicyBlocked)
+                    .or_insert(0) += 1;
+                return false;
+            }
+            if config.enable_pii_guard {
+                let serialized_tools = tool_calls_pii_payload(tcs);
                 if SecurityGuard::inspect_response(&serialized_tools, config) != BypassReason::None
                 {
                     *self
@@ -2266,7 +3423,18 @@ impl SharedKvGateway {
             tool_calls: tool_calls.filter(|s| !s.is_empty()).map(|s| s.to_vec()),
             finish_reason: finish_reason.map(str::to_string),
         };
-        self.storage.put(rec).await
+        let wal_rec = self.wal_target().is_some().then(|| rec.clone());
+        let admitted = self.storage.put(rec).await;
+        if admitted {
+            if let Some(record) = wal_rec {
+                self.append_wal_record_if_enabled(SharedCacheWalOp::Put {
+                    saved_at: current_epoch_ms(),
+                    record: Box::new(record),
+                })
+                .await;
+            }
+        }
+        admitted
     }
 
     async fn maybe_promote_topic_switch_assessment(
@@ -2278,6 +3446,7 @@ impl SharedKvGateway {
     ) -> f64 {
         if scope.has_tool_messages
             || assessment.tier != CacheTier::L1Private
+            || assessment.needs_context_disambiguation()
             || !config.enable_l2_global_sharing
         {
             return 0.0;
@@ -2296,6 +3465,7 @@ impl SharedKvGateway {
             .unwrap_or("")
             .trim_start_matches("user:")
             .trim_start_matches("assistant:")
+            .trim_start_matches("tool:")
             .trim();
         if last_turn.is_empty() {
             return 0.0;
@@ -2704,6 +3874,8 @@ impl SharedKvGateway {
     ) -> SharedStreamSubscription {
         let (tx, rx) = tokio::sync::broadcast::channel::<SingleflightEvent>(128);
         let gw = Arc::clone(self);
+        let prefill_joined = prefill_chunks.concat();
+        let keepalive = config.singleflight_keepalive_on_zero_receivers;
         let fallback_model = upstream_context
             .as_ref()
             .and_then(|c| c.model.clone())
@@ -2721,7 +3893,7 @@ impl SharedKvGateway {
             );
             let relay_fut = async move {
                 while let Some(piece) = chunk_rx.recv().await {
-                    if tx_relay.receiver_count() == 0 {
+                    if tx_relay.receiver_count() == 0 && !keepalive {
                         return false;
                     }
                     let _ = tx_relay.send(SingleflightEvent::Chunk(piece));
@@ -2731,8 +3903,14 @@ impl SharedKvGateway {
             let (res, _) = tokio::join!(oracle_fut, relay_fut);
             match res {
                 Ok(up) => {
-                    let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
                     let has_tools = up.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
+                    let full_wb_answer = if !prefill_joined.is_empty() && !has_tools {
+                        format!("{prefill_joined}{}", up.answer)
+                    } else {
+                        up.answer.clone()
+                    };
+                    let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
+                    let full_out_est = estimate_tokens(&full_wb_answer).max(out_est);
                     let mut wb_admitted = false;
                     let mut sf_model = fallback_model;
                     if let Some(wb) = writeback_ctx {
@@ -2744,7 +3922,7 @@ impl SharedKvGateway {
                                     wb.shared_atomic_ns.as_deref(),
                                     true,
                                     &wb.effective_query,
-                                    &up.answer,
+                                    &full_wb_answer,
                                     up.finish_reason.as_deref(),
                                     has_tools,
                                     up.tool_calls.as_deref(),
@@ -2754,7 +3932,7 @@ impl SharedKvGateway {
                                     &wb.fp,
                                     &sf_model,
                                     up.prompt_tokens,
-                                    out_est,
+                                    full_out_est,
                                     &config,
                                 )
                                 .await;
@@ -2770,14 +3948,14 @@ impl SharedKvGateway {
                                 wb.assessment.half_life,
                                 wb.assessment.half_life_secs,
                                 &wb.effective_query,
-                                &up.answer,
+                                &full_wb_answer,
                                 up.finish_reason.as_deref(),
                                 has_tools,
                                 up.tool_calls.as_deref(),
                                 wb.expects_json,
                                 &sf_model,
                                 up.prompt_tokens,
-                                out_est,
+                                full_out_est,
                                 &config,
                             )
                             .await
@@ -2788,7 +3966,7 @@ impl SharedKvGateway {
                             gw.run_counterfactual_near_miss_audit(
                                 &wb.assessment.effective_namespace,
                                 nm,
-                                &up.answer,
+                                &full_wb_answer,
                                 &config,
                             );
                         }
@@ -2796,7 +3974,7 @@ impl SharedKvGateway {
                             if let Some(atom_ctx) = wb.atomize_dag {
                                 gw.spawn_background_atomize(
                                     atom_ctx,
-                                    up.answer.clone(),
+                                    full_wb_answer,
                                     config.clone(),
                                 );
                             }
@@ -3585,11 +4763,264 @@ impl SharedKvGateway {
         )
     }
 
+    fn record_tool_call_hits(&self, tool_calls: Option<&[serde_json::Value]>) {
+        let Some(tcs) = tool_calls.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        for tc in tcs {
+            if let Some(name) = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                *self
+                    .counters
+                    .tool_hit_counts
+                    .entry(name.to_string())
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn maybe_spawn_online_shadow_audit(
+        self: &Arc<Self>,
+        raw_query: &str,
+        expects_json: bool,
+        outcome: &SharedGatewayOutcome,
+        upstream_context: Option<&UpstreamChatContext>,
+        config: &EdkvmConfig,
+        reference_qa: &Arc<BTreeMap<String, String>>,
+    ) {
+        if outcome.route != RouteTier::LocalDirect {
+            return;
+        }
+        let rate = config.shadow_audit_sample_rate.clamp(0.0, 1.0);
+        if rate <= 0.0 {
+            return;
+        }
+        let cached_payload = if !outcome.response_text.trim().is_empty() {
+            outcome.response_text.clone()
+        } else if let Some(ref tcs) = outcome.tool_calls {
+            serde_json::to_string(tcs).unwrap_or_default()
+        } else {
+            return;
+        };
+        if cached_payload.trim().is_empty() {
+            return;
+        }
+        let seq = self.shadow_audit_seq.fetch_add(1, Ordering::Relaxed);
+        let stride = (1.0 / rate).round().max(1.0) as u64;
+        if rate < 1.0 && !seq.is_multiple_of(stride) {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.shadow_audit_permits).try_acquire_owned() else {
+            return;
+        };
+        let gw = Arc::clone(self);
+        let query = raw_query.to_string();
+        let ctx = upstream_context.cloned();
+        let cfg = config.clone();
+        let ref_qa = Arc::clone(reference_qa);
+        let namespace = outcome.namespace.clone();
+        let hit_storage_namespace = outcome.hit_storage_namespace.clone();
+        let hit_key = outcome.hit_key.clone();
+        let risk_score = outcome.risk_score;
+        let hit_path = if outcome.reranker_triggered {
+            HitRoutePath::CeReranked
+        } else {
+            HitRoutePath::FastNoCe
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            struct LiveShadowSample {
+                answer: String,
+                tool_calls: Option<Vec<serde_json::Value>>,
+                finish_reason: Option<String>,
+                output_tokens: usize,
+            }
+
+            let live_sample: Option<LiveShadowSample> = if !gw.eval_oracle_map.is_empty() {
+                let key = canonical_cache_key(&query);
+                let alt = alphanumeric_cache_key(&query);
+                gw.eval_oracle_map
+                    .get(&key)
+                    .or_else(|| gw.eval_oracle_map.get(&alt))
+                    .map(|e| {
+                        let out_tok = estimate_tokens(&e.answer).max(4);
+                        let finish = e.finish_reason.clone().or_else(|| {
+                            if e.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()) {
+                                Some("tool_calls".to_string())
+                            } else {
+                                Some("stop".to_string())
+                            }
+                        });
+                        LiveShadowSample {
+                            answer: e.answer.clone(),
+                            tool_calls: e.tool_calls.clone(),
+                            finish_reason: finish,
+                            output_tokens: out_tok,
+                        }
+                    })
+            } else {
+                let active_model = ctx
+                    .as_ref()
+                    .and_then(|c| c.model.as_deref())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
+                    .unwrap_or(&cfg.openai_model);
+                let oracle_cfg = OracleRuntimeConfig {
+                    provider: cfg.oracle_provider,
+                    openai_base_url: cfg.openai_base_url.clone(),
+                    openai_model: active_model.to_string(),
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    gw.oracle
+                        .call_with_context(&query, ctx.as_ref(), &oracle_cfg, &ref_qa),
+                )
+                .await
+                {
+                    Ok(Ok(live)) => {
+                        let out_tok = live
+                            .completion_tokens
+                            .unwrap_or_else(|| estimate_tokens(&live.text).max(4));
+                        let finish = live.finish_reason.or_else(|| {
+                            if live.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()) {
+                                Some("tool_calls".to_string())
+                            } else {
+                                Some("stop".to_string())
+                            }
+                        });
+                        Some(LiveShadowSample {
+                            answer: live.text,
+                            tool_calls: live.tool_calls,
+                            finish_reason: finish,
+                            output_tokens: out_tok,
+                        })
+                    }
+                    _ => None,
+                }
+            };
+
+            if let Some(sample) = live_sample {
+                let live_truth = if !sample.answer.trim().is_empty() {
+                    sample.answer.clone()
+                } else if let Some(ref tcs) = sample.tool_calls {
+                    serde_json::to_string(tcs).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if live_truth.trim().is_empty() {
+                    return;
+                }
+                let quality = gw.record_hit_shadow_quality_for_namespace(
+                    &namespace,
+                    hit_path,
+                    risk_score,
+                    &cached_payload,
+                    &live_truth,
+                );
+                gw.counters
+                    .online_shadow_audits_sampled
+                    .fetch_add(1, Ordering::Relaxed);
+
+                let divergence = (1.0 - quality).clamp(0.0, 1.0);
+                if cfg.shadow_auto_heal_enabled
+                    && divergence >= cfg.shadow_heal_divergence_threshold
+                {
+                    if let (Some(h_ns), Some(h_key)) = (hit_storage_namespace, hit_key) {
+                        let has_tools = sample.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
+                        let can_refresh = if cfg.shadow_heal_in_place_refresh {
+                            let verdict = WriteAdmissionGuard::evaluate(
+                                &sample.answer,
+                                sample.finish_reason.as_deref(),
+                                has_tools,
+                                expects_json,
+                                &cfg,
+                            );
+                            let base_ok = matches!(verdict, WriteAdmissionVerdict::Admitted);
+                            let pii_ok = if cfg.enable_pii_guard {
+                                SecurityGuard::inspect_response(&sample.answer, &cfg)
+                                    == BypassReason::None
+                            } else {
+                                true
+                            };
+                            let tools_ok =
+                                match sample.tool_calls.as_deref().filter(|s| !s.is_empty()) {
+                                    Some(tcs) => {
+                                        WriteAdmissionGuard::is_tool_calls_permitted(tcs, &cfg)
+                                            && (!cfg.enable_pii_guard
+                                                || SecurityGuard::inspect_response(
+                                                    &tool_calls_pii_payload(tcs),
+                                                    &cfg,
+                                                ) == BypassReason::None)
+                                    }
+                                    None => true,
+                                };
+                            base_ok && pii_ok && tools_ok
+                        } else {
+                            false
+                        };
+
+                        if can_refresh {
+                            if gw
+                                .refresh_cached_entry_with_mirror(
+                                    &h_ns,
+                                    &h_key,
+                                    sample.answer,
+                                    sample.tool_calls,
+                                    sample.finish_reason,
+                                    sample.output_tokens,
+                                )
+                                .await
+                            {
+                                gw.counters
+                                    .shadow_auto_heals_refreshed
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if gw.invalidate_key(&h_ns, &h_key).await {
+                            gw.counters
+                                .shadow_auto_heals_evicted
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Main production request pipeline for `POST /v1/chat/completions`.
     ///
     /// Guarantees strict **Fail-Open**: any internal embedding/reranker/storage error gracefully
     /// degrades to transparent upstream passthrough without failing the user request.
     pub async fn handle_chat_query(
+        self: &Arc<Self>,
+        raw_query: &str,
+        scope: &RequestScope,
+        upstream_context: Option<&UpstreamChatContext>,
+        config: &EdkvmConfig,
+        reference_qa: &Arc<BTreeMap<String, String>>,
+    ) -> EdkvmResult<SharedGatewayOutcome> {
+        let outcome = self
+            .handle_chat_query_inner(raw_query, scope, upstream_context, config, reference_qa)
+            .await?;
+        if outcome.route == RouteTier::LocalDirect {
+            self.record_tool_call_hits(outcome.tool_calls.as_deref());
+            self.maybe_spawn_online_shadow_audit(
+                raw_query,
+                scope.expects_json,
+                &outcome,
+                upstream_context,
+                config,
+                reference_qa,
+            );
+        }
+        Ok(outcome)
+    }
+
+    async fn handle_chat_query_inner(
         self: &Arc<Self>,
         raw_query: &str,
         scope: &RequestScope,
@@ -3678,6 +5109,8 @@ impl SharedKvGateway {
                 reranker_score: None,
                 roi_gate_bypassed: false,
                 dag_decision: None,
+                hit_storage_namespace: None,
+                hit_key: None,
             });
         }
 
@@ -3781,6 +5214,8 @@ impl SharedKvGateway {
                     reranker_score: None,
                     roi_gate_bypassed: false,
                     dag_decision: None,
+                    hit_storage_namespace: None,
+                    hit_key: None,
                 });
             }
         }
@@ -3819,6 +5254,24 @@ impl SharedKvGateway {
 
         let effective_query = assessment.content_key_query.as_str();
         let raw_user_query = assessment.raw_user_query.as_str();
+
+        // 1.5 Stage-0 Zero-Embed O(1) exact pre-check (skips ONNX embedding entirely on exact repeats).
+        if let Some(exact_hit) = self
+            .try_zero_embed_exact_hit(
+                &assessment,
+                scope,
+                effective_query,
+                raw_user_query,
+                prompt_tokens_est,
+                t0,
+                total_embed_ms,
+                config,
+                reference_qa,
+            )
+            .await
+        {
+            return Ok(exact_hit);
+        }
 
         // 2. Full-Query Embedding + Phase 6 Post-Embedding Latent Probes STRICTLY on `raw_user_query` (P0-1).
         let (full_hybrid, raw_emb_dense, emb_fail_open, q_emb_ms) =
@@ -3925,6 +5378,8 @@ impl SharedKvGateway {
                     reranker_score: None,
                     roi_gate_bypassed: false,
                     dag_decision: None,
+                    hit_storage_namespace: None,
+                    hit_key: None,
                 });
             }
             raw_probe_volatile = is_vol;
@@ -4090,6 +5545,8 @@ impl SharedKvGateway {
                 reranker_score: full_probe.reranker_score,
                 roi_gate_bypassed: full_probe.roi_gate_bypassed,
                 dag_decision: None,
+                hit_storage_namespace: Some(hit_rec.namespace),
+                hit_key: Some(hit_rec.key),
             });
         }
 
@@ -4190,6 +5647,8 @@ impl SharedKvGateway {
                         reranker_score: full_probe.reranker_score,
                         roi_gate_bypassed: any_roi_bypassed,
                         dag_decision: Some("FALLBACK_FULL_ORACLE"),
+                        hit_storage_namespace: None,
+                        hit_key: None,
                     });
                 }
 
@@ -4332,6 +5791,8 @@ impl SharedKvGateway {
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
                             dag_decision: Some("DAG_FULL_ASSEMBLY"),
+                            hit_storage_namespace: None,
+                            hit_key: None,
                         });
                     }
                     VoIDecision::DeltaPartialHit {
@@ -4363,10 +5824,71 @@ impl SharedKvGateway {
                                 .call_upstream_oracle(raw_query, call_ctx, config, reference_qa)
                                 .await?;
                             let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
+                            let up_has_tools =
+                                up.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
                             let reported_prompt = if up.prompt_tokens > 0 {
                                 up.prompt_tokens.max(up.upstream_cached_tokens)
                             } else {
                                 prompt_tokens_est.max(up.upstream_cached_tokens)
+                            };
+                            let wb_ok = if !skip_composite_writeback {
+                                let shared_ns_mirror = (assessment.tier
+                                    == CacheTier::L2GlobalShared
+                                    && atomic_ns != assessment.effective_namespace)
+                                    .then_some(atomic_ns.as_str());
+                                let (atomic_ok, _) = self
+                                    .store_atomic_with_shared_mirror(
+                                        &assessment,
+                                        shared_ns_mirror,
+                                        true,
+                                        effective_query,
+                                        &up.answer,
+                                        up.finish_reason.as_deref(),
+                                        up_has_tools,
+                                        up.tool_calls.as_deref(),
+                                        scope.expects_json,
+                                        full_emb,
+                                        full_sparse,
+                                        &full_fp,
+                                        &active_model,
+                                        reported_prompt,
+                                        out_est,
+                                        config,
+                                    )
+                                    .await;
+                                let traj_ok = if scope.multi_turn_context.is_some() {
+                                    if let Some((t_ns, t_key)) = Self::trajectory_namespace_and_key(
+                                        scope,
+                                        &assessment.effective_namespace,
+                                        upstream_context,
+                                    ) {
+                                        self.store_exact_trajectory(
+                                            &t_ns,
+                                            &t_key,
+                                            assessment.tier,
+                                            assessment.half_life,
+                                            assessment.half_life_secs,
+                                            effective_query,
+                                            &up.answer,
+                                            up.finish_reason.as_deref(),
+                                            up_has_tools,
+                                            up.tool_calls.as_deref(),
+                                            scope.expects_json,
+                                            &active_model,
+                                            reported_prompt,
+                                            out_est,
+                                            config,
+                                        )
+                                        .await
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                atomic_ok || traj_ok
+                            } else {
+                                false
                             };
                             if used_prefix_hint {
                                 self.counters
@@ -4396,7 +5918,7 @@ impl SharedKvGateway {
                                 cache_tier: assessment.tier,
                                 namespace: assessment.effective_namespace,
                                 guard_reason: BypassReason::None,
-                                writeback_skipped: true,
+                                writeback_skipped: skip_composite_writeback || !wb_ok,
                                 was_partial_hit: used_prefix_hint,
                                 was_coalesced: false,
                                 was_decontextualized: assessment.was_decontextualized,
@@ -4436,6 +5958,8 @@ impl SharedKvGateway {
                                 } else {
                                     "FALLBACK_FULL_ORACLE"
                                 }),
+                                hit_storage_namespace: None,
+                                hit_key: None,
                             });
                         }
 
@@ -4575,6 +6099,33 @@ impl SharedKvGateway {
                                     config,
                                 )
                                 .await;
+                            if scope.multi_turn_context.is_some() {
+                                if let Some((t_ns, t_key)) = Self::trajectory_namespace_and_key(
+                                    scope,
+                                    &assessment.effective_namespace,
+                                    upstream_context,
+                                ) {
+                                    let _ = self
+                                        .store_exact_trajectory(
+                                            &t_ns,
+                                            &t_key,
+                                            assessment.tier,
+                                            assessment.half_life,
+                                            assessment.half_life_secs,
+                                            effective_query,
+                                            &fused.text,
+                                            delta_res.finish_reason.as_deref(),
+                                            has_tools,
+                                            delta_res.tool_calls.as_deref(),
+                                            scope.expects_json,
+                                            &active_model,
+                                            reported_prompt,
+                                            total_out_est,
+                                            config,
+                                        )
+                                        .await;
+                                }
+                            }
                         }
 
                         self.counters
@@ -4631,6 +6182,8 @@ impl SharedKvGateway {
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
                             dag_decision: Some("DAG_PARTIAL_DELTA"),
+                            hit_storage_namespace: None,
+                            hit_key: None,
                         });
                     }
                     VoIDecision::FullBypassWithAtomization { reason, .. } => {
@@ -4641,10 +6194,19 @@ impl SharedKvGateway {
                             .entry(norm_reason.to_string())
                             .or_insert(0) += 1;
 
+                        let trajectory_target = scope.multi_turn_context.as_ref().and_then(|_| {
+                            Self::trajectory_namespace_and_key(
+                                scope,
+                                &assessment.effective_namespace,
+                                upstream_context,
+                            )
+                        });
                         let wb_ctx =
                             (!skip_composite_writeback).then(|| DetachedWritebackContext {
                                 assessment: assessment.clone(),
-                                shared_atomic_ns: None,
+                                shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
+                                    && atomic_ns != assessment.effective_namespace)
+                                    .then_some(atomic_ns.clone()),
                                 effective_query: effective_query.to_string(),
                                 embedding: full_emb.clone(),
                                 sparse_weights: full_sparse.clone(),
@@ -4653,7 +6215,7 @@ impl SharedKvGateway {
                                 model_version: active_model.clone(),
                                 near_miss: full_probe.near_miss.clone(),
                                 write_atomic: true,
-                                trajectory_target: None,
+                                trajectory_target,
                                 atomize_dag: None,
                             });
                         let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
@@ -4755,6 +6317,8 @@ impl SharedKvGateway {
                             reranker_score: full_probe.reranker_score,
                             roi_gate_bypassed: any_roi_bypassed,
                             dag_decision: Some("FALLBACK_FULL_ORACLE"),
+                            hit_storage_namespace: None,
+                            hit_key: None,
                         });
                     }
                 }
@@ -4874,6 +6438,8 @@ impl SharedKvGateway {
             reranker_score: full_probe.reranker_score,
             roi_gate_bypassed: full_probe.roi_gate_bypassed,
             dag_decision: None,
+            hit_storage_namespace: None,
+            hit_key: None,
         })
     }
 
@@ -4884,6 +6450,42 @@ impl SharedKvGateway {
     /// fake-streaming. Every upstream path streams live SSE chunks as soon as upstream emits them.
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_chat_query_stream(
+        self: &Arc<Self>,
+        raw_query: &str,
+        scope: &RequestScope,
+        upstream_context: Option<&UpstreamChatContext>,
+        include_usage: bool,
+        config: &EdkvmConfig,
+        reference_qa: &Arc<BTreeMap<String, String>>,
+    ) -> EdkvmResult<SharedStreamPlan> {
+        let plan = self
+            .handle_chat_query_stream_inner(
+                raw_query,
+                scope,
+                upstream_context,
+                include_usage,
+                config,
+                reference_qa,
+            )
+            .await?;
+        if let SharedStreamPlan::Immediate(ref outcome) = plan {
+            if outcome.route == RouteTier::LocalDirect {
+                self.record_tool_call_hits(outcome.tool_calls.as_deref());
+                self.maybe_spawn_online_shadow_audit(
+                    raw_query,
+                    scope.expects_json,
+                    outcome,
+                    upstream_context,
+                    config,
+                    reference_qa,
+                );
+            }
+        }
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_chat_query_stream_inner(
         self: &Arc<Self>,
         raw_query: &str,
         scope: &RequestScope,
@@ -5237,6 +6839,24 @@ impl SharedKvGateway {
 
             let effective_query = assessment.content_key_query.as_str();
             let raw_user_query = assessment.raw_user_query.as_str();
+
+            // Stage-0 Zero-Embed O(1) exact pre-check for streaming requests.
+            if let Some(exact_hit) = self
+                .try_zero_embed_exact_hit(
+                    &assessment,
+                    scope,
+                    effective_query,
+                    raw_user_query,
+                    prompt_tokens_est,
+                    t0,
+                    total_embed_ms,
+                    config,
+                    reference_qa,
+                )
+                .await
+            {
+                return StreamLookupResult::ImmediateHit(exact_hit);
+            }
 
             let (full_hybrid, raw_emb_dense, emb_fail_open, q_emb_ms) =
                 if effective_query == raw_user_query {
@@ -5723,6 +7343,8 @@ impl SharedKvGateway {
                     reranker_score: full_probe.reranker_score,
                     roi_gate_bypassed: any_roi_bypassed,
                     dag_decision: Some("DAG_FULL_ASSEMBLY"),
+                    hit_storage_namespace: None,
+                    hit_key: None,
                 }))
             }
             StreamLookupResult::DagDeltaPartialHit {
@@ -5777,6 +7399,13 @@ impl SharedKvGateway {
                             .dag_partial_hits
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    let trajectory_target = scope.multi_turn_context.as_ref().and_then(|_| {
+                        Self::trajectory_namespace_and_key(
+                            scope,
+                            &assessment.effective_namespace,
+                            upstream_context,
+                        )
+                    });
                     let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
                         assessment: assessment.clone(),
                         shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
@@ -5790,7 +7419,7 @@ impl SharedKvGateway {
                         model_version: active_model.clone(),
                         near_miss: full_probe.near_miss.clone(),
                         write_atomic: true,
-                        trajectory_target: None,
+                        trajectory_target,
                         atomize_dag: Some(DetachedAtomizeContext {
                             dag,
                             node_volatile,
@@ -5861,6 +7490,13 @@ impl SharedKvGateway {
                         }
                     }
                 }
+                let trajectory_target = scope.multi_turn_context.as_ref().and_then(|_| {
+                    Self::trajectory_namespace_and_key(
+                        scope,
+                        &assessment.effective_namespace,
+                        upstream_context,
+                    )
+                });
                 let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
                     assessment: assessment.clone(),
                     shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
@@ -5874,7 +7510,7 @@ impl SharedKvGateway {
                     model_version: active_model.clone(),
                     near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
-                    trajectory_target: None,
+                    trajectory_target,
                     atomize_dag: Some(DetachedAtomizeContext {
                         dag,
                         node_volatile,
@@ -5953,6 +7589,13 @@ impl SharedKvGateway {
                 let active_model = resolve_active_model(scope, upstream_context, config);
                 let dag_len = dag.nodes.len();
                 let dag_energy = dag.coherence_energy;
+                let trajectory_target = scope.multi_turn_context.as_ref().and_then(|_| {
+                    Self::trajectory_namespace_and_key(
+                        scope,
+                        &assessment.effective_namespace,
+                        upstream_context,
+                    )
+                });
                 let wb_ctx = (!skip_composite_writeback).then(|| DetachedWritebackContext {
                     assessment: assessment.clone(),
                     shared_atomic_ns: (assessment.tier == CacheTier::L2GlobalShared
@@ -5966,7 +7609,7 @@ impl SharedKvGateway {
                     model_version: active_model.clone(),
                     near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
-                    trajectory_target: None,
+                    trajectory_target,
                     atomize_dag: Some(DetachedAtomizeContext {
                         dag,
                         node_volatile,
@@ -6583,6 +8226,33 @@ impl SharedKvGateway {
             conditional_crc: conditional_crc_status,
             rolling_shadow_quality: round_n(rolling_shadow_quality, 4),
             shadow_audit_count: audit_cnt,
+            online_shadow_audits_sampled: self
+                .counters
+                .online_shadow_audits_sampled
+                .load(Ordering::Relaxed),
+            shadow_auto_heals_refreshed: self
+                .counters
+                .shadow_auto_heals_refreshed
+                .load(Ordering::Relaxed),
+            shadow_auto_heals_evicted: self
+                .counters
+                .shadow_auto_heals_evicted
+                .load(Ordering::Relaxed),
+            wal_compactions: self.wal_compactions.load(Ordering::Relaxed),
+            wal_ops_pending: self.wal_ops_pending.load(Ordering::Relaxed),
+            indexed_lsh_namespaces: self.storage.indexed_lsh_namespaces(),
+            indexed_sparse_namespaces: self.storage.indexed_sparse_namespaces(),
+            hybrid_sparse_rescues: self.storage.hybrid_sparse_rescues(),
+            hybrid_rrf_promotions: self.storage.hybrid_rrf_promotions(),
+            zero_embed_exact_hits: self.counters.zero_embed_exact_hits.load(Ordering::Relaxed),
+            embedder: self.embedder.stats(),
+            tool_policy_blocked: self.counters.tool_policy_blocked.load(Ordering::Relaxed),
+            tool_hit_counts: self
+                .counters
+                .tool_hit_counts
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
             rate_limiter_rejected: self.rate_limiter.rejected_total(),
             embedding_breaker: self.embedding_breaker.snapshot(),
             storage_breaker: self.storage_breaker.snapshot(),
@@ -6757,6 +8427,7 @@ impl SharedKvGateway {
             L2WriteRejectionReason::TooShort,
             L2WriteRejectionReason::NonStopFinishReason,
             L2WriteRejectionReason::ToolCallResponse,
+            L2WriteRejectionReason::ToolPolicyBlocked,
             L2WriteRejectionReason::RefusalOrErrorTemplate,
             L2WriteRejectionReason::InvalidJsonFormat,
             L2WriteRejectionReason::ContainsPii,
@@ -6772,6 +8443,58 @@ impl SharedKvGateway {
                 cnt
             ));
         }
+        out.push_str(&format!(
+            "# HELP edkvm_wal_compactions_total Automatic WAL-to-FP16-snapshot compactions completed\n\
+             # TYPE edkvm_wal_compactions_total counter\n\
+             edkvm_wal_compactions_total {}\n\
+             # HELP edkvm_indexed_lsh_namespaces Namespaces accelerated by dense SimHash LSH index\n\
+             # TYPE edkvm_indexed_lsh_namespaces gauge\n\
+             edkvm_indexed_lsh_namespaces {}\n\
+             # HELP edkvm_indexed_sparse_namespaces Namespaces indexed in the sparse inverted index\n\
+             # TYPE edkvm_indexed_sparse_namespaces gauge\n\
+             edkvm_indexed_sparse_namespaces {}\n\
+             # HELP edkvm_hybrid_sparse_rescues_total Candidates rescued from LSH misses by the sparse inverted index\n\
+             # TYPE edkvm_hybrid_sparse_rescues_total counter\n\
+             edkvm_hybrid_sparse_rescues_total {}\n\
+             # HELP edkvm_hybrid_rrf_promotions_total Times hybrid RRF promoted a sparse-matched candidate to rank 0\n\
+             # TYPE edkvm_hybrid_rrf_promotions_total counter\n\
+             edkvm_hybrid_rrf_promotions_total {}\n\
+             # HELP edkvm_online_shadow_audits_total Online sampled shadow audits completed on cache hits\n\
+             # TYPE edkvm_online_shadow_audits_total counter\n\
+             edkvm_online_shadow_audits_total {}\n\
+             # HELP edkvm_shadow_auto_heals_total Automatic self-healing actions triggered by online shadow drift\n\
+             # TYPE edkvm_shadow_auto_heals_total counter\n\
+             edkvm_shadow_auto_heals_total{{action=\"refreshed\"}} {}\n\
+             edkvm_shadow_auto_heals_total{{action=\"evicted\"}} {}\n\
+             # HELP edkvm_tool_policy_blocked_total Tool-call cache writes blocked by allowlist/denylist policy\n\
+             # TYPE edkvm_tool_policy_blocked_total counter\n\
+             edkvm_tool_policy_blocked_total {}\n\
+             # HELP edkvm_zero_embed_exact_hits_total Stage-0 O(1) exact cache hits served without invoking embedding inference\n\
+             # TYPE edkvm_zero_embed_exact_hits_total counter\n\
+             edkvm_zero_embed_exact_hits_total {}\n\
+             # HELP edkvm_embedder_cache_hits_total Lock-free in-process embedding cache hits\n\
+             # TYPE edkvm_embedder_cache_hits_total counter\n\
+             edkvm_embedder_cache_hits_total {}\n\
+             # HELP edkvm_embedder_singleflight_coalesced_total Concurrent identical remote embedding calls coalesced via singleflight\n\
+             # TYPE edkvm_embedder_singleflight_coalesced_total counter\n\
+             edkvm_embedder_singleflight_coalesced_total {}\n\
+             # HELP edkvm_embedder_remote_calls_total Actual remote HTTP embedding batches dispatched\n\
+             # TYPE edkvm_embedder_remote_calls_total counter\n\
+             edkvm_embedder_remote_calls_total {}\n",
+            s.wal_compactions,
+            s.indexed_lsh_namespaces,
+            s.indexed_sparse_namespaces,
+            s.hybrid_sparse_rescues,
+            s.hybrid_rrf_promotions,
+            s.online_shadow_audits_sampled,
+            s.shadow_auto_heals_refreshed,
+            s.shadow_auto_heals_evicted,
+            s.tool_policy_blocked,
+            s.zero_embed_exact_hits,
+            s.embedder.cache_hits_total,
+            s.embedder.singleflight_coalesced_total,
+            s.embedder.remote_calls_total,
+        ));
         out.push_str("# HELP edkvm_dag_fallback_total Compound DAG queries falling back to full upstream oracle grouped by reason\n");
         out.push_str("# TYPE edkvm_dag_fallback_total counter\n");
         for reason in [

@@ -775,6 +775,27 @@ impl EdkvmEngine {
         if let Some(v) = partial.enable_tool_partial_delta_hint {
             self.config.enable_tool_partial_delta_hint = v;
         }
+        if let Some(v) = partial.cache_tool_allowlist {
+            self.config.cache_tool_allowlist = v;
+        }
+        if let Some(v) = partial.cache_tool_denylist {
+            self.config.cache_tool_denylist = v;
+        }
+        if let Some(v) = partial.wal_compact_ops {
+            self.config.wal_compact_ops = v;
+        }
+        if let Some(v) = partial.shadow_audit_sample_rate {
+            self.config.shadow_audit_sample_rate = v;
+        }
+        if let Some(v) = partial.shadow_auto_heal_enabled {
+            self.config.shadow_auto_heal_enabled = v;
+        }
+        if let Some(v) = partial.shadow_heal_divergence_threshold {
+            self.config.shadow_heal_divergence_threshold = v;
+        }
+        if let Some(v) = partial.shadow_heal_in_place_refresh {
+            self.config.shadow_heal_in_place_refresh = v;
+        }
 
         self.config.clamp_invariants();
         self.crc.alpha = self.config.alpha;

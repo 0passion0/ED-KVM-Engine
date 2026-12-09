@@ -23,6 +23,7 @@
  */
 
 import http from 'node:http';
+import os from 'node:os';
 import {
   env,
   AutoTokenizer,
@@ -54,13 +55,21 @@ const DEFAULT_PLAN_A_UNCERTAIN_HIGH = Math.max(
   0.2,
   Math.min(0.99, Number(process.env.STAGE2_PLAN_A_UNCERTAIN_HIGH ?? 0.85))
 );
+const DEFAULT_INTRA_THREADS = Math.min(
+  4,
+  Math.max(2, Math.floor((os.cpus()?.length || 4) / 2))
+);
 const ORT_INTRA_THREADS = Math.max(
   1,
-  Math.min(4, Number(process.env.ORT_INTRA_THREADS ?? 3))
+  Math.min(8, Number(process.env.ORT_INTRA_THREADS ?? DEFAULT_INTRA_THREADS))
 );
 const ORT_MAX_CONCURRENCY = Math.max(
   1,
   Math.min(4, Number(process.env.ORT_MAX_CONCURRENCY ?? 1))
+);
+const RERANK_MEMO_CAPACITY = Math.max(
+  1000,
+  Number(process.env.RERANK_MEMO_CAPACITY ?? 20000)
 );
 const CACHE_DIR = process.env.EMBED_CACHE_DIR ?? './benchmarks/.hf_cache';
 
@@ -119,14 +128,35 @@ class AsyncSemaphore {
 const ortSemaphore = new AsyncSemaphore(ORT_MAX_CONCURRENCY);
 
 const loadedModels = new Map();
+const pairMemo = new Map();
 const stats = {
   requests: 0,
   candidates: 0,
+  cache_hits: 0,
   early_exit_contra_fwd: 0,
   early_exit_low_entail_fwd: 0,
   reverse_pass: 0,
   stage3_ce_pass: 0,
 };
+
+function pairMemoGet(key) {
+  const val = pairMemo.get(key);
+  if (val !== undefined) {
+    pairMemo.delete(key);
+    pairMemo.set(key, val);
+  }
+  return val;
+}
+
+function pairMemoSet(key, val) {
+  if (pairMemo.has(key)) {
+    pairMemo.delete(key);
+  } else if (pairMemo.size >= RERANK_MEMO_CAPACITY) {
+    const oldest = pairMemo.keys().next().value;
+    if (oldest !== undefined) pairMemo.delete(oldest);
+  }
+  pairMemo.set(key, val);
+}
 
 async function getModelEntry(modelId) {
   const id = resolveModelId(modelId, DEFAULT_NLI_MODEL_ID);
@@ -228,20 +258,53 @@ async function scoreBatchPairs(entry, pairs, maxLength, biasOverride, tempOverri
       ? tempOverride
       : entry.temp;
 
-  // Dynamic shortest padding: ZERO padding for single-pair requests, dynamic batch padding only if > 1.
-  const usePadding = pairs.length > 1;
+  // 1. Bounded LRU pair memo lookup + identical-pair short-circuit (0 ONNX compute on hits).
+  const out = new Array(pairs.length);
+  const missingPairs = [];
+  const missingIndices = [];
+  const missingKeys = [];
+  const keyPrefix = `${entry.id}|${effMaxLen}|${effBias.toFixed(4)}|${effTemp.toFixed(4)}|`;
+
+  for (let i = 0; i < pairs.length; i++) {
+    const a = String(pairs[i][0] ?? '').trim();
+    const b = String(pairs[i][1] ?? '').trim();
+    if (a.length > 0 && a === b) {
+      stats.cache_hits += 1;
+      out[i] = entry.isNli
+        ? { prob: 1.0, rawEntail: 1.0, contra: 0.0, rawLogit: 8.0 }
+        : { prob: 1.0, contra: 0.0, rawLogit: 8.0 };
+      continue;
+    }
+    const memoKey = `${keyPrefix}${a}\u0000${b}`;
+    const hit = pairMemoGet(memoKey);
+    if (hit !== undefined) {
+      stats.cache_hits += 1;
+      out[i] = hit;
+    } else {
+      missingPairs.push([a || ' ', b || ' ']);
+      missingIndices.push(i);
+      missingKeys.push(memoKey);
+    }
+  }
+
+  if (missingPairs.length === 0) {
+    return out;
+  }
+
+  // 2. Dynamic shortest padding strictly over uncached pairs only.
+  const usePadding = missingPairs.length > 1;
   const inputs =
-    pairs.length === 1
-      ? entry.tokenizer(pairs[0][0] || ' ', {
-          text_pair: pairs[0][1] || ' ',
+    missingPairs.length === 1
+      ? entry.tokenizer(missingPairs[0][0], {
+          text_pair: missingPairs[0][1],
           padding: false,
           truncation: true,
           max_length: effMaxLen,
         })
       : entry.tokenizer(
-          pairs.map((p) => p[0] || ' '),
+          missingPairs.map((p) => p[0]),
           {
-            text_pair: pairs.map((p) => p[1] || ' '),
+            text_pair: missingPairs.map((p) => p[1]),
             padding: usePadding,
             truncation: true,
             max_length: effMaxLen,
@@ -251,12 +314,12 @@ async function scoreBatchPairs(entry, pairs, maxLength, biasOverride, tempOverri
   const output = await ortSemaphore.run(() => entry.model(inputs));
   const data = output.logits.data;
   const dim = output.logits.dims[1] ?? 1;
-  const out = [];
-  for (let i = 0; i < pairs.length; i++) {
+  for (let i = 0; i < missingPairs.length; i++) {
+    let scored;
     if (dim === 1) {
       const rawLogit = Number(data[i]);
       const p = sigmoid((rawLogit - effBias) / effTemp);
-      out.push({ prob: p, contra: 1.0 - p, rawLogit });
+      scored = { prob: p, contra: 1.0 - p, rawLogit };
     } else if (entry.isNli) {
       const slice = [];
       for (let c = 0; c < dim; c++) slice.push(Number(data[i * dim + c]));
@@ -273,19 +336,21 @@ async function scoreBatchPairs(entry, pairs, maxLength, biasOverride, tempOverri
         effBias !== 0.0 || Math.abs(effTemp - 1.0) > 1e-4
           ? sigmoid((logOdds - effBias) / effTemp)
           : equivProb;
-      out.push({
+      scored = {
         prob: calProb,
         rawEntail: pEntail,
         contra: pContra,
         rawLogit: logOdds,
-      });
+      };
     } else {
       const slice = [];
       for (let c = 0; c < dim; c++) slice.push(Number(data[i * dim + c]));
       const probs = softmax(slice);
       const p = probs[dim - 1] ?? 0.0;
-      out.push({ prob: p, contra: 1.0 - p, rawLogit: slice[dim - 1] ?? 0.0 });
+      scored = { prob: p, contra: 1.0 - p, rawLogit: slice[dim - 1] ?? 0.0 };
     }
+    pairMemoSet(missingKeys[i], scored);
+    out[missingIndices[i]] = scored;
   }
   return out;
 }
@@ -330,6 +395,7 @@ const server = http.createServer(async (req, res) => {
         early_exit_entail: DEFAULT_EARLY_EXIT_ENTAIL,
         rss_mb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
         heap_used_mb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+        memo_size: pairMemo.size,
         stats,
       })
     );
@@ -339,10 +405,12 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && req.url === '/reset_stats') {
     stats.requests = 0;
     stats.candidates = 0;
+    stats.cache_hits = 0;
     stats.early_exit_contra_fwd = 0;
     stats.early_exit_low_entail_fwd = 0;
     stats.reverse_pass = 0;
     stats.stage3_ce_pass = 0;
+    pairMemo.clear();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
     return;

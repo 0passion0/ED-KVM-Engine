@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use futures::future::join_all;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,48 @@ use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::pipeline::resilience::{CircuitBreaker, CircuitBreakerSnapshot};
+
+const DEFAULT_RERANK_CACHE_CAPACITY: usize = 8192;
+const DEFAULT_RERANK_CACHE_TTL_SECS: u64 = 600;
+const RERANK_EVICTION_SAMPLE_SIZE: usize = 16;
+
+#[derive(Debug)]
+struct CachedRerankEntry {
+    score: CrossEncoderScore,
+    last_access: AtomicU64,
+    expires_at: Instant,
+}
+
+fn normalize_rerank_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rerank_pair_cache_key(
+    base_url: &str,
+    model_name: &str,
+    bidirectional: bool,
+    force_nli: bool,
+    max_length: usize,
+    early_exit_contra: f64,
+    early_exit_entail: f64,
+    platt_bias: Option<f64>,
+    platt_temp: Option<f64>,
+    q_norm: &str,
+    c_norm: &str,
+    diff_q: Option<&str>,
+    diff_c: Option<&str>,
+) -> String {
+    format!(
+        "{base_url}|{model_name}|bi={bidirectional}|nli={force_nli}|ml={max_length}|ec={:.3}|ee={:.3}|pb={:?}|pt={:?}|q={q_norm}|c={c_norm}|dq={}|dc={}",
+        early_exit_contra,
+        early_exit_entail,
+        platt_bias.map(|v| (v * 1000.0).round() as i64),
+        platt_temp.map(|v| (v * 1000.0).round() as i64),
+        diff_q.unwrap_or(""),
+        diff_c.unwrap_or(""),
+    )
+}
 
 /// Runtime configuration for grey-zone Cross-Encoder gating and timeout guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +229,8 @@ pub struct RerankerStats {
     pub backend: String,
     pub calls_total: u64,
     pub pairs_scored_total: u64,
+    pub cache_hits_total: u64,
+    pub cache_entries: usize,
     pub timeouts_total: u64,
     pub errors_total: u64,
     pub early_exit_contra_fwd_total: u64,
@@ -260,8 +305,13 @@ pub struct GreyZoneReranker {
     http: Client,
     breaker: CircuitBreaker,
     concurrency_limiter: Arc<Semaphore>,
+    pair_cache: DashMap<String, Arc<CachedRerankEntry>>,
+    pair_cache_capacity: usize,
+    pair_cache_ttl: Duration,
+    pair_cache_tick: AtomicU64,
     calls_total: AtomicU64,
     pairs_scored_total: AtomicU64,
+    cache_hits_total: AtomicU64,
     timeouts_total: AtomicU64,
     errors_total: AtomicU64,
     early_exit_contra_fwd_total: AtomicU64,
@@ -283,7 +333,7 @@ impl Default for GreyZoneReranker {
 
 impl GreyZoneReranker {
     /// Create a new grey-zone reranker with HTTP keep-alive connection pooling,
-    /// concurrency semaphore, and circuit breaker.
+    /// lock-free pair hot cache, concurrency semaphore, and circuit breaker.
     pub fn new() -> Self {
         let http = Client::builder()
             .pool_max_idle_per_host(16)
@@ -295,12 +345,27 @@ impl GreyZoneReranker {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(2)
             .clamp(1, 16);
+        let cache_cap = std::env::var("EDKVM_RERANKER_CACHE_CAPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_RERANK_CACHE_CAPACITY)
+            .clamp(64, 100_000);
+        let cache_ttl_secs = std::env::var("EDKVM_RERANKER_CACHE_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_RERANK_CACHE_TTL_SECS)
+            .clamp(10, 86_400);
         Self {
             http,
             breaker: CircuitBreaker::new(5, Duration::from_secs(15)),
             concurrency_limiter: Arc::new(Semaphore::new(max_conc)),
+            pair_cache: DashMap::with_capacity(cache_cap.min(1024)),
+            pair_cache_capacity: cache_cap,
+            pair_cache_ttl: Duration::from_secs(cache_ttl_secs),
+            pair_cache_tick: AtomicU64::new(0),
             calls_total: AtomicU64::new(0),
             pairs_scored_total: AtomicU64::new(0),
+            cache_hits_total: AtomicU64::new(0),
             timeouts_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             early_exit_contra_fwd_total: AtomicU64::new(0),
@@ -312,6 +377,69 @@ impl GreyZoneReranker {
             duration_sum_us: AtomicU64::new(0),
             recent_latencies_ms: RwLock::new(VecDeque::with_capacity(1024)),
         }
+    }
+
+    fn get_cached_pair(&self, key: &str) -> Option<CrossEncoderScore> {
+        let now = Instant::now();
+        {
+            let entry_ref = self.pair_cache.get(key)?;
+            if entry_ref.expires_at > now {
+                let tick = self
+                    .pair_cache_tick
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                entry_ref.last_access.store(tick, Ordering::Relaxed);
+                return Some(entry_ref.score.clone());
+            }
+        }
+        self.pair_cache.remove_if(key, |_, v| v.expires_at <= now);
+        None
+    }
+
+    fn put_cached_pair(&self, key: String, score: CrossEncoderScore) {
+        let now = Instant::now();
+        let tick = self
+            .pair_cache_tick
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let expires_at = now + self.pair_cache_ttl;
+
+        if self.pair_cache.len() >= self.pair_cache_capacity && !self.pair_cache.contains_key(&key)
+        {
+            let mut expired_keys: Vec<String> = Vec::new();
+            let mut lru_victim: Option<(String, u64)> = None;
+            for entry in self.pair_cache.iter().take(RERANK_EVICTION_SAMPLE_SIZE) {
+                if entry.value().expires_at <= now {
+                    expired_keys.push(entry.key().clone());
+                } else {
+                    let ts = entry.value().last_access.load(Ordering::Relaxed);
+                    if lru_victim.as_ref().is_none_or(|(_, best)| ts < *best) {
+                        lru_victim = Some((entry.key().clone(), ts));
+                    }
+                }
+            }
+            if !expired_keys.is_empty() {
+                for ek in expired_keys {
+                    self.pair_cache.remove_if(&ek, |_, v| v.expires_at <= now);
+                }
+            } else if let Some((victim, _)) = lru_victim {
+                self.pair_cache.remove(&victim);
+            }
+        }
+
+        self.pair_cache.insert(
+            key,
+            Arc::new(CachedRerankEntry {
+                score,
+                last_access: AtomicU64::new(tick),
+                expires_at,
+            }),
+        );
+    }
+
+    /// Clear in-process pair-level reranker hot cache.
+    pub fn clear_cache(&self) {
+        self.pair_cache.clear();
     }
 
     fn record_duration_observation(&self, elapsed: Duration) {
@@ -427,37 +555,141 @@ impl GreyZoneReranker {
         if candidate_queries.is_empty() || !Self::is_configured(cfg) {
             return None;
         }
-        if !self.breaker.allow_call() {
-            return None;
-        }
 
         let limit = candidate_queries.len().min(cfg.top_k.max(1));
         let slice = &candidate_queries[..limit];
         let dq_slice = diff_queries.map(|v| &v[..v.len().min(limit)]);
         let dc_slice = diff_candidates.map(|v| &v[..v.len().min(limit)]);
-        self.calls_total.fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
-        // Allow slightly more budget when forced NLI runs bidirectional dual-model verification.
+        let max_length = cfg.max_length.clamp(64, 512);
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        let cache_scope = if !base.is_empty() {
+            base
+        } else {
+            cfg.onnx_model_path.trim()
+        };
+        let inferred_sym = {
+            let m = cfg.model_name.to_ascii_lowercase();
+            m.contains("bge-reranker") || m.contains("quora") || m.contains("ms-marco")
+        };
+
+        // 0. Lock-free pair-level hot cache probe + identical-text short-circuit.
+        let q_norm = normalize_rerank_text(query);
+        let mut resolved: Vec<Option<CrossEncoderScore>> = vec![None; limit];
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut missing_cands: Vec<&str> = Vec::new();
+        let mut missing_keys: Vec<String> = Vec::new();
+        let mut missing_dq: Vec<String> = Vec::new();
+        let mut missing_dc: Vec<String> = Vec::new();
+        let has_diff_windows = dq_slice.is_some() && dc_slice.is_some();
+
+        for (idx, &cand) in slice.iter().enumerate() {
+            let c_norm = normalize_rerank_text(cand);
+            let dq_item = dq_slice.and_then(|v| v.get(idx)).map(String::as_str);
+            let dc_item = dc_slice.and_then(|v| v.get(idx)).map(String::as_str);
+
+            // Identical normalized text short-circuit: mathematically guaranteed 1.0 equivalence.
+            if !q_norm.is_empty() && q_norm == c_norm {
+                self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                resolved[idx] = Some(CrossEncoderScore {
+                    bidirectional_score: 1.0,
+                    forward_entailment: 1.0,
+                    backward_entailment: 1.0,
+                    max_contradiction: 0.0,
+                    nli_contra_max: Some(0.0),
+                    nli_entail_min: Some(1.0),
+                    raw_logit: Some(8.0),
+                    is_symmetric_relevance: inferred_sym,
+                    early_exit: None,
+                    reverse_ran: false,
+                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+                continue;
+            }
+
+            let cache_key = build_rerank_pair_cache_key(
+                cache_scope,
+                &cfg.model_name,
+                bidirectional,
+                force_nli,
+                max_length,
+                cfg.early_exit_contra,
+                cfg.early_exit_entail,
+                cfg.platt_bias,
+                cfg.platt_temp,
+                &q_norm,
+                &c_norm,
+                dq_item,
+                dc_item,
+            );
+
+            if let Some(mut hit) = self.get_cached_pair(&cache_key) {
+                self.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                hit.latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                resolved[idx] = Some(hit);
+            } else {
+                missing_indices.push(idx);
+                missing_cands.push(cand);
+                missing_keys.push(cache_key);
+                if has_diff_windows {
+                    missing_dq.push(dq_item.unwrap_or("").to_string());
+                    missing_dc.push(dc_item.unwrap_or("").to_string());
+                }
+            }
+        }
+
+        // Full hot-cache hit: skip circuit breaker, concurrency semaphore, and HTTP/ONNX entirely!
+        if missing_cands.is_empty() {
+            self.calls_total.fetch_add(1, Ordering::Relaxed);
+            self.pairs_scored_total
+                .fetch_add(limit as u64, Ordering::Relaxed);
+            self.record_duration_observation(t0.elapsed());
+            return Some(resolved.into_iter().flatten().collect());
+        }
+
+        if !self.breaker.allow_call() {
+            return None;
+        }
+
+        self.calls_total.fetch_add(1, Ordering::Relaxed);
         let effective_timeout_ms = cfg.timeout_ms.clamp(5, 5_000);
         let timeout_dur = Duration::from_millis(effective_timeout_ms);
 
         // 1. Native ONNX Runtime path when compiled with `--features onnx` and model path configured.
         #[cfg(feature = "onnx")]
         if !cfg.onnx_model_path.trim().is_empty() {
-            if let Some(scores) = self.score_native_onnx(query, slice, cfg, t0).await {
+            if let Some(scores) = self.score_native_onnx(query, &missing_cands, cfg, t0).await {
                 self.breaker.record_success();
+                for (pos, sc) in scores.into_iter().enumerate() {
+                    if let (Some(&orig_idx), Some(key)) =
+                        (missing_indices.get(pos), missing_keys.get(pos))
+                    {
+                        self.put_cached_pair(key.clone(), sc.clone());
+                        resolved[orig_idx] = Some(sc);
+                    }
+                }
                 self.pairs_scored_total
-                    .fetch_add(scores.len() as u64, Ordering::Relaxed);
+                    .fetch_add(limit as u64, Ordering::Relaxed);
                 self.record_duration_observation(t0.elapsed());
-                return Some(scores);
+                return Some(resolved.into_iter().flatten().collect());
             }
         }
 
-        // 2. HTTP ONNX / TEI Microservice path with strict timeout + Fail-Open.
-        let base = cfg.base_url.trim().trim_end_matches('/');
+        // 2. HTTP ONNX / TEI Microservice path for ONLY the uncached subset, with strict timeout + Fail-Open.
         if base.is_empty() {
             return None;
         }
+
+        let missing_dq_opt = if has_diff_windows {
+            Some(missing_dq.as_slice())
+        } else {
+            None
+        };
+        let missing_dc_opt = if has_diff_windows {
+            Some(missing_dc.as_slice())
+        } else {
+            None
+        };
 
         let fut = async {
             let _permit = self.concurrency_limiter.acquire().await.ok()?;
@@ -465,12 +697,12 @@ impl GreyZoneReranker {
                 base,
                 &cfg.model_name,
                 query,
-                slice,
+                &missing_cands,
                 bidirectional,
                 force_nli,
-                dq_slice,
-                dc_slice,
-                cfg.max_length.clamp(64, 512),
+                missing_dq_opt,
+                missing_dc_opt,
+                max_length,
                 cfg.early_exit_contra,
                 cfg.early_exit_entail,
                 cfg.platt_bias,
@@ -482,9 +714,7 @@ impl GreyZoneReranker {
         match tokio::time::timeout(timeout_dur, fut).await {
             Ok(Some(scores)) => {
                 self.breaker.record_success();
-                self.pairs_scored_total
-                    .fetch_add(scores.len() as u64, Ordering::Relaxed);
-                for sc in &scores {
+                for (pos, sc) in scores.into_iter().enumerate() {
                     match sc.early_exit.as_deref() {
                         Some("contra_fwd") => {
                             self.early_exit_contra_fwd_total
@@ -499,9 +729,18 @@ impl GreyZoneReranker {
                     if sc.reverse_ran {
                         self.reverse_pass_total.fetch_add(1, Ordering::Relaxed);
                     }
+                    if let (Some(&orig_idx), Some(key)) =
+                        (missing_indices.get(pos), missing_keys.get(pos))
+                    {
+                        self.put_cached_pair(key.clone(), sc.clone());
+                        resolved[orig_idx] = Some(sc);
+                    }
                 }
+                let final_scores: Vec<CrossEncoderScore> = resolved.into_iter().flatten().collect();
+                self.pairs_scored_total
+                    .fetch_add(final_scores.len() as u64, Ordering::Relaxed);
                 self.record_duration_observation(t0.elapsed());
-                Some(scores)
+                Some(final_scores)
             }
             Ok(None) => {
                 self.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -515,7 +754,7 @@ impl GreyZoneReranker {
                 self.record_duration_observation(t0.elapsed());
                 warn!(
                     timeout_ms = effective_timeout_ms,
-                    candidates = slice.len(),
+                    candidates = missing_cands.len(),
                     "grey-zone Cross-Encoder timed out (Fail-Open to conservative risk)"
                 );
                 None
@@ -748,6 +987,8 @@ impl GreyZoneReranker {
             backend: backend.to_string(),
             calls_total: calls,
             pairs_scored_total: pairs,
+            cache_hits_total: self.cache_hits_total.load(Ordering::Relaxed),
+            cache_entries: self.pair_cache.len(),
             timeouts_total: self.timeouts_total.load(Ordering::Relaxed),
             errors_total: self.errors_total.load(Ordering::Relaxed),
             early_exit_contra_fwd_total: ee_contra,
@@ -763,7 +1004,7 @@ impl GreyZoneReranker {
     }
 
     /// Render Prometheus histogram `edkvm_rerank_duration_seconds` and Phase 6.5
-    /// forward early-exit / reverse-pass counters in standard exposition format.
+    /// forward early-exit / reverse-pass / pair-cache counters in standard exposition format.
     pub fn render_prometheus_histogram(&self) -> String {
         let mut out = String::from(
             "# HELP edkvm_rerank_duration_seconds Grey-zone Cross-Encoder inference latency distribution in seconds\n\
@@ -785,9 +1026,13 @@ impl GreyZoneReranker {
         let ee_contra = self.early_exit_contra_fwd_total.load(Ordering::Relaxed);
         let ee_low = self.early_exit_low_entail_fwd_total.load(Ordering::Relaxed);
         let rev_pass = self.reverse_pass_total.load(Ordering::Relaxed);
+        let cache_hits = self.cache_hits_total.load(Ordering::Relaxed);
         out.push_str(&format!(
             "edkvm_rerank_duration_seconds_sum {sum_sec:.6}\n\
              edkvm_rerank_duration_seconds_count {count}\n\
+             # HELP edkvm_reranker_cache_hits_total Grey-zone Cross-Encoder pair-level hot cache and identical-pair short-circuit hits\n\
+             # TYPE edkvm_reranker_cache_hits_total counter\n\
+             edkvm_reranker_cache_hits_total {cache_hits}\n\
              # HELP edkvm_stage2_early_exit_total Stage-2 forward NLI early-exit rejections grouped by reason\n\
              # TYPE edkvm_stage2_early_exit_total counter\n\
              edkvm_stage2_early_exit_total{{reason=\"contra_fwd\"}} {ee_contra}\n\
@@ -803,6 +1048,7 @@ impl GreyZoneReranker {
     pub fn reset_stats(&self) {
         self.calls_total.store(0, Ordering::Relaxed);
         self.pairs_scored_total.store(0, Ordering::Relaxed);
+        self.cache_hits_total.store(0, Ordering::Relaxed);
         self.timeouts_total.store(0, Ordering::Relaxed);
         self.errors_total.store(0, Ordering::Relaxed);
         self.early_exit_contra_fwd_total.store(0, Ordering::Relaxed);
@@ -818,6 +1064,7 @@ impl GreyZoneReranker {
         if let Ok(mut buf) = self.recent_latencies_ms.write() {
             buf.clear();
         }
+        self.pair_cache.clear();
     }
 }
 
@@ -1002,5 +1249,101 @@ mod tests {
         assert!(prom.contains("edkvm_stage2_early_exit_total{reason=\"contra_fwd\"} 1"));
         assert!(prom.contains("edkvm_stage2_early_exit_total{reason=\"low_entail_fwd\"} 1"));
         assert!(prom.contains("edkvm_stage2_reverse_pass_total 1"));
+    }
+
+    #[tokio::test]
+    async fn reranker_pair_cache_partial_batch_merging_and_identical_short_circuit() {
+        let http_calls = Arc::new(AtomicU64::new(0));
+        let pairs_sent = Arc::new(AtomicU64::new(0));
+        let calls_c = Arc::clone(&http_calls);
+        let pairs_c = Arc::clone(&pairs_sent);
+
+        let app = Router::new().route(
+            "/memo/rerank",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let calls = Arc::clone(&calls_c);
+                let pairs = Arc::clone(&pairs_c);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let cands = body["candidates"].as_array().cloned().unwrap_or_default();
+                    pairs.fetch_add(cands.len() as u64, Ordering::SeqCst);
+                    let results: Vec<serde_json::Value> = cands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let s = c.as_str().unwrap_or("");
+                            let score = if s.contains("cand_a") {
+                                0.91
+                            } else if s.contains("cand_b") {
+                                0.42
+                            } else {
+                                0.77
+                            };
+                            serde_json::json!({
+                                "index": i,
+                                "score": score,
+                                "forward_entailment": score,
+                                "backward_entailment": score,
+                                "max_contradiction": 1.0 - score
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({ "results": results }))
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let reranker = GreyZoneReranker::new();
+        let cfg = RerankerConfig {
+            base_url: format!("http://{addr}/memo"),
+            timeout_ms: 500,
+            top_k: 4,
+            ..Default::default()
+        };
+
+        // Call 1: both pairs uncached -> 1 HTTP call, 2 pairs sent.
+        let s1 = reranker
+            .score_top_k("query alpha", &["cand_a", "cand_b"], &cfg)
+            .await
+            .expect("call 1");
+        assert_eq!(s1.len(), 2);
+        assert!((s1[0].bidirectional_score - 0.91).abs() < 1e-6);
+        assert!((s1[1].bidirectional_score - 0.42).abs() < 1e-6);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pairs_sent.load(Ordering::SeqCst), 2);
+
+        // Call 2: identical batch -> 0 HTTP calls, both served from lock-free pair cache.
+        let s2 = reranker
+            .score_top_k("query   alpha", &["cand_a", "cand_b"], &cfg)
+            .await
+            .expect("call 2");
+        assert_eq!(http_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pairs_sent.load(Ordering::SeqCst), 2);
+        assert!((s2[0].bidirectional_score - 0.91).abs() < 1e-6);
+        assert!((s2[1].bidirectional_score - 0.42).abs() < 1e-6);
+
+        // Call 3: partial hit [cand_a (cached), cand_c (miss), identical query (short-circuit)]
+        // -> ONLY cand_c (1 pair!) should hit HTTP, merged back in exact original index order!
+        let s3 = reranker
+            .score_top_k("query alpha", &["cand_a", "cand_c", "query alpha"], &cfg)
+            .await
+            .expect("call 3");
+        assert_eq!(s3.len(), 3);
+        assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(pairs_sent.load(Ordering::SeqCst), 3);
+        assert!((s3[0].bidirectional_score - 0.91).abs() < 1e-6);
+        assert!((s3[1].bidirectional_score - 0.77).abs() < 1e-6);
+        assert!((s3[2].bidirectional_score - 1.0).abs() < 1e-6);
+
+        let st = reranker.stats(&cfg);
+        assert_eq!(st.cache_hits_total, 4); // 2 from call 2 + 2 (cand_a + identical) from call 3
+        let prom = reranker.render_prometheus_histogram();
+        assert!(prom.contains("edkvm_reranker_cache_hits_total 4"));
     }
 }
