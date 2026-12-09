@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1017"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barFast" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="barMid" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="barViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="390" rx="12" fill="url(#bg2)" stroke="#1f2937" stroke-width="1.5"/>
+
+  <!-- Top Terminal Header -->
+  <circle cx="24" cy="22" r="5" fill="#ef4444"/>
+  <circle cx="42" cy="22" r="5" fill="#f59e0b"/>
+  <circle cx="60" cy="22" r="5" fill="#10b981"/>
+  <text x="82" y="26" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">
+    ed-kvm // latency_collapse &amp; unit_economics (zipf α=1.0, 20% hard negatives)
+  </text>
+  <line x1="16" y1="38" x2="904" y2="38" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Left Panel: Latency Collapse -->
+  <text x="32" y="68" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="14" font-weight="700">
+    LATENCY COLLAPSE (ms, lower is better)
+  </text>
+  <text x="32" y="86" fill="#64748b" font-family="ui-monospace, monospace" font-size="11">
+    Pure CPU INT8 · 120x speedup on fast-path hits
+  </text>
+
+  <!-- Row 1: Upstream LLM -->
+  <text x="32" y="122" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">Upstream LLM Baseline</text>
+  <rect x="32" y="130" width="380" height="22" rx="4" fill="#334155"/>
+  <text x="418" y="145" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">156.8 ms</text>
+
+  <!-- Row 2: Stage-2 NLI P95 -->
+  <text x="32" y="176" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">ED-KVM Stage-2 NLI P95 (grey zone)</text>
+  <rect x="32" y="184" width="302" height="22" rx="4" fill="url(#barMid)"/>
+  <text x="342" y="199" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">124.5 ms</text>
+
+  <!-- Row 3: Zipf All-Traffic P95 -->
+  <text x="32" y="230" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">ED-KVM Zipf Traffic P95 (1k reqs)</text>
+  <rect x="32" y="238" width="22" height="22" rx="4" fill="url(#barFast)"/>
+  <text x="64" y="253" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700">6.68 ms (23x)</text>
+
+  <!-- Row 4: DAG Full Assembly -->
+  <text x="32" y="284" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">ED-KVM Compound DAG Assembly (0 LLM)</text>
+  <rect x="32" y="292" width="18" height="22" rx="4" fill="url(#barFast)"/>
+  <text x="60" y="307" fill="#34d399" font-family="ui-monospace, monospace" font-size="11" font-weight="700">6.19 ms (25x)</text>
+
+  <!-- Row 5: Fast-Path Exact / Zipf P50 -->
+  <text x="32" y="336" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="11" font-weight="700">ED-KVM Fast-Path Hit (0 embed / 0 LLM)</text>
+  <rect x="32" y="344" width="6" height="20" rx="3" fill="#34d399"/>
+  <text x="48" y="358" fill="#34d399" font-family="ui-monospace, monospace" font-size="12" font-weight="700">1.31 ms (120x faster)</text>
+
+  <!-- Divider -->
+  <line x1="486" y1="54" x2="486" y2="370" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Right Panel: Net Dollar Savings -->
+  <text x="510" y="68" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="14" font-weight="700">
+    NET SAVINGS / 1M REQS (USD)
+  </text>
+  <text x="510" y="86" fill="#64748b" font-family="ui-monospace, monospace" font-size="11">
+    Zipf α=1.0 · 99.84% hit precision · 68.8% out-tok saved
+  </text>
+
+  <!-- Legend -->
+  <rect x="510" y="98" width="10" height="10" rx="2" fill="url(#barMid)"/>
+  <text x="526" y="107" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">300 out tok</text>
+  <rect x="622" y="98" width="10" height="10" rx="2" fill="url(#barViolet)"/>
+  <text x="638" y="107" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11">600 out tok</text>
+
+  <!-- Claude 3.7 Sonnet: $3,161 / $6,355 (max scale $6500 => 320px) -->
+  <text x="510" y="142" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="12" font-weight="700">Claude 3.7 Sonnet</text>
+  <rect x="510" y="150" width="155" height="18" rx="3" fill="url(#barMid)"/>
+  <text x="673" y="163" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$3,161 (+65.0%)</text>
+  <rect x="510" y="172" width="312" height="18" rx="3" fill="url(#barViolet)"/>
+  <text x="830" y="185" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$6,355</text>
+
+  <!-- GPT-4o: $2,135 / $4,300 -->
+  <text x="510" y="220" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="12" font-weight="700">GPT-4o</text>
+  <rect x="510" y="228" width="105" height="18" rx="3" fill="url(#barMid)"/>
+  <text x="623" y="241" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$2,135 (+64.7%)</text>
+  <rect x="510" y="250" width="211" height="18" rx="3" fill="url(#barViolet)"/>
+  <text x="729" y="263" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$4,300 (+64.9%)</text>
+
+  <!-- DeepSeek-V3: $219 / $457 -->
+  <text x="510" y="298" fill="#f8fafc" font-family="ui-monospace, monospace" font-size="12" font-weight="700">DeepSeek-V3</text>
+  <rect x="510" y="306" width="14" height="18" rx="3" fill="url(#barMid)"/>
+  <text x="532" y="319" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$219 (+60.6%)</text>
+  <rect x="510" y="328" width="26" height="18" rx="3" fill="url(#barViolet)"/>
+  <text x="544" y="341" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11" font-weight="700">$457 (+62.8%)</text>
+
+  <!-- Footer -->
+  <text x="510" y="372" fill="#64748b" font-family="ui-monospace, monospace" font-size="10">
+    Net savings AFTER deducting local embedding/NLI CPU compute &amp; audit cost
+  </text>
+</svg>
