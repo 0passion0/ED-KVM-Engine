@@ -450,6 +450,26 @@ fn build_sse_response(
         .into_response()
 }
 
+const MAX_AUDIT_BODY_BYTES: usize = 512 * 1024;
+
+fn truncate_audit_text(mut text: String) -> String {
+    if text.len() <= MAX_AUDIT_BODY_BYTES {
+        return text;
+    }
+    let mut cut = MAX_AUDIT_BODY_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let orig_len = text.len();
+    text.truncate(cut);
+    text.push_str(&format!("\n...[truncated {orig_len} -> {cut} bytes]"));
+    text
+}
+
+fn serialize_audit_json<T: serde::Serialize>(value: &T) -> Option<String> {
+    serde_json::to_string(value).ok().map(truncate_audit_text)
+}
+
 struct ChatAuditBase {
     audit_store: std::sync::Arc<SqliteAuditStore>,
     request_id: String,
@@ -463,6 +483,7 @@ struct ChatAuditBase {
     user_id: String,
     input_price_per_1m: f64,
     output_price_per_1m: f64,
+    request_body: Option<String>,
 }
 
 fn resolve_account_name(
@@ -496,6 +517,7 @@ fn record_shared_outcome_audit(
     outcome: &crate::pipeline::SharedGatewayOutcome,
     finish_reason: Option<&str>,
     ttft_ms: f64,
+    response_body: Option<String>,
 ) {
     if !base.audit_store.is_enabled() {
         return;
@@ -565,6 +587,8 @@ fn record_shared_outcome_audit(
         rerank_ms: outcome.rerank_ms,
         upstream_ttft_ms: outcome.upstream_ttft_ms,
         upstream_total_ms: outcome.upstream_total_ms,
+        request_body: base.request_body.clone(),
+        response_body,
     });
 }
 
@@ -573,6 +597,12 @@ fn record_error_audit(base: &ChatAuditBase, status_code: u16, error_message: Str
         return;
     }
     let elapsed_ms = base.started_at.elapsed().as_secs_f64() * 1000.0;
+    let err_response_body = serialize_audit_json(&serde_json::json!({
+        "error": {
+            "status": status_code,
+            "message": error_message.clone(),
+        }
+    }));
     base.audit_store.record(ApiRequestLogRecord {
         id: 0,
         request_id: base.request_id.clone(),
@@ -627,6 +657,8 @@ fn record_error_audit(base: &ChatAuditBase, status_code: u16, error_message: Str
         rerank_ms: 0.0,
         upstream_ttft_ms: 0.0,
         upstream_total_ms: 0.0,
+        request_body: base.request_body.clone(),
+        response_body: err_response_body,
     });
 }
 
@@ -674,12 +706,15 @@ fn build_live_singleflight_sse_response(
         embed_ms: f64,
         rerank_ms: f64,
         singleflight: std::sync::Arc<crate::pipeline::SemanticSingleflight>,
+        prefill_prefix: String,
         audit_base: ChatAuditBase,
     }
 
     let mut pending_tail = VecDeque::new();
     let has_prefill = !sub.prefill_chunks.is_empty();
+    let mut prefill_prefix = String::new();
     for piece in sub.prefill_chunks {
+        prefill_prefix.push_str(&piece);
         let chunk = ChatCompletionChunk {
             id: completion_id.clone(),
             object: "chat.completion.chunk",
@@ -735,6 +770,7 @@ fn build_live_singleflight_sse_response(
         embed_ms: sub.embed_ms,
         rerank_ms: sub.rerank_ms,
         singleflight: sub.singleflight,
+        prefill_prefix,
         audit_base,
     };
 
@@ -843,6 +879,34 @@ fn build_live_singleflight_sse_response(
                             st.audit_base.input_price_per_1m,
                             st.audit_base.output_price_per_1m,
                         );
+                        let full_stream_content = if st.prefill_prefix.is_empty() {
+                            payload.answer.clone()
+                        } else {
+                            format!("{}{}", st.prefill_prefix, payload.answer)
+                        };
+                        let stream_response_body = serialize_audit_json(&serde_json::json!({
+                            "id": st.completion_id,
+                            "object": "chat.completion.stream",
+                            "created": st.created,
+                            "model": st.model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": full_stream_content,
+                                    "tool_calls": payload.tool_calls,
+                                },
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": {
+                                "prompt_tokens": reported_prompt,
+                                "completion_tokens": payload.output_tokens,
+                                "total_tokens": up_in + up_out,
+                                "prompt_tokens_details": {
+                                    "cached_tokens": payload.upstream_cached_tokens
+                                }
+                            }
+                        }));
                         st.audit_base.audit_store.record(ApiRequestLogRecord {
                             id: 0,
                             request_id: st.audit_base.request_id.clone(),
@@ -897,6 +961,8 @@ fn build_live_singleflight_sse_response(
                             rerank_ms: st.rerank_ms,
                             upstream_ttft_ms: payload.upstream_ttft_ms,
                             upstream_total_ms: payload.upstream_total_ms,
+                            request_body: st.audit_base.request_body.clone(),
+                            response_body: stream_response_body,
                         });
                     }
                     let stop_chunk = ChatCompletionChunk {
@@ -981,6 +1047,11 @@ async fn chat_completions(
     let req_start = Instant::now();
     let req_now_ms = current_epoch_ms();
     let req_stream = req.stream.unwrap_or(false);
+    let request_body_audit = state
+        .audit_store
+        .is_enabled()
+        .then(|| serialize_audit_json(&req))
+        .flatten();
     let raw_req_model = req
         .model
         .as_deref()
@@ -1014,6 +1085,7 @@ async fn chat_completions(
                 user_id: req.user.clone().unwrap_or_else(|| "default".to_string()),
                 input_price_per_1m: 0.0,
                 output_price_per_1m: 0.0,
+                request_body: request_body_audit,
             };
             record_error_audit(
                 &err_base,
@@ -1045,6 +1117,7 @@ async fn chat_completions(
             user_id: req.user.clone().unwrap_or_else(|| "default".to_string()),
             input_price_per_1m: 0.0,
             output_price_per_1m: 0.0,
+            request_body: request_body_audit,
         };
         record_error_audit(
             &err_base,
@@ -1272,6 +1345,7 @@ async fn chat_completions(
             user_id: user_label.clone(),
             input_price_per_1m: eff_cfg.input_price_per_1m,
             output_price_per_1m: eff_cfg.output_price_per_1m,
+            request_body: request_body_audit.clone(),
         };
 
         if req_stream {
@@ -1303,18 +1377,39 @@ async fn chat_completions(
                         }
                     });
                     let ttft_ms = req_start.elapsed().as_secs_f64() * 1000.0;
-                    record_shared_outcome_audit(
-                        &audit_base,
-                        &outcome,
-                        Some(&finish_reason),
-                        ttft_ms,
-                    );
                     let usage_opt = include_usage.then_some(ChatUsage {
                         prompt_tokens: outcome.prompt_tokens_est,
                         completion_tokens: outcome.output_tokens_est.max(4),
                         total_tokens: outcome.upstream_prompt_tokens
                             + outcome.upstream_output_tokens,
                     });
+                    let immediate_response_body = serialize_audit_json(&serde_json::json!({
+                        "id": completion_id,
+                        "object": "chat.completion.stream",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": outcome.response_text,
+                                "tool_calls": outcome.tool_calls,
+                            },
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": {
+                            "prompt_tokens": outcome.prompt_tokens_est,
+                            "completion_tokens": outcome.output_tokens_est.max(4),
+                            "total_tokens": outcome.upstream_prompt_tokens + outcome.upstream_output_tokens,
+                        },
+                    }));
+                    record_shared_outcome_audit(
+                        &audit_base,
+                        &outcome,
+                        Some(&finish_reason),
+                        ttft_ms,
+                        immediate_response_body,
+                    );
                     let mut response = build_sse_response(
                         completion_id,
                         created,
@@ -1420,7 +1515,6 @@ async fn chat_completions(
             }
         });
         let ttft_ms = req_start.elapsed().as_secs_f64() * 1000.0;
-        record_shared_outcome_audit(&audit_base, &outcome, Some(&finish_reason), ttft_ms);
         let payload = ChatCompletionResponse {
             id: completion_id,
             object: "chat.completion",
@@ -1430,10 +1524,10 @@ async fn chat_completions(
                 index: 0,
                 message: ChatResponseMessage {
                     role: "assistant",
-                    content: outcome.response_text,
-                    tool_calls: outcome.tool_calls,
+                    content: outcome.response_text.clone(),
+                    tool_calls: outcome.tool_calls.clone(),
                 },
-                finish_reason,
+                finish_reason: finish_reason.clone(),
             }],
             usage: ChatUsage {
                 prompt_tokens: outcome
@@ -1476,6 +1570,18 @@ async fn chat_completions(
                 upstream_cached_tokens: Some(outcome.upstream_cached_tokens),
             },
         };
+        let response_body = audit_base
+            .audit_store
+            .is_enabled()
+            .then(|| serialize_audit_json(&payload))
+            .flatten();
+        record_shared_outcome_audit(
+            &audit_base,
+            &outcome,
+            Some(&finish_reason),
+            ttft_ms,
+            response_body,
+        );
         let mut response = (StatusCode::OK, Json(payload)).into_response();
 
         attach_shared_gateway_headers(
@@ -1529,6 +1635,7 @@ async fn chat_completions(
                 user_id: user_label,
                 input_price_per_1m: cfg_snapshot.input_price_per_1m,
                 output_price_per_1m: cfg_snapshot.output_price_per_1m,
+                request_body: request_body_audit,
             };
             record_error_audit(&err_base, 502, err.to_string());
             return Err(err);
@@ -1558,6 +1665,26 @@ async fn chat_completions(
             cfg_snapshot.input_price_per_1m,
             cfg_snapshot.output_price_per_1m,
         );
+        let legacy_response_body = serialize_audit_json(&serde_json::json!({
+            "id": completion_id,
+            "object": if req_stream { "chat.completion.stream" } else { "chat.completion" },
+            "created": created,
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": trace.response_text,
+                    "tool_calls": trace.tool_calls,
+                },
+                "finish_reason": finish_reason,
+            }],
+            "usage": {
+                "prompt_tokens": trace.tokens_prompt_est,
+                "completion_tokens": completion_tokens.max(4),
+                "total_tokens": trace.tokens_oracle_used,
+            },
+        }));
         state.audit_store.record(ApiRequestLogRecord {
             id: 0,
             request_id: completion_id.clone(),
@@ -1612,6 +1739,8 @@ async fn chat_completions(
             rerank_ms: 0.0,
             upstream_ttft_ms: 0.0,
             upstream_total_ms: 0.0,
+            request_body: request_body_audit,
+            response_body: legacy_response_body,
         });
     }
 

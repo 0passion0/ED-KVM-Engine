@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS api_request_logs (
     embed_ms                REAL NOT NULL DEFAULT 0.0,
     rerank_ms               REAL NOT NULL DEFAULT 0.0,
     upstream_ttft_ms        REAL NOT NULL DEFAULT 0.0,
-    upstream_total_ms       REAL NOT NULL DEFAULT 0.0
+    upstream_total_ms       REAL NOT NULL DEFAULT 0.0,
+    request_body            TEXT,
+    response_body           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_api_logs_created_at ON api_request_logs(created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_api_logs_account ON api_request_logs(account, created_at_ms DESC);
@@ -356,6 +358,26 @@ function getLogTableColumns(db) {
     // ignore
   }
   return cols;
+}
+
+const LOG_MIGRATION_COLUMNS = [
+  ['upstream_cached_tokens', 'INTEGER NOT NULL DEFAULT 0'],
+  ['middleware_overhead_ms', 'REAL NOT NULL DEFAULT 0.0'],
+  ['embed_ms', 'REAL NOT NULL DEFAULT 0.0'],
+  ['rerank_ms', 'REAL NOT NULL DEFAULT 0.0'],
+  ['upstream_ttft_ms', 'REAL NOT NULL DEFAULT 0.0'],
+  ['upstream_total_ms', 'REAL NOT NULL DEFAULT 0.0'],
+  ['request_body', 'TEXT'],
+  ['response_body', 'TEXT'],
+];
+
+function ensureLatestLogSchema(db) {
+  const cols = getLogTableColumns(db);
+  for (const [col, def] of LOG_MIGRATION_COLUMNS) {
+    if (!cols.has(col)) {
+      db.exec(`ALTER TABLE api_request_logs ADD COLUMN ${col} ${def};`);
+    }
+  }
 }
 
 function queryOverview(dbPath, windowName) {
@@ -826,7 +848,9 @@ function queryLogs(dbPath, params) {
           finish_reason AS finishReason,
           error_message AS errorMessage,
           estimated_cost_usd AS estimatedCostUsd,
-          estimated_savings_usd AS estimatedSavingsUsd
+          estimated_savings_usd AS estimatedSavingsUsd,
+          ${cols.has('request_body') ? 'CASE WHEN request_body IS NOT NULL AND length(request_body) > 0 THEN 1 ELSE 0 END AS hasRequestBody' : '0 AS hasRequestBody'},
+          ${cols.has('response_body') ? 'CASE WHEN response_body IS NOT NULL AND length(response_body) > 0 THEN 1 ELSE 0 END AS hasResponseBody' : '0 AS hasResponseBody'}
         FROM api_request_logs
         WHERE ${whereSql}
         ORDER BY created_at_ms DESC, id DESC
@@ -835,6 +859,92 @@ function queryLogs(dbPath, params) {
       .all(...args, limit, offset);
 
     return { meta, total, rows };
+  } finally {
+    db.close();
+  }
+}
+
+function queryLogDetail(dbPath, idValue) {
+  const rowId = Number(idValue);
+  if (!Number.isInteger(rowId) || rowId <= 0) {
+    throw new Error('Invalid log record id');
+  }
+  const db = openReadOnlyDb(dbPath);
+  const meta = readDbMeta(dbPath, db);
+  if (!db || !meta.tableExists) {
+    if (db) db.close();
+    return { meta, row: null };
+  }
+  try {
+    const cols = getLogTableColumns(db);
+    const colAlias = (name, alias, fallback = '0') =>
+      cols.has(name) ? `${name} AS ${alias}` : `${fallback} AS ${alias}`;
+
+    const row = db
+      .prepare(
+        `SELECT
+          id,
+          request_id AS requestId,
+          created_at_ms AS createdAtMs,
+          method,
+          endpoint,
+          protocol,
+          status_code AS statusCode,
+          stream,
+          requested_model AS requestedModel,
+          real_model AS realModel,
+          account,
+          tenant_id AS tenantId,
+          user_id AS userId,
+          namespace,
+          prompt_tokens AS promptTokens,
+          completion_tokens AS completionTokens,
+          cached_tokens AS cachedTokens,
+          ${colAlias('upstream_cached_tokens', 'upstreamCachedTokens')},
+          output_tokens_saved AS outputTokensSaved,
+          upstream_prompt_tokens AS upstreamPromptTokens,
+          upstream_output_tokens AS upstreamOutputTokens,
+          path_b_anchor_tokens AS pathBAnchorTokens,
+          total_tokens AS totalTokens,
+          latency_ms AS latencyMs,
+          ttft_ms AS ttftMs,
+          ${colAlias('middleware_overhead_ms', 'middlewareOverheadMs')},
+          ${colAlias('embed_ms', 'embedMs')},
+          ${colAlias('rerank_ms', 'rerankMs')},
+          ${colAlias('upstream_ttft_ms', 'upstreamTtftMs')},
+          ${colAlias('upstream_total_ms', 'upstreamTotalMs')},
+          route,
+          cache_tier AS cacheTier,
+          decision_stage AS decisionStage,
+          guard_reason AS guardReason,
+          writeback_skipped AS writebackSkipped,
+          was_partial_hit AS wasPartialHit,
+          was_coalesced AS wasCoalesced,
+          was_decontextualized AS wasDecontextualized,
+          fail_open_triggered AS failOpenTriggered,
+          roi_gate_bypassed AS roiGateBypassed,
+          reranker_triggered AS rerankerTriggered,
+          reranker_score AS rerankerScore,
+          similarity_score AS similarityScore,
+          risk_score AS riskScore,
+          lambda_t AS lambdaT,
+          dag_node_count AS dagNodeCount,
+          dag_cached_nodes AS dagCachedNodes,
+          dag_miss_nodes AS dagMissNodes,
+          dag_decision AS dagDecision,
+          finish_reason AS finishReason,
+          error_message AS errorMessage,
+          estimated_cost_usd AS estimatedCostUsd,
+          estimated_savings_usd AS estimatedSavingsUsd,
+          ${colAlias('request_body', 'requestBody', 'NULL')},
+          ${colAlias('response_body', 'responseBody', 'NULL')}
+        FROM api_request_logs
+        WHERE id = ?
+        LIMIT 1`,
+      )
+      .get(rowId);
+
+    return { meta, row: row || null };
   } finally {
     db.close();
   }
@@ -889,6 +999,7 @@ function initEmptyDatabase(dbPath) {
   try {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec(SCHEMA_SQL);
+    ensureLatestLogSchema(db);
   } finally {
     db.close();
   }
@@ -907,6 +1018,7 @@ function createDemoSandboxDatabase(envValues) {
   try {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec(SCHEMA_SQL);
+    ensureLatestLogSchema(db);
     db.exec('DELETE FROM api_request_logs;');
 
     const insert = db.prepare(`
@@ -920,7 +1032,8 @@ function createDemoSandboxDatabase(envValues) {
         fail_open_triggered, roi_gate_bypassed, reranker_triggered, reranker_score,
         similarity_score, risk_score, lambda_t,
         dag_node_count, dag_cached_nodes, dag_miss_nodes, dag_decision,
-        finish_reason, error_message, estimated_cost_usd, estimated_savings_usd
+        finish_reason, error_message, estimated_cost_usd, estimated_savings_usd,
+        request_body, response_body
       ) VALUES (
         ?, ?, 'POST', '/v1/chat/completions', 'OpenAI', ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -931,7 +1044,8 @@ function createDemoSandboxDatabase(envValues) {
         ?, ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?,
+        ?, ?
       )
     `);
 
@@ -1075,11 +1189,118 @@ function createDemoSandboxDatabase(envValues) {
       const savingsUsd =
         (cachedTokens / 1_000_000) * model.inPrice + (outputSaved / 1_000_000) * model.outPrice;
 
+      const isStream = i % 3 === 0 ? 0 : 1;
+      const demoPromptPairs = [
+        [
+          '请问《红楼梦》的作者是谁？贾宝玉首次出场是在第几回？',
+          '《红楼梦》前八十回作者是曹雪芹，后四十回一般认为由高鹗续写；贾宝玉在第三回“金陵城起复贾雨村，荣国府收养林黛玉”中正式出场。',
+        ],
+        [
+          '如何在 Rust Axum 中实现高并发零阻塞的 SQLite WAL 审计落盘？',
+          '可以通过独立后台线程持有 rusqlite::Connection（启用 WAL 与 busy_timeout），请求路径通过 std::sync::mpsc 异步投递记录，完全不阻塞 Tokio worker。',
+        ],
+        [
+          '解释一下 ED-KVM 的 Conditional Hit-Only CRC 风险校准原理。',
+          'Conditional Hit-Only CRC 仅以实际命中路径作为分母计算风险分布，避免大量未命中样本稀释误命中率，并通过在线 λ_t 更新动态收紧阈值。',
+        ],
+      ];
+      const [demoQuestion, demoAnswer] = demoPromptPairs[i % demoPromptPairs.length];
+      const reqPayload = {
+        model: model.req,
+        stream: Boolean(isStream),
+        temperature: route === 'FULL_ORACLE' && guardReason === 'TEMPORAL_VOLATILITY' ? 0.7 : 0.1,
+        messages: [
+          {
+            role: 'system',
+            content: 'You are an accurate enterprise technical assistant running behind ED-KVM semantic cache gateway.',
+          },
+          {
+            role: 'user',
+            content:
+              route === 'SURGICAL_PATCH'
+                ? `${demoQuestion} 另外今天北京的实时天气怎么样？`
+                : demoQuestion,
+          },
+        ],
+        ...(route === 'SURGICAL_PATCH'
+          ? {
+              tools: [
+                {
+                  type: 'function',
+                  function: {
+                    name: 'get_realtime_weather',
+                    description: 'Fetch live weather forecast for a given city.',
+                    parameters: {
+                      type: 'object',
+                      properties: { city: { type: 'string' } },
+                      required: ['city'],
+                    },
+                  },
+                },
+              ],
+            }
+          : {}),
+      };
+      const reqId = `req_demo_${String(i + 1).padStart(4, '0')}`;
+      const respPayload =
+        statusCode >= 400
+          ? {
+              error: {
+                status: statusCode,
+                message: errMsg || 'upstream error',
+              },
+            }
+          : {
+              id: reqId,
+              object: isStream ? 'chat.completion.stream' : 'chat.completion',
+              created: Math.floor(createdAtMs / 1000),
+              model: model.real,
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content:
+                      route === 'SURGICAL_PATCH'
+                        ? `${demoAnswer}\n\n[实时工具补全] 已调用 get_realtime_weather(city="北京") 获取最新天气预报。`
+                        : demoAnswer,
+                    ...(route === 'SURGICAL_PATCH'
+                      ? {
+                          tool_calls: [
+                            {
+                              id: `call_demo_${i + 1}`,
+                              type: 'function',
+                              function: {
+                                name: 'get_realtime_weather',
+                                arguments: '{"city":"北京"}',
+                              },
+                            },
+                          ],
+                        }
+                      : {}),
+                  },
+                  finish_reason: finishReason,
+                },
+              ],
+              usage: {
+                prompt_tokens: promptTokens,
+                completion_tokens: completionTokens,
+                total_tokens: totalTokens,
+              },
+              edkvm: {
+                route,
+                cache_tier: cacheTier,
+                decision_stage: decisionStage,
+                similarity_score: Number(similarity.toFixed(4)),
+                risk_score: Number(risk.toFixed(4)),
+              },
+            };
+
       insert.run(
-        `req_demo_${String(i + 1).padStart(4, '0')}`,
+        reqId,
         createdAtMs,
         statusCode,
-        i % 3 === 0 ? 0 : 1,
+        isStream,
         model.req,
         model.real,
         account,
@@ -1119,6 +1340,8 @@ function createDemoSandboxDatabase(envValues) {
         errMsg,
         upstreamCost,
         savingsUsd,
+        JSON.stringify(reqPayload),
+        JSON.stringify(respPayload),
       );
     }
     db.exec('COMMIT;');
@@ -1258,6 +1481,14 @@ export function createApiHandler() {
 
       if (req.method === 'GET' && pathname === '/logs') {
         const data = queryLogs(dbPath, reqUrl.searchParams);
+        return sendJson(res, 200, data);
+      }
+
+      if (req.method === 'GET' && pathname === '/log-detail') {
+        const data = queryLogDetail(dbPath, reqUrl.searchParams.get('id'));
+        if (!data.row) {
+          return sendJson(res, 404, { error: 'Log record not found' });
+        }
         return sendJson(res, 200, data);
       }
 

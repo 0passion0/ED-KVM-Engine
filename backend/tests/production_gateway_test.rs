@@ -1060,6 +1060,14 @@ async fn sqlite_audit_persists_all_requests_and_supports_sql_queries() {
     assert_eq!(logs_json["logs"][0]["account"], "acct-main");
     assert_eq!(logs_json["logs"][0]["realModel"], "gpt-4o");
     assert!(logs_json["logs"][0]["cachedTokens"].as_u64().unwrap() > 0);
+    assert!(logs_json["logs"][0]["requestBody"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Explain how SQLite WAL mode improves concurrency."));
+    assert!(logs_json["logs"][0]["responseBody"]
+        .as_str()
+        .unwrap_or("")
+        .contains("SQLite WAL mode lets concurrent readers"));
     assert_eq!(logs_json["logs"][1]["route"], "FULL_ORACLE");
     assert!(
         logs_json["logs"][1]["upstreamOutputTokens"]
@@ -1067,6 +1075,14 @@ async fn sqlite_audit_persists_all_requests_and_supports_sql_queries() {
             .unwrap()
             > 0
     );
+    assert!(logs_json["logs"][1]["requestBody"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Explain how SQLite WAL mode improves concurrency."));
+    assert!(logs_json["logs"][1]["responseBody"]
+        .as_str()
+        .unwrap_or("")
+        .contains("SQLite WAL mode lets concurrent readers"));
 
     drop(audit_store);
     worker.abort();

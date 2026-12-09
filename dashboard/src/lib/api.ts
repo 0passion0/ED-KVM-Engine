@@ -1,5 +1,6 @@
 import type {
   EnvConfigResponse,
+  LogDetailResponse,
   LogsResponse,
   OverviewResponse,
   ProbeResponse,
@@ -49,6 +50,12 @@ export function fetchLogs(params: {
   if (params.status) qs.set('status', params.status);
   if (params.dbPath) qs.set('dbPath', params.dbPath);
   return apiJson<LogsResponse>(`/api/logs?${qs.toString()}`);
+}
+
+export function fetchLogDetail(id: number, dbPath?: string): Promise<LogDetailResponse> {
+  const qs = new URLSearchParams({ id: String(id) });
+  if (dbPath) qs.set('dbPath', dbPath);
+  return apiJson<LogDetailResponse>(`/api/log-detail?${qs.toString()}`);
 }
 
 export function executeSql(sql: string, dbPath?: string): Promise<SqlQueryResult> {

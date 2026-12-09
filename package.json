@@ -1,0 +1,15 @@
+{
+  "name": "edkvm-engine",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "workspaces": [
+    "dashboard"
+  ],
+  "scripts": {
+    "dev": "npm --workspace=dashboard exec -- vite --host 0.0.0.0 --port 3000",
+    "build": "npm --workspace=dashboard run build",
+    "lint": "npm --workspace=dashboard run typecheck && node --check dashboard/server/api.mjs dashboard/server/start.mjs",
+    "start": "EDKVM_DASHBOARD_HOST=0.0.0.0 EDKVM_DASHBOARD_PORT=3000 EDKVM_DASHBOARD_NO_OPEN=true node dashboard/server/start.mjs"
+  }
+}

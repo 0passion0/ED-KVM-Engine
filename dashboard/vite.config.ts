@@ -23,15 +23,18 @@ function edkvmDashboardApiPlugin(): Plugin {
 export default defineConfig({
   plugins: [react(), tailwindcss(), edkvmDashboardApiPlugin()],
   server: {
-    host: '127.0.0.1',
-    port: 5173,
-    open: true,
+    host: process.env.HOST || '127.0.0.1',
+    port: Number(process.env.PORT || 5173),
+    open: false,
     strictPort: false,
+    allowedHosts: true,
+    hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
   },
   preview: {
-    host: '127.0.0.1',
-    port: 5173,
-    open: true,
+    host: process.env.HOST || '127.0.0.1',
+    port: Number(process.env.PORT || 5173),
+    open: false,
+    allowedHosts: true,
   },
   build: {
     outDir: 'dist',

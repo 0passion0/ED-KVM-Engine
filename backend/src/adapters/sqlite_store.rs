@@ -69,7 +69,9 @@ CREATE TABLE IF NOT EXISTS api_request_logs (
     embed_ms                REAL NOT NULL DEFAULT 0.0,
     rerank_ms               REAL NOT NULL DEFAULT 0.0,
     upstream_ttft_ms        REAL NOT NULL DEFAULT 0.0,
-    upstream_total_ms       REAL NOT NULL DEFAULT 0.0
+    upstream_total_ms       REAL NOT NULL DEFAULT 0.0,
+    request_body            TEXT,
+    response_body           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_api_logs_created_at
     ON api_request_logs(created_at_ms DESC);
@@ -90,6 +92,8 @@ const MIGRATION_COLUMNS: &[(&str, &str)] = &[
     ("rerank_ms", "REAL NOT NULL DEFAULT 0.0"),
     ("upstream_ttft_ms", "REAL NOT NULL DEFAULT 0.0"),
     ("upstream_total_ms", "REAL NOT NULL DEFAULT 0.0"),
+    ("request_body", "TEXT"),
+    ("response_body", "TEXT"),
 ];
 
 const INSERT_SQL: &str = r#"
@@ -105,7 +109,7 @@ INSERT INTO api_request_logs (
     dag_node_count, dag_cached_nodes, dag_miss_nodes, dag_decision,
     finish_reason, error_message, estimated_cost_usd, estimated_savings_usd,
     upstream_cached_tokens, middleware_overhead_ms, embed_ms, rerank_ms,
-    upstream_ttft_ms, upstream_total_ms
+    upstream_ttft_ms, upstream_total_ms, request_body, response_body
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
     ?8, ?9, ?10, ?11, ?12, ?13,
@@ -118,7 +122,7 @@ INSERT INTO api_request_logs (
     ?39, ?40, ?41, ?42,
     ?43, ?44, ?45, ?46,
     ?47, ?48, ?49, ?50,
-    ?51, ?52
+    ?51, ?52, ?53, ?54
 )
 "#;
 
@@ -186,6 +190,10 @@ pub struct ApiRequestLogRecord {
     pub upstream_ttft_ms: f64,
     #[serde(default)]
     pub upstream_total_ms: f64,
+    #[serde(default)]
+    pub request_body: Option<String>,
+    #[serde(default)]
+    pub response_body: Option<String>,
 }
 
 /// Filter parameters for querying stored request logs (`GET /v1/admin/request-logs`).
@@ -381,7 +389,7 @@ impl SqliteAuditStore {
                     dag_node_count, dag_cached_nodes, dag_miss_nodes, dag_decision,
                     finish_reason, error_message, estimated_cost_usd, estimated_savings_usd,
                     upstream_cached_tokens, middleware_overhead_ms, embed_ms, rerank_ms,
-                    upstream_ttft_ms, upstream_total_ms
+                    upstream_ttft_ms, upstream_total_ms, request_body, response_body
              FROM api_request_logs
              {where_sql}
              ORDER BY id DESC
@@ -521,6 +529,8 @@ fn insert_record(conn: &Connection, r: &ApiRequestLogRecord) -> rusqlite::Result
             r.rerank_ms,
             r.upstream_ttft_ms,
             r.upstream_total_ms,
+            r.request_body,
+            r.response_body,
         ],
     )
 }
@@ -580,6 +590,8 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiRequestLogRecor
         rerank_ms: row.get(50)?,
         upstream_ttft_ms: row.get(51)?,
         upstream_total_ms: row.get(52)?,
+        request_body: row.get(53)?,
+        response_body: row.get(54)?,
     })
 }
 
@@ -647,6 +659,14 @@ mod tests {
             rerank_ms: 1.8,
             upstream_ttft_ms: 0.0,
             upstream_total_ms: 0.0,
+            request_body: Some(
+                "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+                    .to_string(),
+            ),
+            response_body: Some(
+                "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}"
+                    .to_string(),
+            ),
         }
     }
 
@@ -735,6 +755,8 @@ mod tests {
         rec.middleware_overhead_ms = 14.2;
         rec.upstream_ttft_ms = 320.5;
         rec.upstream_total_ms = 980.0;
+        rec.request_body = Some("{\"model\":\"gemini-4\"}".to_string());
+        rec.response_body = Some("{\"id\":\"chatcmpl-1\"}".to_string());
         store.record(rec);
         store.flush();
 
@@ -746,6 +768,14 @@ mod tests {
         assert_eq!(rows[0].prompt_tokens, 7750);
         assert!((rows[0].middleware_overhead_ms - 14.2).abs() < 1e-6);
         assert!((rows[0].upstream_ttft_ms - 320.5).abs() < 1e-6);
+        assert_eq!(
+            rows[0].request_body.as_deref(),
+            Some("{\"model\":\"gemini-4\"}")
+        );
+        assert_eq!(
+            rows[0].response_body.as_deref(),
+            Some("{\"id\":\"chatcmpl-1\"}")
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

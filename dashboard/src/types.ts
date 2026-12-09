@@ -194,12 +194,21 @@ export interface RequestLog {
   errorMessage: string | null;
   estimatedCostUsd: number;
   estimatedSavingsUsd: number;
+  hasRequestBody?: number;
+  hasResponseBody?: number;
+  requestBody?: string | null;
+  responseBody?: string | null;
 }
 
 export interface LogsResponse {
   meta: SqliteDbMeta;
   total: number;
   rows: RequestLog[];
+}
+
+export interface LogDetailResponse {
+  meta: SqliteDbMeta;
+  row: RequestLog;
 }
 
 export interface SqlQueryResult {
