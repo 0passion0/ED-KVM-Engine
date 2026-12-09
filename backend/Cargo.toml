@@ -2,7 +2,7 @@
 name = "edkvm-engine"
 version = "0.1.0"
 edition = "2021"
-description = "External Dynamical KV Manifold Engine (ED-KVM) Rust Core & OpenAI-Compatible Proxy"
+description = "ED-KVM — Fast Rust semantic & tool-level cache proxy for LLMs and Agents"
 publish = false
 license-file = "../LICENSE"
 
