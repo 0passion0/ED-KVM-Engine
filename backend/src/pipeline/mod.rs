@@ -1,5 +1,6 @@
 //! Core ED-KVM query processing pipeline modules (Phase 6: Zero-Lexicon Pure Math & Neural Kernel).
 
+pub mod agent_opt;
 pub mod dag;
 pub mod decoder;
 pub mod engine;
@@ -16,6 +17,13 @@ pub mod roi_gate;
 pub mod shared_cache;
 pub mod singleflight;
 pub mod subword_math;
+
+pub use agent_opt::{
+    canonicalize_tool_arguments, canonicalize_tool_content_value,
+    compact_upstream_context_if_needed, compute_suffix_tool_loop_key,
+    compute_tool_result_cache_key, extract_completed_tool_observations,
+    is_single_tool_name_permitted, CompletedToolObservation, ContextCompactionResult,
+};
 
 pub use dag::{
     atomize_full_response, CausalDagDecomposer, CausalDagEdge, CausalDagNode, CausalQueryDag,
@@ -53,7 +61,7 @@ pub use roi_gate::{
 pub use shared_cache::{
     canonical_cache_key, AdminStatsSnapshot, DagNodeDiagnostic, DagPreviewDiagnostics,
     EvalOracleEntry, RejectionBreakdown, SharedGatewayOutcome, SharedKvGateway, SharedStreamPlan,
-    SharedStreamSubscription,
+    SharedStreamSubscription, ToolResultLookupOutcome, ToolResultStoreOutcome,
 };
 pub use singleflight::{
     FlightTicket, InFlightSignature, SemanticSingleflight, SingleflightEvent, SingleflightPayload,

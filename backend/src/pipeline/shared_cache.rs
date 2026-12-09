@@ -36,11 +36,18 @@ use crate::domain::{
     current_epoch_ms, round_n, BypassReason, CrcStatus, EdkvmConfig, EdkvmError, EdkvmResult,
     RouteTier,
 };
+use crate::pipeline::agent_opt::{
+    compact_upstream_context_if_needed, compute_suffix_tool_loop_key,
+    compute_tool_result_cache_key, extract_completed_tool_observations,
+    is_single_tool_name_permitted,
+};
 pub use crate::pipeline::dag::{
     atomize_full_response, CausalDagDecomposer, CausalQueryDag, DependencyEdgeKind, VoIConfig,
     VoIDecision, VoIDeltaRouter,
 };
-use crate::pipeline::epistemic::{assess_epistemic_scope, CacheTier, EpistemicAssessment};
+use crate::pipeline::epistemic::{
+    assess_epistemic_scope, CacheTier, EpistemicAssessment, TemporalHalfLife,
+};
 use crate::pipeline::fusion::DualTrackFusionEngine;
 use crate::pipeline::guard::{
     compute_canonical_trajectory_key, compute_soft_risk_vector, evaluate_hard_vetoes,
@@ -588,9 +595,43 @@ pub struct AdminStatsSnapshot {
     pub embedder: crate::adapters::embedder::EmbedderStats,
     pub tool_policy_blocked: u64,
     pub tool_hit_counts: BTreeMap<String, u64>,
+    pub tool_result_cache_hits: u64,
+    pub tool_result_cache_stores: u64,
+    pub tool_suffix_synthesis_hits: u64,
+    pub agent_context_compactions: u64,
+    pub agent_context_tokens_saved: u64,
     pub rate_limiter_rejected: u64,
     pub embedding_breaker: CircuitBreakerSnapshot,
     pub storage_breaker: CircuitBreakerSnapshot,
+}
+
+/// Outcome returned by `SharedKvGateway::lookup_tool_result` (`POST /v1/edkvm/tools/lookup`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultLookupOutcome {
+    pub hit: bool,
+    pub tool_name: String,
+    pub canonical_arguments: String,
+    pub cache_key: String,
+    pub namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_at_ms: Option<u64>,
+    pub policy_blocked: bool,
+}
+
+/// Outcome returned by `SharedKvGateway::store_tool_result` (`POST /v1/edkvm/tools/store`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultStoreOutcome {
+    pub stored: bool,
+    pub tool_name: String,
+    pub canonical_arguments: String,
+    pub cache_key: String,
+    pub namespace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Near-miss candidate preserved for zero-extra-cost Counterfactual Near-Miss Auditing.
@@ -690,6 +731,7 @@ struct DetachedWritebackContext {
     near_miss: Option<NearMissCandidate>,
     write_atomic: bool,
     trajectory_target: Option<(String, String)>,
+    suffix_trajectory_target: Option<(String, String)>,
     atomize_dag: Option<DetachedAtomizeContext>,
 }
 
@@ -905,6 +947,11 @@ struct SharedTelemetryCounters {
     zero_embed_exact_hits: AtomicU64,
     tool_policy_blocked: AtomicU64,
     tool_hit_counts: DashMap<String, u64>,
+    tool_result_cache_hits: AtomicU64,
+    tool_result_cache_stores: AtomicU64,
+    tool_suffix_synthesis_hits: AtomicU64,
+    agent_context_compactions: AtomicU64,
+    agent_context_tokens_saved: AtomicU64,
     bypass_reason_counts: DashMap<BypassReason, u64>,
     l2_write_rejected_counts: DashMap<L2WriteRejectionReason, u64>,
 }
@@ -944,6 +991,11 @@ impl Default for SharedTelemetryCounters {
             zero_embed_exact_hits: AtomicU64::new(0),
             tool_policy_blocked: AtomicU64::new(0),
             tool_hit_counts: DashMap::new(),
+            tool_result_cache_hits: AtomicU64::new(0),
+            tool_result_cache_stores: AtomicU64::new(0),
+            tool_suffix_synthesis_hits: AtomicU64::new(0),
+            agent_context_compactions: AtomicU64::new(0),
+            agent_context_tokens_saved: AtomicU64::new(0),
             bypass_reason_counts: DashMap::new(),
             l2_write_rejected_counts: DashMap::new(),
         }
@@ -1849,6 +1901,21 @@ impl SharedKvGateway {
             .tool_policy_blocked
             .store(0, Ordering::Relaxed);
         self.counters.tool_hit_counts.clear();
+        self.counters
+            .tool_result_cache_hits
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .tool_result_cache_stores
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .tool_suffix_synthesis_hits
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .agent_context_compactions
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .agent_context_tokens_saved
+            .store(0, Ordering::Relaxed);
         self.counters.bypass_reason_counts.clear();
         self.counters.l2_write_rejected_counts.clear();
     }
@@ -2908,6 +2975,19 @@ impl SharedKvGateway {
         let t_up = Instant::now();
         self.counters.upstream_calls.fetch_add(1, Ordering::Relaxed);
 
+        let compacted_owned = upstream_context
+            .and_then(|ctx| compact_upstream_context_if_needed(ctx, config))
+            .map(|res| {
+                self.counters
+                    .agent_context_compactions
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .agent_context_tokens_saved
+                    .fetch_add(res.tokens_saved as u64, Ordering::Relaxed);
+                res.compacted
+            });
+        let effective_context = compacted_owned.as_ref().or(upstream_context);
+
         let delay = self.eval_oracle_delay_ms.load(Ordering::Relaxed);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -2917,7 +2997,7 @@ impl SharedKvGateway {
             let key = canonical_cache_key(prompt);
             if let Some(entry) = self.eval_oracle_map.get(&key) {
                 let e = entry.value().clone();
-                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, effective_context).max(6);
                 let otok = estimate_tokens(&e.answer).max(4);
                 let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
@@ -2934,7 +3014,7 @@ impl SharedKvGateway {
             let alt = alphanumeric_cache_key(prompt);
             if let Some(entry) = self.eval_oracle_map.get(&alt) {
                 let e = entry.value().clone();
-                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, effective_context).max(6);
                 let otok = estimate_tokens(&e.answer).max(4);
                 let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
@@ -2949,7 +3029,7 @@ impl SharedKvGateway {
                 });
             }
             if let Some(delta_ans) = self.resolve_eval_delta_prompt(prompt) {
-                let ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
+                let ptok = estimate_chat_context_tokens(prompt, effective_context).max(6);
                 let otok = estimate_tokens(&delta_ans).max(4);
                 let elapsed = round_n(t_up.elapsed().as_secs_f64() * 1000.0, 2);
                 return Ok(UpstreamCallResult {
@@ -2965,7 +3045,7 @@ impl SharedKvGateway {
             }
         }
 
-        let active_model = upstream_context
+        let active_model = effective_context
             .and_then(|c| c.model.as_deref())
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
@@ -2978,7 +3058,7 @@ impl SharedKvGateway {
         // Retry at most once and strictly on transient transport/5xx errors (never 4xx).
         let res = match self
             .oracle
-            .call_with_context(prompt, upstream_context, &oracle_cfg, reference_qa)
+            .call_with_context(prompt, effective_context, &oracle_cfg, reference_qa)
             .await
         {
             Ok(ok) => ok,
@@ -2986,7 +3066,7 @@ impl SharedKvGateway {
                 retry_with_backoff(1, Duration::from_millis(80), |_| {
                     self.oracle.call_with_context(
                         prompt,
-                        upstream_context,
+                        effective_context,
                         &oracle_cfg,
                         reference_qa,
                     )
@@ -2995,7 +3075,7 @@ impl SharedKvGateway {
             }
             Err(err) => return Err(err),
         };
-        let fallback_ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
+        let fallback_ptok = estimate_chat_context_tokens(prompt, effective_context).max(6);
         let ptok = res
             .prompt_tokens
             .unwrap_or(fallback_ptok)
@@ -3047,7 +3127,19 @@ impl SharedKvGateway {
 
         let t_up = Instant::now();
         self.counters.upstream_calls.fetch_add(1, Ordering::Relaxed);
-        let active_model = upstream_context
+        let compacted_owned = upstream_context
+            .and_then(|ctx| compact_upstream_context_if_needed(ctx, config))
+            .map(|res| {
+                self.counters
+                    .agent_context_compactions
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .agent_context_tokens_saved
+                    .fetch_add(res.tokens_saved as u64, Ordering::Relaxed);
+                res.compacted
+            });
+        let effective_context = compacted_owned.as_ref().or(upstream_context);
+        let active_model = effective_context
             .and_then(|c| c.model.as_deref())
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "edkvm-manifold-proxy")
@@ -3061,13 +3153,13 @@ impl SharedKvGateway {
             .oracle
             .call_with_context_stream(
                 prompt,
-                upstream_context,
+                effective_context,
                 &oracle_cfg,
                 reference_qa,
                 chunk_tx,
             )
             .await?;
-        let fallback_ptok = estimate_chat_context_tokens(prompt, upstream_context).max(6);
+        let fallback_ptok = estimate_chat_context_tokens(prompt, effective_context).max(6);
         let ptok = res
             .prompt_tokens
             .unwrap_or(fallback_ptok)
@@ -3116,6 +3208,318 @@ impl SharedKvGateway {
         Some((traj_ns, traj_key))
     }
 
+    fn suffix_trajectory_namespace_and_key(
+        scope: &RequestScope,
+        assessment: &EpistemicAssessment,
+        upstream_context: Option<&UpstreamChatContext>,
+        config: &EdkvmConfig,
+    ) -> Option<(String, String)> {
+        if !config.enable_tool_suffix_synthesis_cache
+            || !config.cache_tool_calls
+            || assessment.tier == CacheTier::Bypass
+            || assessment.needs_context_disambiguation()
+        {
+            return None;
+        }
+        let ctx = upstream_context?;
+        let (suffix_key, invoked_tools) = compute_suffix_tool_loop_key(
+            &ctx.messages,
+            scope.tools_fingerprint.as_deref(),
+            &scope.system_fingerprint,
+        )?;
+        if invoked_tools.is_empty()
+            || !invoked_tools
+                .iter()
+                .all(|t| is_single_tool_name_permitted(t, config))
+        {
+            return None;
+        }
+        let suffix_ns = format!("tsuf::{}", assessment.effective_namespace);
+        Some((suffix_ns, suffix_key))
+    }
+
+    fn tool_result_namespace(
+        tenant_id: Option<&str>,
+        user_id: Option<&str>,
+        shared: bool,
+        tool_name: &str,
+    ) -> String {
+        let tenant = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "public".to_string());
+        let norm_tool = tool_name.trim().to_ascii_lowercase();
+        if shared {
+            format!("tool_res::t:{tenant}::shared::{norm_tool}")
+        } else if let Some(user) = user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(str::to_ascii_lowercase)
+        {
+            format!("tool_res::t:{tenant}::u:{user}::{norm_tool}")
+        } else {
+            format!("tool_res::t:{tenant}::shared::{norm_tool}")
+        }
+    }
+
+    /// Cross-context canonical tool-result cache lookup (`POST /v1/edkvm/tools/lookup`).
+    pub async fn lookup_tool_result(
+        &self,
+        tool_name: &str,
+        raw_arguments: &str,
+        tenant_id: Option<&str>,
+        user_id: Option<&str>,
+        shared: bool,
+        config: &EdkvmConfig,
+    ) -> ToolResultLookupOutcome {
+        let norm_tool = tool_name.trim().to_ascii_lowercase();
+        let (cache_key, canonical_arguments) =
+            compute_tool_result_cache_key(&norm_tool, raw_arguments);
+        let primary_ns = Self::tool_result_namespace(tenant_id, user_id, shared, &norm_tool);
+        if !config.enable_tool_result_cache {
+            return ToolResultLookupOutcome {
+                hit: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: primary_ns,
+                result: None,
+                cached_at_ms: None,
+                policy_blocked: false,
+            };
+        }
+        if !is_single_tool_name_permitted(&norm_tool, config) {
+            return ToolResultLookupOutcome {
+                hit: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: primary_ns,
+                result: None,
+                cached_at_ms: None,
+                policy_blocked: true,
+            };
+        }
+        let shared_ns = Self::tool_result_namespace(tenant_id, None, true, &norm_tool);
+        let mut hit_rec = self.storage.get_exact(&primary_ns, &cache_key).await;
+        if hit_rec.is_none() && primary_ns != shared_ns && config.enable_l2_global_sharing {
+            hit_rec = self.storage.get_exact(&shared_ns, &cache_key).await;
+        }
+        if let Some(rec) = hit_rec {
+            self.counters
+                .tool_result_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            *self
+                .counters
+                .tool_hit_counts
+                .entry(norm_tool.clone())
+                .or_insert(0) += 1;
+            return ToolResultLookupOutcome {
+                hit: true,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: rec.namespace,
+                result: Some(rec.answer),
+                cached_at_ms: Some(rec.created_at_ms),
+                policy_blocked: false,
+            };
+        }
+        ToolResultLookupOutcome {
+            hit: false,
+            tool_name: norm_tool,
+            canonical_arguments,
+            cache_key,
+            namespace: primary_ns,
+            result: None,
+            cached_at_ms: None,
+            policy_blocked: false,
+        }
+    }
+
+    /// Store a canonicalized read-tool result into the cross-context tool-result cache
+    /// (`POST /v1/edkvm/tools/store` and passive observation harvesting).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_tool_result(
+        &self,
+        tool_name: &str,
+        raw_arguments: &str,
+        result_content: &str,
+        tenant_id: Option<&str>,
+        user_id: Option<&str>,
+        shared: bool,
+        ttl_secs: Option<f64>,
+        config: &EdkvmConfig,
+    ) -> ToolResultStoreOutcome {
+        let norm_tool = tool_name.trim().to_ascii_lowercase();
+        let (cache_key, canonical_arguments) =
+            compute_tool_result_cache_key(&norm_tool, raw_arguments);
+        let ns = Self::tool_result_namespace(tenant_id, user_id, shared, &norm_tool);
+
+        if !config.enable_tool_result_cache {
+            return ToolResultStoreOutcome {
+                stored: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: ns,
+                reason: Some("tool_result_cache_disabled".to_string()),
+            };
+        }
+        if !is_single_tool_name_permitted(&norm_tool, config) {
+            self.counters
+                .tool_policy_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            *self
+                .counters
+                .l2_write_rejected_counts
+                .entry(L2WriteRejectionReason::ToolPolicyBlocked)
+                .or_insert(0) += 1;
+            return ToolResultStoreOutcome {
+                stored: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: ns,
+                reason: Some("tool_policy_blocked".to_string()),
+            };
+        }
+        let trimmed_result = result_content.trim();
+        if trimmed_result.is_empty() {
+            return ToolResultStoreOutcome {
+                stored: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: ns,
+                reason: Some("empty_result".to_string()),
+            };
+        }
+        if config.enable_pii_guard
+            && (SecurityGuard::inspect_response(trimmed_result, config) != BypassReason::None
+                || SecurityGuard::inspect_response(&canonical_arguments, config)
+                    != BypassReason::None)
+        {
+            *self
+                .counters
+                .l2_write_rejected_counts
+                .entry(L2WriteRejectionReason::ContainsPii)
+                .or_insert(0) += 1;
+            return ToolResultStoreOutcome {
+                stored: false,
+                tool_name: norm_tool,
+                canonical_arguments,
+                cache_key,
+                namespace: ns,
+                reason: Some("contains_pii".to_string()),
+            };
+        }
+
+        let dim = self.embedder.dim().max(config.embed_vector_dim).max(1);
+        let mut sentinel_emb = vec![0.0_f32; dim];
+        sentinel_emb[0] = 1.0;
+        let half_life_secs = ttl_secs
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| TemporalHalfLife::Medium.half_life_secs());
+        let tier = if shared || user_id.is_none() {
+            CacheTier::L2GlobalShared
+        } else {
+            CacheTier::L1Private
+        };
+        let lifecycle = self.storage.lifecycle_stats();
+        let active_model_version = if lifecycle.active_model_version.trim().is_empty() {
+            config.openai_model.clone()
+        } else {
+            lifecycle.active_model_version
+        };
+        let rec = CacheEntryRecord {
+            key: cache_key.clone(),
+            namespace: ns.clone(),
+            tier,
+            normalized_query: format!("{norm_tool}({canonical_arguments})"),
+            answer: trimmed_result.to_string(),
+            embedding: sentinel_emb,
+            embed_model_id: config.effective_embed_model_id(),
+            vector_dim: dim,
+            sparse_weights: BTreeMap::new(),
+            sparse_tokens: Vec::new(),
+            half_life: TemporalHalfLife::Medium,
+            half_life_secs,
+            created_at_ms: current_epoch_ms(),
+            knowledge_epoch: lifecycle.knowledge_epoch.max(1),
+            model_version: active_model_version,
+            prompt_tokens: estimate_tokens(&canonical_arguments),
+            output_tokens: estimate_tokens(trimmed_result),
+            symbolic_json: "{}".to_string(),
+            tool_calls: None,
+            finish_reason: Some("tool_result".to_string()),
+        };
+        let wal_rec = self.wal_target().is_some().then(|| rec.clone());
+        let admitted = self.storage.put(rec).await;
+        if admitted {
+            self.counters
+                .tool_result_cache_stores
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(record) = wal_rec {
+                self.append_wal_record_if_enabled(SharedCacheWalOp::Put {
+                    saved_at: current_epoch_ms(),
+                    record: Box::new(record),
+                })
+                .await;
+            }
+        }
+        ToolResultStoreOutcome {
+            stored: admitted,
+            tool_name: norm_tool,
+            canonical_arguments,
+            cache_key,
+            namespace: ns,
+            reason: (!admitted).then(|| "storage_evicted_or_rejected".to_string()),
+        }
+    }
+
+    /// Passively harvest completed `(assistant.tool_calls -> role:tool)` pairs from an incoming
+    /// Agent trajectory so read-tool outputs become reusable via `/v1/edkvm/tools/lookup`.
+    async fn harvest_tool_observations(
+        &self,
+        scope: &RequestScope,
+        upstream_context: Option<&UpstreamChatContext>,
+        config: &EdkvmConfig,
+    ) {
+        if !config.enable_tool_result_cache {
+            return;
+        }
+        let Some(ctx) = upstream_context else {
+            return;
+        };
+        let observations = extract_completed_tool_observations(&ctx.messages);
+        if observations.is_empty() {
+            return;
+        }
+        let tenant_opt = (!scope.tenant_id.trim().is_empty()).then_some(scope.tenant_id.as_str());
+        let user_opt = (!scope.user_id.trim().is_empty() && scope.user_id != "default")
+            .then_some(scope.user_id.as_str());
+        let shared = user_opt.is_none();
+        for obs in observations {
+            if !is_single_tool_name_permitted(&obs.tool_name, config) {
+                continue;
+            }
+            let _ = self
+                .store_tool_result(
+                    &obs.tool_name,
+                    &obs.canonical_args,
+                    &obs.result_content,
+                    tenant_opt,
+                    user_opt,
+                    shared,
+                    None,
+                    config,
+                )
+                .await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_lookup_exact_trajectory(
         &self,
@@ -3125,6 +3529,31 @@ impl SharedKvGateway {
         t0: Instant,
         tier: CacheTier,
         logical_namespace: &str,
+        config: &EdkvmConfig,
+    ) -> Option<SharedGatewayOutcome> {
+        self.try_lookup_trajectory_with_stage(
+            traj_ns,
+            traj_key,
+            prompt_tokens_est,
+            t0,
+            tier,
+            logical_namespace,
+            "HIT_TRAJECTORY_EXACT",
+            config,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_lookup_trajectory_with_stage(
+        &self,
+        traj_ns: &str,
+        traj_key: &str,
+        prompt_tokens_est: usize,
+        t0: Instant,
+        tier: CacheTier,
+        logical_namespace: &str,
+        decision_stage: &'static str,
         config: &EdkvmConfig,
     ) -> Option<SharedGatewayOutcome> {
         let rec = self.storage.get_exact(traj_ns, traj_key).await?;
@@ -3142,6 +3571,11 @@ impl SharedKvGateway {
                 self.counters.l2_global_hits.fetch_add(1, Ordering::Relaxed);
             }
             CacheTier::Bypass => {}
+        }
+        if decision_stage == "HIT_TOOL_SUFFIX_SYNTHESIS" {
+            self.counters
+                .tool_suffix_synthesis_hits
+                .fetch_add(1, Ordering::Relaxed);
         }
         let out_est = rec.output_tokens.max(estimate_tokens(&rec.answer).max(4));
         let replayed_tools = rec
@@ -3192,7 +3626,7 @@ impl SharedKvGateway {
             tool_calls: replayed_tools,
             finish_reason,
             fail_open_triggered: false,
-            decision_stage: "HIT_TRAJECTORY_EXACT",
+            decision_stage,
             reranker_triggered: false,
             reranker_score: None,
             roi_gate_bypassed: false,
@@ -3722,6 +4156,30 @@ impl SharedKvGateway {
                         } else {
                             false
                         };
+                        let suffix_ok =
+                            if let Some((ref s_ns, ref s_key)) = wb.suffix_trajectory_target {
+                                gw.store_exact_trajectory(
+                                    s_ns,
+                                    s_key,
+                                    wb.assessment.tier,
+                                    wb.assessment.half_life,
+                                    wb.assessment.half_life_secs,
+                                    &wb.effective_query,
+                                    &res.answer,
+                                    res.finish_reason.as_deref(),
+                                    has_tools,
+                                    res.tool_calls.as_deref(),
+                                    wb.expects_json,
+                                    &mv,
+                                    res.prompt_tokens,
+                                    out_est,
+                                    &config,
+                                )
+                                .await
+                            } else {
+                                false
+                            };
+                        let traj_ok = traj_ok || suffix_ok;
                         if let Some(ref nm) = wb.near_miss {
                             gw.run_counterfactual_near_miss_audit(
                                 &wb.assessment.effective_namespace,
@@ -3962,6 +4420,30 @@ impl SharedKvGateway {
                         } else {
                             false
                         };
+                        let suffix_ok =
+                            if let Some((ref s_ns, ref s_key)) = wb.suffix_trajectory_target {
+                                gw.store_exact_trajectory(
+                                    s_ns,
+                                    s_key,
+                                    wb.assessment.tier,
+                                    wb.assessment.half_life,
+                                    wb.assessment.half_life_secs,
+                                    &wb.effective_query,
+                                    &full_wb_answer,
+                                    up.finish_reason.as_deref(),
+                                    has_tools,
+                                    up.tool_calls.as_deref(),
+                                    wb.expects_json,
+                                    &sf_model,
+                                    up.prompt_tokens,
+                                    full_out_est,
+                                    &config,
+                                )
+                                .await
+                            } else {
+                                false
+                            };
+                        let traj_ok = traj_ok || suffix_ok;
                         if let Some(ref nm) = wb.near_miss {
                             gw.run_counterfactual_near_miss_audit(
                                 &wb.assessment.effective_namespace,
@@ -4100,6 +4582,29 @@ impl SharedKvGateway {
                 } else {
                     false
                 };
+                let suffix_ok = if let Some((ref s_ns, ref s_key)) = wb.suffix_trajectory_target {
+                    self.store_exact_trajectory(
+                        s_ns,
+                        s_key,
+                        wb.assessment.tier,
+                        wb.assessment.half_life,
+                        wb.assessment.half_life_secs,
+                        &wb.effective_query,
+                        &res.answer,
+                        res.finish_reason.as_deref(),
+                        has_tools,
+                        res.tool_calls.as_deref(),
+                        wb.expects_json,
+                        &wb.model_version,
+                        res.prompt_tokens,
+                        res.output_tokens,
+                        config,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                let traj_ok = traj_ok || suffix_ok;
                 if let Some(ref nm) = wb.near_miss {
                     self.run_counterfactual_near_miss_audit(
                         &wb.assessment.effective_namespace,
@@ -5114,7 +5619,13 @@ impl SharedKvGateway {
             });
         }
 
-        // Tier 1 Exact Trajectory Cache for Agent `role: tool` observation loops.
+        // Passive Cross-Context Tool-Result Harvesting on Agent `role: tool` trajectories.
+        if scope.has_tool_messages && config.enable_tool_result_cache {
+            self.harvest_tool_observations(scope, upstream_context, config)
+                .await;
+        }
+
+        // Tier 1 Exact Trajectory Cache + Tier 1.5 Cross-Context Suffix Tool-Loop Synthesis Cache.
         if scope.has_tool_messages && config.cache_tool_calls {
             if let Some((traj_ns, traj_key)) = Self::trajectory_namespace_and_key(
                 scope,
@@ -5135,6 +5646,29 @@ impl SharedKvGateway {
                 {
                     return Ok(hit);
                 }
+                let suffix_target = Self::suffix_trajectory_namespace_and_key(
+                    scope,
+                    &assessment,
+                    upstream_context,
+                    config,
+                );
+                if let Some((ref s_ns, ref s_key)) = suffix_target {
+                    if let Some(hit) = self
+                        .try_lookup_trajectory_with_stage(
+                            s_ns,
+                            s_key,
+                            prompt_tokens_est,
+                            t0,
+                            assessment.tier,
+                            &assessment.effective_namespace,
+                            "HIT_TOOL_SUFFIX_SYNTHESIS",
+                            config,
+                        )
+                        .await
+                    {
+                        return Ok(hit);
+                    }
+                }
                 let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
                 let up = self
                     .call_upstream_oracle(raw_query, upstream_context, config, reference_qa)
@@ -5142,7 +5676,7 @@ impl SharedKvGateway {
                 let out_est = estimate_tokens(&up.answer).max(up.output_tokens).max(4);
                 let has_tools = up.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty());
                 let active_model = resolve_active_model(scope, upstream_context, config);
-                let wb_ok = self
+                let exact_ok = self
                     .store_exact_trajectory(
                         &traj_ns,
                         &traj_key,
@@ -5161,6 +5695,29 @@ impl SharedKvGateway {
                         config,
                     )
                     .await;
+                let suffix_ok = if let Some((ref s_ns, ref s_key)) = suffix_target {
+                    self.store_exact_trajectory(
+                        s_ns,
+                        s_key,
+                        assessment.tier,
+                        assessment.half_life,
+                        assessment.half_life_secs,
+                        raw_query,
+                        &up.answer,
+                        up.finish_reason.as_deref(),
+                        has_tools,
+                        up.tool_calls.as_deref(),
+                        scope.expects_json,
+                        &active_model,
+                        up.prompt_tokens,
+                        out_est,
+                        config,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                let wb_ok = exact_ok || suffix_ok;
                 let reported_prompt = if up.prompt_tokens > 0 {
                     up.prompt_tokens.max(up.upstream_cached_tokens)
                 } else {
@@ -6216,6 +6773,7 @@ impl SharedKvGateway {
                                 near_miss: full_probe.near_miss.clone(),
                                 write_atomic: true,
                                 trajectory_target,
+                                suffix_trajectory_target: None,
                                 atomize_dag: None,
                             });
                         let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
@@ -6348,6 +6906,7 @@ impl SharedKvGateway {
             near_miss: full_probe.near_miss,
             write_atomic: true,
             trajectory_target,
+            suffix_trajectory_target: None,
             atomize_dag: None,
         });
         let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
@@ -6553,7 +7112,13 @@ impl SharedKvGateway {
             ));
         }
 
-        // 2. Tier 1 Exact Trajectory Cache for streaming Agent `role: tool` observation loops.
+        // Passive Cross-Context Tool-Result Harvesting on streaming Agent `role: tool` loops.
+        if scope.has_tool_messages && config.enable_tool_result_cache {
+            self.harvest_tool_observations(scope, upstream_context, config)
+                .await;
+        }
+
+        // 2. Tier 1 Exact Trajectory Cache + Tier 1.5 Cross-Context Suffix Tool-Loop Synthesis Cache.
         if scope.has_tool_messages && config.cache_tool_calls {
             if let Some((traj_ns, traj_key)) = Self::trajectory_namespace_and_key(
                 scope,
@@ -6575,6 +7140,30 @@ impl SharedKvGateway {
                     self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
                     return Ok(SharedStreamPlan::Immediate(hit));
                 }
+                let suffix_target = Self::suffix_trajectory_namespace_and_key(
+                    scope,
+                    &assessment,
+                    upstream_context,
+                    config,
+                );
+                if let Some((ref s_ns, ref s_key)) = suffix_target {
+                    if let Some(hit) = self
+                        .try_lookup_trajectory_with_stage(
+                            s_ns,
+                            s_key,
+                            prompt_tokens_est,
+                            t0,
+                            assessment.tier,
+                            &assessment.effective_namespace,
+                            "HIT_TOOL_SUFFIX_SYNTHESIS",
+                            config,
+                        )
+                        .await
+                    {
+                        self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
+                        return Ok(SharedStreamPlan::Immediate(hit));
+                    }
+                }
                 self.counters.total_requests.fetch_add(1, Ordering::Relaxed);
                 let active_model = resolve_active_model(scope, upstream_context, config);
                 let dim = self.embedder.dim().max(config.embed_vector_dim).max(1);
@@ -6592,6 +7181,7 @@ impl SharedKvGateway {
                     near_miss: None,
                     write_atomic: false,
                     trajectory_target: Some((traj_ns.clone(), traj_key.clone())),
+                    suffix_trajectory_target: suffix_target,
                     atomize_dag: None,
                 };
                 let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
@@ -7420,6 +8010,7 @@ impl SharedKvGateway {
                         near_miss: full_probe.near_miss.clone(),
                         write_atomic: true,
                         trajectory_target,
+                        suffix_trajectory_target: None,
                         atomize_dag: Some(DetachedAtomizeContext {
                             dag,
                             node_volatile,
@@ -7511,6 +8102,7 @@ impl SharedKvGateway {
                     near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
                     trajectory_target,
+                    suffix_trajectory_target: None,
                     atomize_dag: Some(DetachedAtomizeContext {
                         dag,
                         node_volatile,
@@ -7610,6 +8202,7 @@ impl SharedKvGateway {
                     near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
                     trajectory_target,
+                    suffix_trajectory_target: None,
                     atomize_dag: Some(DetachedAtomizeContext {
                         dag,
                         node_volatile,
@@ -7789,6 +8382,7 @@ impl SharedKvGateway {
                     near_miss: full_probe.near_miss.clone(),
                     write_atomic: true,
                     trajectory_target,
+                    suffix_trajectory_target: None,
                     atomize_dag: None,
                 });
                 let mw_ms = round_n(t0.elapsed().as_secs_f64() * 1000.0, 2);
@@ -8253,6 +8847,23 @@ impl SharedKvGateway {
                 .iter()
                 .map(|e| (e.key().clone(), *e.value()))
                 .collect(),
+            tool_result_cache_hits: self.counters.tool_result_cache_hits.load(Ordering::Relaxed),
+            tool_result_cache_stores: self
+                .counters
+                .tool_result_cache_stores
+                .load(Ordering::Relaxed),
+            tool_suffix_synthesis_hits: self
+                .counters
+                .tool_suffix_synthesis_hits
+                .load(Ordering::Relaxed),
+            agent_context_compactions: self
+                .counters
+                .agent_context_compactions
+                .load(Ordering::Relaxed),
+            agent_context_tokens_saved: self
+                .counters
+                .agent_context_tokens_saved
+                .load(Ordering::Relaxed),
             rate_limiter_rejected: self.rate_limiter.rejected_total(),
             embedding_breaker: self.embedding_breaker.snapshot(),
             storage_breaker: self.storage_breaker.snapshot(),
@@ -8480,7 +9091,22 @@ impl SharedKvGateway {
              edkvm_embedder_singleflight_coalesced_total {}\n\
              # HELP edkvm_embedder_remote_calls_total Actual remote HTTP embedding batches dispatched\n\
              # TYPE edkvm_embedder_remote_calls_total counter\n\
-             edkvm_embedder_remote_calls_total {}\n",
+             edkvm_embedder_remote_calls_total {}\n\
+             # HELP edkvm_tool_result_cache_hits_total Cross-context canonical tool-result cache hits\n\
+             # TYPE edkvm_tool_result_cache_hits_total counter\n\
+             edkvm_tool_result_cache_hits_total {}\n\
+             # HELP edkvm_tool_result_cache_stores_total Tool results stored (explicit or passively harvested)\n\
+             # TYPE edkvm_tool_result_cache_stores_total counter\n\
+             edkvm_tool_result_cache_stores_total {}\n\
+             # HELP edkvm_tool_suffix_synthesis_hits_total Cross-context suffix tool-loop synthesis cache hits\n\
+             # TYPE edkvm_tool_suffix_synthesis_hits_total counter\n\
+             edkvm_tool_suffix_synthesis_hits_total {}\n\
+             # HELP edkvm_agent_context_compactions_total Prefix-safe multi-turn Agent context compactions applied on cache miss\n\
+             # TYPE edkvm_agent_context_compactions_total counter\n\
+             edkvm_agent_context_compactions_total {}\n\
+             # HELP edkvm_agent_context_tokens_saved_total Estimated input tokens saved via multi-turn Agent context compaction\n\
+             # TYPE edkvm_agent_context_tokens_saved_total counter\n\
+             edkvm_agent_context_tokens_saved_total {}\n",
             s.wal_compactions,
             s.indexed_lsh_namespaces,
             s.indexed_sparse_namespaces,
@@ -8494,6 +9120,11 @@ impl SharedKvGateway {
             s.embedder.cache_hits_total,
             s.embedder.singleflight_coalesced_total,
             s.embedder.remote_calls_total,
+            s.tool_result_cache_hits,
+            s.tool_result_cache_stores,
+            s.tool_suffix_synthesis_hits,
+            s.agent_context_compactions,
+            s.agent_context_tokens_saved,
         ));
         out.push_str("# HELP edkvm_dag_fallback_total Compound DAG queries falling back to full upstream oracle grouped by reason\n");
         out.push_str("# TYPE edkvm_dag_fallback_total counter\n");

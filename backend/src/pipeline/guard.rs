@@ -306,7 +306,7 @@ pub fn compute_canonical_trajectory_key(
                 .trim();
             let content = msg
                 .get("content")
-                .map(canonicalize_json_value)
+                .map(|c| crate::pipeline::agent_opt::canonicalize_tool_content_value(role, c))
                 .unwrap_or(serde_json::Value::Null);
             let tool_calls = msg
                 .get("tool_calls")

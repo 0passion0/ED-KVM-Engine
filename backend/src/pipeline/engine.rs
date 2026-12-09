@@ -796,6 +796,24 @@ impl EdkvmEngine {
         if let Some(v) = partial.shadow_heal_in_place_refresh {
             self.config.shadow_heal_in_place_refresh = v;
         }
+        if let Some(v) = partial.enable_tool_result_cache {
+            self.config.enable_tool_result_cache = v;
+        }
+        if let Some(v) = partial.enable_tool_suffix_synthesis_cache {
+            self.config.enable_tool_suffix_synthesis_cache = v;
+        }
+        if let Some(v) = partial.enable_agent_context_compaction {
+            self.config.enable_agent_context_compaction = v;
+        }
+        if let Some(v) = partial.agent_compaction_keep_recent_messages {
+            self.config.agent_compaction_keep_recent_messages = v;
+        }
+        if let Some(v) = partial.agent_compaction_tool_max_chars {
+            self.config.agent_compaction_tool_max_chars = v;
+        }
+        if let Some(v) = partial.agent_compaction_assistant_max_chars {
+            self.config.agent_compaction_assistant_max_chars = v;
+        }
 
         self.config.clamp_invariants();
         self.crc.alpha = self.config.alpha;

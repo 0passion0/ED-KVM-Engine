@@ -633,6 +633,18 @@ pub struct EdkvmConfig {
     pub shadow_heal_divergence_threshold: f64,
     #[serde(default = "default_true")]
     pub shadow_heal_in_place_refresh: bool,
+    #[serde(default = "default_true")]
+    pub enable_tool_result_cache: bool,
+    #[serde(default = "default_true")]
+    pub enable_tool_suffix_synthesis_cache: bool,
+    #[serde(default = "default_true")]
+    pub enable_agent_context_compaction: bool,
+    #[serde(default = "default_agent_compaction_keep_recent_messages")]
+    pub agent_compaction_keep_recent_messages: usize,
+    #[serde(default = "default_agent_compaction_tool_max_chars")]
+    pub agent_compaction_tool_max_chars: usize,
+    #[serde(default = "default_agent_compaction_assistant_max_chars")]
+    pub agent_compaction_assistant_max_chars: usize,
 }
 
 fn default_embedding_model() -> String {
@@ -773,6 +785,18 @@ fn default_wal_compact_ops() -> usize {
 
 fn default_shadow_heal_divergence_threshold() -> f64 {
     0.35
+}
+
+fn default_agent_compaction_keep_recent_messages() -> usize {
+    6
+}
+
+fn default_agent_compaction_tool_max_chars() -> usize {
+    600
+}
+
+fn default_agent_compaction_assistant_max_chars() -> usize {
+    1_200
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -956,6 +980,23 @@ impl Default for EdkvmConfig {
             shadow_heal_divergence_threshold: env_parse("EDKVM_SHADOW_HEAL_DIVERGENCE_THRESHOLD")
                 .unwrap_or_else(default_shadow_heal_divergence_threshold),
             shadow_heal_in_place_refresh: env_bool("EDKVM_SHADOW_HEAL_IN_PLACE_REFRESH", true),
+            enable_tool_result_cache: env_bool("EDKVM_ENABLE_TOOL_RESULT_CACHE", true),
+            enable_tool_suffix_synthesis_cache: env_bool(
+                "EDKVM_ENABLE_TOOL_SUFFIX_SYNTHESIS_CACHE",
+                true,
+            ),
+            enable_agent_context_compaction: env_bool(
+                "EDKVM_ENABLE_AGENT_CONTEXT_COMPACTION",
+                true,
+            ),
+            agent_compaction_keep_recent_messages: env_parse("EDKVM_AGENT_COMPACTION_KEEP_RECENT")
+                .unwrap_or_else(default_agent_compaction_keep_recent_messages),
+            agent_compaction_tool_max_chars: env_parse("EDKVM_AGENT_COMPACTION_TOOL_MAX_CHARS")
+                .unwrap_or_else(default_agent_compaction_tool_max_chars),
+            agent_compaction_assistant_max_chars: env_parse(
+                "EDKVM_AGENT_COMPACTION_ASSISTANT_MAX_CHARS",
+            )
+            .unwrap_or_else(default_agent_compaction_assistant_max_chars),
         };
         cfg.clamp_invariants();
         cfg
@@ -1012,6 +1053,18 @@ impl EdkvmConfig {
         cfg.shadow_heal_divergence_threshold = env_parse("EDKVM_SHADOW_HEAL_DIVERGENCE_THRESHOLD")
             .unwrap_or_else(default_shadow_heal_divergence_threshold);
         cfg.shadow_heal_in_place_refresh = env_bool("EDKVM_SHADOW_HEAL_IN_PLACE_REFRESH", true);
+        cfg.enable_tool_result_cache = env_bool("EDKVM_ENABLE_TOOL_RESULT_CACHE", true);
+        cfg.enable_tool_suffix_synthesis_cache =
+            env_bool("EDKVM_ENABLE_TOOL_SUFFIX_SYNTHESIS_CACHE", true);
+        cfg.enable_agent_context_compaction =
+            env_bool("EDKVM_ENABLE_AGENT_CONTEXT_COMPACTION", true);
+        cfg.agent_compaction_keep_recent_messages = env_parse("EDKVM_AGENT_COMPACTION_KEEP_RECENT")
+            .unwrap_or_else(default_agent_compaction_keep_recent_messages);
+        cfg.agent_compaction_tool_max_chars = env_parse("EDKVM_AGENT_COMPACTION_TOOL_MAX_CHARS")
+            .unwrap_or_else(default_agent_compaction_tool_max_chars);
+        cfg.agent_compaction_assistant_max_chars =
+            env_parse("EDKVM_AGENT_COMPACTION_ASSISTANT_MAX_CHARS")
+                .unwrap_or_else(default_agent_compaction_assistant_max_chars);
         cfg.sqlite_path = env_nonempty("EDKVM_SQLITE_PATH").unwrap_or_else(|| {
             format!(
                 "{}/edkvm_audit.db",
@@ -1079,6 +1132,12 @@ impl EdkvmConfig {
         self.shadow_audit_sample_rate = self.shadow_audit_sample_rate.clamp(0.0, 1.0);
         self.shadow_heal_divergence_threshold =
             self.shadow_heal_divergence_threshold.clamp(0.05, 0.95);
+        self.agent_compaction_keep_recent_messages =
+            self.agent_compaction_keep_recent_messages.clamp(2, 32);
+        self.agent_compaction_tool_max_chars =
+            self.agent_compaction_tool_max_chars.clamp(200, 16_000);
+        self.agent_compaction_assistant_max_chars =
+            self.agent_compaction_assistant_max_chars.clamp(400, 24_000);
     }
 }
 
@@ -1167,6 +1226,12 @@ pub struct PartialEdkvmConfig {
     pub shadow_auto_heal_enabled: Option<bool>,
     pub shadow_heal_divergence_threshold: Option<f64>,
     pub shadow_heal_in_place_refresh: Option<bool>,
+    pub enable_tool_result_cache: Option<bool>,
+    pub enable_tool_suffix_synthesis_cache: Option<bool>,
+    pub enable_agent_context_compaction: Option<bool>,
+    pub agent_compaction_keep_recent_messages: Option<usize>,
+    pub agent_compaction_tool_max_chars: Option<usize>,
+    pub agent_compaction_assistant_max_chars: Option<usize>,
 }
 
 /// Adversarial benchmark dimension label.

@@ -507,5 +507,40 @@ pub struct ShadowAuditResponse {
     pub conditional_crc: crate::core::crc::ConditionalCrcStatus,
 }
 
+/// Request payload for `POST /v1/edkvm/tools/lookup`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultLookupRequest {
+    #[serde(alias = "tool_name")]
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    #[serde(default, alias = "tenant_id")]
+    pub tenant_id: Option<String>,
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+}
+
+/// Request payload for `POST /v1/edkvm/tools/store`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolResultStoreRequest {
+    #[serde(alias = "tool_name")]
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    pub result: serde_json::Value,
+    #[serde(default, alias = "tenant_id")]
+    pub tenant_id: Option<String>,
+    #[serde(default, alias = "user_id")]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default, alias = "ttl_secs")]
+    pub ttl_secs: Option<f64>,
+}
+
 /// Re-export for route type signatures.
 pub type AnalogyResponse = AnalogyDiagnostics;

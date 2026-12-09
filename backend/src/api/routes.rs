@@ -27,7 +27,8 @@ use crate::api::dto::{
     InteractiveQueryResponse, InvalidateRequest, InvalidateResponse, LatestBenchmarkResponse,
     ModelDescriptor, ModelListResponse, PersistAction, PersistRequest, PersistResponse,
     PrecisionPresetResponse, QaEvalPresetResponse, QaEvalRequest, QaPresetQuestionItem,
-    QaPresetSeedItem, ShadowAuditRequest, ShadowAuditResponse, TracesQueryParams, TracesResponse,
+    QaPresetSeedItem, ShadowAuditRequest, ShadowAuditResponse, ToolResultLookupRequest,
+    ToolResultStoreRequest, TracesQueryParams, TracesResponse,
 };
 use crate::api::state::AppState;
 use crate::benchmarks::{
@@ -269,6 +270,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/edkvm/analogy", post(run_analogy))
         .route("/v1/edkvm/config", get(get_config).post(update_config))
         .route("/v1/edkvm/persist", post(handle_persist))
+        .route("/v1/edkvm/tools/lookup", post(lookup_tool_result_cache))
+        .route("/v1/edkvm/tools/store", post(store_tool_result_cache))
         .layer(cors)
         .with_state(state)
 }
@@ -2371,4 +2374,113 @@ async fn handle_persist(
             }))
         }
     }
+}
+
+async fn lookup_tool_result_cache(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToolResultLookupRequest>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    let tool_name = req.tool_name.trim();
+    if tool_name.is_empty() || tool_name.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": { "message": "toolName must be a non-empty string (<= 256 chars)", "type": "invalid_request_error" }
+            })),
+        )
+            .into_response();
+    }
+    let raw_args = crate::pipeline::agent_opt::canonicalize_tool_arguments_value(&req.arguments);
+    let tenant_id = req.tenant_id.or_else(|| {
+        headers
+            .get(&HEADER_TENANT_REQ)
+            .or_else(|| headers.get("x-tenant-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let user_id = req.user_id.or_else(|| {
+        headers
+            .get(&HEADER_USER_REQ)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let cfg = { state.engine.read().await.config.clone() };
+    let outcome = state
+        .shared_gateway
+        .lookup_tool_result(
+            tool_name,
+            &raw_args,
+            tenant_id.as_deref(),
+            user_id.as_deref(),
+            req.shared,
+            &cfg,
+        )
+        .await;
+    Json(outcome).into_response()
+}
+
+async fn store_tool_result_cache(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ToolResultStoreRequest>,
+) -> Response {
+    if let Err(resp) = verify_api_key_if_enforced(&state, &headers) {
+        return resp;
+    }
+    let tool_name = req.tool_name.trim();
+    if tool_name.is_empty() || tool_name.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": { "message": "toolName must be a non-empty string (<= 256 chars)", "type": "invalid_request_error" }
+            })),
+        )
+            .into_response();
+    }
+    let raw_args = crate::pipeline::agent_opt::canonicalize_tool_arguments_value(&req.arguments);
+    let result_str = match &req.result {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => crate::pipeline::canonical_json_string(other),
+    };
+    let tenant_id = req.tenant_id.or_else(|| {
+        headers
+            .get(&HEADER_TENANT_REQ)
+            .or_else(|| headers.get("x-tenant-id"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let user_id = req.user_id.or_else(|| {
+        headers
+            .get(&HEADER_USER_REQ)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let cfg = { state.engine.read().await.config.clone() };
+    let outcome = state
+        .shared_gateway
+        .store_tool_result(
+            tool_name,
+            &raw_args,
+            &result_str,
+            tenant_id.as_deref(),
+            user_id.as_deref(),
+            req.shared,
+            req.ttl_secs,
+            &cfg,
+        )
+        .await;
+    Json(outcome).into_response()
 }
